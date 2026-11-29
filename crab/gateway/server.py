@@ -76,7 +76,7 @@ ADMIN_SOCKET_NAME = "crab-gateway.sock"
 _FAST_TIMEOUT_S = 30.0
 """Budget for control-plane reads and quick lifecycle calls."""
 
-_SLOW_TIMEOUT_S = 600.0
+_SLOW_TIMEOUT_S = 900.0
 """Budget for daemon calls that legitimately block: CRIU dump/restore
 (checkpoint, fork, txn begin/commit/abort), merges, exec with long task
 timeouts, create (first image fetch), kill (chain materialization)."""

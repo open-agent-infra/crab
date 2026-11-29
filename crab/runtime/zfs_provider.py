@@ -105,6 +105,108 @@ def parse_zfs_diff(stdout: str, *, mountpoint: str) -> list[ChangesetEntry]:
     return [entries[key] for key in sorted(entries)]
 
 
+_EPHEMERAL_EXEC_ROOTS: tuple[str, ...] = (
+    "/tmp",
+    "/var/tmp",
+    "/run",
+    "/var/run",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/var/log",
+    "/var/cache",
+)
+_EPHEMERAL_EXEC_EXACT: frozenset[str] = frozenset(
+    {
+        "/root/.bash_history",
+        "/root/.python_history",
+        "/root/.lesshst",
+        "/root/.viminfo",
+    }
+)
+
+
+def _is_ephemeral_exec_path(container_path: str) -> bool:
+    if not container_path or container_path == "/" or container_path in _EPHEMERAL_EXEC_EXACT:
+        return True
+    for root in _EPHEMERAL_EXEC_ROOTS:
+        if container_path == root or container_path.startswith(root + "/"):
+            return True
+    parts = [p for p in container_path.split("/") if p]
+    if not parts:
+        return True
+    for seg in parts:
+        if seg == "__pycache__" or seg.startswith(".agenux"):
+            return True
+    leaf = parts[-1]
+    if leaf.endswith((".pyc", ".pyo")):
+        return True
+    return False
+
+
+def _normalize_exec_write_key(container_path: str, workspace_dir: str) -> str | None:
+    if _is_ephemeral_exec_path(container_path):
+        return None
+    ws = ("/" + workspace_dir.strip("/")) if workspace_dir.strip("/") else "/"
+    if ws != "/":
+        if container_path == ws:
+            return None
+        if container_path.startswith(ws + "/"):
+            return container_path[len(ws) + 1 :]
+    return container_path
+
+
+def parse_exec_zfs_write_keys(
+    stdout: str,
+    *,
+    mountpoint: str,
+    workspace_dir: str = "/work",
+    max_keys: int | None = 1024,
+) -> tuple[list[str], bool]:
+    """Extract normalized, sorted per-command write keys from ``zfs diff -FH``.
+
+    Skips pure directory mtime churn (``M\\t/``), ephemeral runtime scratch paths
+    (``/tmp``, ``__pycache__``, shell history), and normalizes paths inside
+    ``workspace_dir`` to workspace-relative keys while retaining leading ``/``
+    for mutations outside ``workspace_dir`` (such as ``/data/...`` or ``/etc/...``).
+    """
+    if max_keys is not None and max_keys <= 0:
+        return ([], True)
+    keys: set[str] = set()
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        fields = line.split("\t")
+        if len(fields) < 3:
+            continue
+        raw_kind = fields[0]
+        obj_type = fields[1]
+        if raw_kind not in _ZFS_DIFF_CHANGE_KINDS:
+            continue
+        # Directory mtime/linkcount updates are emitted whenever children change or
+        # transient files inside the directory are created and unlinked in one command.
+        if raw_kind == "M" and obj_type == "/":
+            continue
+        candidates: list[str] = []
+        p_first = _container_path(_decode_zfs_diff_path(fields[2]), mountpoint)
+        if p_first is not None:
+            candidates.append(p_first)
+        if raw_kind == "R" and len(fields) >= 4:
+            p_second = _container_path(_decode_zfs_diff_path(fields[3]), mountpoint)
+            if p_second is not None:
+                candidates.append(p_second)
+        for cand in candidates:
+            norm = _normalize_exec_write_key(cand, workspace_dir)
+            if norm is None:
+                continue
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in norm):
+                return ([], True)
+            keys.add(norm)
+            if max_keys is not None and len(keys) > max_keys:
+                return ([], True)
+    return (sorted(keys), False)
+
+
 class ZfsProvider(FilesystemProvider):
     """ZFS-backed filesystem provider.
 
@@ -984,6 +1086,85 @@ class ZfsProvider(FilesystemProvider):
                     checkpoint_id,
                     snapshot,
                 )
+
+    def begin_exec_write_tracking(self, sandbox_id: SandboxId) -> CheckpointId | None:
+        snap_id = CheckpointId(f"agx-exec-{uuid.uuid4().hex[:12]}")
+        try:
+            dataset = self._dataset_resolver(sandbox_id)
+            snapshot = f"{dataset}@{snap_id}"
+            res = self._run_command(
+                [self._zfs_bin, "snapshot", snapshot],
+                operation="sandbox.exec_write_keys_snapshot",
+                sandbox_id=sandbox_id,
+                checkpoint_id=snap_id,
+                check=False,
+                metadata={"dataset": dataset, "snapshot": snapshot},
+            )
+            if res.returncode != 0:
+                return None
+            return snap_id
+        except Exception:
+            logger.debug("begin_exec_write_tracking failed for sandbox=%s", sandbox_id, exc_info=True)
+            return None
+
+    def finish_exec_write_tracking(
+        self,
+        sandbox_id: SandboxId,
+        snapshot_id: CheckpointId | None,
+        *,
+        workspace_dir: str = "/work",
+        max_keys: int | None = 1024,
+        collect_diff: bool = True,
+    ) -> tuple[list[str], bool]:
+        if snapshot_id is None:
+            return ([], True)
+        dataset: str | None = None
+        snapshot: str | None = None
+        try:
+            dataset = self._dataset_resolver(sandbox_id)
+            snapshot = f"{dataset}@{snapshot_id}"
+            if not collect_diff:
+                return ([], True)
+            mountpoint = str(self._rootfs_resolver(sandbox_id))
+            res = self._run_command(
+                [self._zfs_bin, "diff", "-FH", snapshot, dataset],
+                operation="sandbox.exec_write_keys_diff",
+                sandbox_id=sandbox_id,
+                checkpoint_id=snapshot_id,
+                check=False,
+                metadata={"dataset": dataset, "snapshot": snapshot, "mountpoint": mountpoint},
+            )
+            if res.returncode != 0:
+                return ([], True)
+            return parse_exec_zfs_write_keys(
+                res.stdout,
+                mountpoint=mountpoint,
+                workspace_dir=workspace_dir,
+                max_keys=max_keys,
+            )
+        except Exception:
+            logger.debug(
+                "finish_exec_write_tracking failed for sandbox=%s snapshot=%s",
+                sandbox_id,
+                snapshot_id,
+                exc_info=True,
+            )
+            return ([], True)
+        finally:
+            if snapshot is not None:
+                try:
+                    self._run_command(
+                        [self._zfs_bin, "destroy", snapshot],
+                        operation="sandbox.exec_write_keys_destroy",
+                        sandbox_id=sandbox_id,
+                        checkpoint_id=snapshot_id,
+                        check=False,
+                        metadata={"snapshot": snapshot},
+                    )
+                except Exception:
+                    logger.debug(
+                        "Failed to destroy transient exec snapshot %s", snapshot, exc_info=True
+                    )
 
     # ------------------------------------------------------------------
     # Host preparation (used by the engine before any runtime exists)

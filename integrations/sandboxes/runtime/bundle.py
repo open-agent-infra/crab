@@ -141,6 +141,7 @@ def _apply_resource_limits(linux_cfg: dict, limits: SandboxResourceLimits | None
             raise ValueError(f"resource_limits.memory_bytes must be positive, got {memory}")
         memory_cfg = dict(resources.get("memory") or {})
         memory_cfg["limit"] = memory
+        memory_cfg["swap"] = memory
         resources["memory"] = memory_cfg
     if limits.pids_limit is not None:
         pids = int(limits.pids_limit)

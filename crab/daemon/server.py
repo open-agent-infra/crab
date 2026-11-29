@@ -637,27 +637,69 @@ class _Routes:
         user = body.get("user")
         timeout_s = body.get("timeout_s")
         capture_output = bool(body.get("capture_output", True))
+        track_write_keys = bool(body.get("track_write_keys", False))
+        workspace_dir = str(body.get("workspace_dir") or cwd or "/work")
+        raw_max_wk = body.get("max_write_keys", 1024)
+        if raw_max_wk is None or raw_max_wk == "unlimited":
+            max_write_keys: int | None = None
+        elif isinstance(raw_max_wk, int) and not isinstance(raw_max_wk, bool):
+            max_write_keys = raw_max_wk
+        else:
+            raise _BadRequest("max_write_keys must be an integer, null, or 'unlimited'")
         self._begin_command(sandbox_id)
+        snap_id = None
+        write_keys: list[str] = []
+        write_keys_truncated = False
         try:
-            result = eng.runtime.exec(
-                sid,
-                list(argv),
-                cwd=cwd,
-                env=env,
-                user=user,
-                timeout_s=timeout_s,
-                capture_output=capture_output,
-            )
+            if track_write_keys and hasattr(eng.runtime, "begin_exec_write_tracking"):
+                snap_id = eng.runtime.begin_exec_write_tracking(sid)
+            try:
+                result = eng.runtime.exec(
+                    sid,
+                    list(argv),
+                    cwd=cwd,
+                    env=env,
+                    user=user,
+                    timeout_s=timeout_s,
+                    capture_output=capture_output,
+                )
+            except BaseException:
+                if snap_id is not None and hasattr(eng.runtime, "finish_exec_write_tracking"):
+                    eng.runtime.finish_exec_write_tracking(
+                        sid, snap_id, workspace_dir=workspace_dir, max_keys=max_write_keys, collect_diff=False
+                    )
+                    snap_id = None
+                raise
+            if track_write_keys:
+                if hasattr(eng.runtime, "finish_exec_write_tracking"):
+                    write_keys, write_keys_truncated = eng.runtime.finish_exec_write_tracking(
+                        sid,
+                        snap_id,
+                        workspace_dir=workspace_dir,
+                        max_keys=max_write_keys,
+                        collect_diff=True,
+                    )
+                    snap_id = None
+                else:
+                    write_keys_truncated = True
         finally:
+            if snap_id is not None and hasattr(eng.runtime, "finish_exec_write_tracking"):
+                eng.runtime.finish_exec_write_tracking(
+                    sid, snap_id, workspace_dir=workspace_dir, max_keys=max_write_keys, collect_diff=False
+                )
             _sandbox_activity.end_command(sandbox_id)
+        payload: dict[str, Any] = {
+            "args": list(result.args),
+            "returncode": int(result.returncode),
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+        }
+        if track_write_keys:
+            payload["write_keys"] = write_keys
+            payload["write_keys_truncated"] = write_keys_truncated
         return {
             "ok": True,
-            "result": {
-                "args": list(result.args),
-                "returncode": int(result.returncode),
-                "stdout": result.stdout,
-                "stderr": result.stderr,
-            },
+            "result": payload,
         }
 
     def exec_sandbox_stream(self, body: dict[str, Any], *, sandbox_id: str, wfile: Any) -> None:

@@ -260,3 +260,23 @@ class FilesystemProvider(ABC):
     def close(self, timeout: float = 30.0) -> bool:
         """Stop background maintenance workers after draining pending destroys."""
         return self.wait_for_pending_destroys(timeout=timeout)
+
+    def begin_exec_write_tracking(self, sandbox_id: SandboxId) -> CheckpointId | None:
+        """Create a transient pre-exec CoW snapshot for per-command write-key
+        tracking. Backends without fast per-exec snapshots return ``None``."""
+        _ = sandbox_id
+        return None
+
+    def finish_exec_write_tracking(
+        self,
+        sandbox_id: SandboxId,
+        snapshot_id: CheckpointId | None,
+        *,
+        workspace_dir: str = "/work",
+        max_keys: int | None = 1024,
+        collect_diff: bool = True,
+    ) -> tuple[list[str], bool]:
+        """Compute changed deliverable paths since ``snapshot_id`` and always
+        destroy the transient snapshot. Returns ``(write_keys, truncated)``."""
+        _ = (sandbox_id, snapshot_id, workspace_dir, max_keys, collect_diff)
+        return ([], True)

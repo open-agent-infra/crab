@@ -1883,6 +1883,26 @@ class RuncRuntime(Runtime):
         )
         return SandboxExecResult(args=tuple(command), returncode=int(completed.returncode), stdout=stdout, stderr=stderr)
 
+    def begin_exec_write_tracking(self, sandbox_id: SandboxId) -> CheckpointId | None:
+        return self._fs.begin_exec_write_tracking(sandbox_id)
+
+    def finish_exec_write_tracking(
+        self,
+        sandbox_id: SandboxId,
+        snapshot_id: CheckpointId | None,
+        *,
+        workspace_dir: str = "/work",
+        max_keys: int | None = 1024,
+        collect_diff: bool = True,
+    ) -> tuple[list[str], bool]:
+        return self._fs.finish_exec_write_tracking(
+            sandbox_id,
+            snapshot_id,
+            workspace_dir=workspace_dir,
+            max_keys=max_keys,
+            collect_diff=collect_diff,
+        )
+
     def stream_exec(
         self,
         sandbox_id: SandboxId,

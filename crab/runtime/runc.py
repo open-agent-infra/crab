@@ -1392,12 +1392,40 @@ class RuncRuntime(Runtime):
                 continue
 
     @staticmethod
-    def _wait_pids_gone(pids: set[int], timeout_s: float) -> list[int]:
-        """Wait for process-table entries, including zombies, to disappear."""
+    def _pid_proc_state(pid: int) -> str | None:
+        proc_dir = Path(f"/proc/{pid}")
+        if not proc_dir.exists():
+            return None
+        try:
+            raw = (proc_dir / "stat").read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return "?"
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return "?"
+        rest = raw[rparen + 1 :].lstrip()
+        return rest[0] if rest else "?"
+
+    @classmethod
+    def _wait_pids_gone(cls, pids: set[int], timeout_s: float) -> list[int]:
+        """Wait for live non-zombie process-table entries to disappear.
+
+        Once `cgroup.procs` is empty, any descendant reparented to the minimal
+        container PID 1 (`sleep infinity`) remains in `/proc/<pid>` in state `Z`
+        until container teardown because PID 1 does not reap children. Dead `Z`
+        entries hold no execution threads or open descriptors and must not turn a
+        completed exec timeout into a cleanup failure.
+        """
 
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         while True:
-            remaining = [pid for pid in pids if Path(f"/proc/{pid}").exists()]
+            remaining = [
+                pid
+                for pid in pids
+                if (state := cls._pid_proc_state(pid)) is not None and state != "Z"
+            ]
             if not remaining or time.monotonic() >= deadline:
                 return remaining
             time.sleep(0.02)
@@ -1635,7 +1663,20 @@ class RuncRuntime(Runtime):
                 stdout, stderr = proc.communicate(timeout=0.5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                stdout, stderr = proc.communicate()
+                try:
+                    stdout, stderr = proc.communicate(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    stdout, stderr = None, None
+                    for pipe in (proc.stdout, proc.stderr, proc.stdin):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception as exc:
+                        cleanup_failure = cleanup_failure or exc
             except Exception as exc:
                 stdout, stderr = None, None
                 cleanup_failure = cleanup_failure or exc

@@ -117,6 +117,58 @@ class RuntimeExecTimeoutTests(unittest.TestCase):
 
         self.assertEqual(caught.exception.payload_pid, 123)
 
+    def test_wait_pids_gone_ignores_dead_zombie_entries_but_reports_live_pids(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="crab_proc_stat_") as td:
+            fake_proc = Path(td)
+            (fake_proc / "102").mkdir()
+            (fake_proc / "102" / "stat").write_text("102 (sh (sub) worker) Z 1 1 1 0\n", encoding="utf-8")
+            (fake_proc / "204").mkdir()
+            (fake_proc / "204" / "stat").write_text("204 (sleep) S 1 1 1 0\n", encoding="utf-8")
+
+            real_path = Path
+            with patch(
+                "crab.runtime.runc.Path",
+                side_effect=lambda p: real_path(str(p).replace("/proc/", f"{fake_proc}/", 1))
+                if str(p).startswith("/proc/")
+                else real_path(p),
+            ):
+                self.assertIsNone(RuncRuntime._pid_proc_state(101))
+                self.assertEqual(RuncRuntime._pid_proc_state(102), "Z")
+                self.assertEqual(RuncRuntime._pid_proc_state(204), "S")
+                self.assertEqual(RuncRuntime._wait_pids_gone({101, 102}, 0.05), [])
+                self.assertEqual(RuncRuntime._wait_pids_gone({102, 204}, 0.01), [204])
+
+    def test_abort_exec_process_bounds_post_kill_communicate_and_closes_pipes(self) -> None:
+        runtime = self._runtime()
+        scope = _ExecScope(token="token", pid_file=Path("/tmp/not-used.pid"))
+        proc = Mock()
+        proc.stdout = Mock()
+        proc.stderr = Mock()
+        proc.stdin = None
+        proc.communicate.side_effect = [
+            subprocess.TimeoutExpired(["runc"], 2.0),
+            subprocess.TimeoutExpired(["runc"], 0.5),
+            subprocess.TimeoutExpired(["runc"], 1.0),
+        ]
+        proc.wait.return_value = -9
+
+        with patch.object(runtime, "_terminate_exec_payload", return_value=None):
+            stdout, stderr, cleanup_err = runtime._abort_exec_process(
+                proc,
+                scope,
+                command=["sh", "-c", "sleep 30"],
+                timeout_s=1.0,
+            )
+
+        self.assertIsNone(stdout)
+        self.assertIsNone(stderr)
+        self.assertIsNone(cleanup_err)
+        proc.kill.assert_called_once()
+        self.assertEqual(proc.communicate.call_args_list[-1].kwargs.get("timeout"), 1.0)
+        proc.stdout.close.assert_called_once()
+        proc.stderr.close.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=1.0)
+
 
 class RemoteTypedErrorTests(unittest.TestCase):
     @staticmethod

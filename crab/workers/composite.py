@@ -869,6 +869,20 @@ class DefaultRWorker(CompositeRestoreWorker):
 
         operation_statuses = []
 
+        requested_mode = str(job.metadata.get("mode") or "").strip().lower() or None
+        if requested_mode == "full" and not manifest.process_artifacts:
+            return RestoreResult(
+                job_id=job.job_id,
+                sandbox_id=job.sandbox_id,
+                checkpoint_id=job.checkpoint_id,
+                status=JobStatus.FAILED,
+                started_at=started,
+                finished_at=utc_now(),
+                failure_code=FailureCode.VALIDATION_ERROR,
+                message=f"checkpoint {job.checkpoint_id} has no process artifacts for mode='full'",
+                operation_statuses=tuple(operation_statuses),
+            )
+
         fs_step = None
         filesystem_duration_ms = 0.0
         if manifest.filesystem_artifacts:
@@ -906,20 +920,6 @@ class DefaultRWorker(CompositeRestoreWorker):
                 "restore.filesystem_ms",
                 filesystem_duration_ms,
                 restore_metric_attributes,
-            )
-
-        requested_mode = str(job.metadata.get("mode") or "").strip().lower() or None
-        if requested_mode == "full" and not manifest.process_artifacts:
-            return RestoreResult(
-                job_id=job.job_id,
-                sandbox_id=job.sandbox_id,
-                checkpoint_id=job.checkpoint_id,
-                status=JobStatus.FAILED,
-                started_at=started,
-                finished_at=utc_now(),
-                failure_code=FailureCode.VALIDATION_ERROR,
-                message=f"checkpoint {job.checkpoint_id} has no process artifacts for mode='full'",
-                operation_statuses=tuple(operation_statuses),
             )
 
         process_step = None

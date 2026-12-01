@@ -72,7 +72,7 @@ from .runtime import (
 from .scheduler import CRScheduler, FaultToleranceCheckpointingPolicy, InMemorySchedulerStateStore
 from .sdk_llm_forwarder import SdkLLMForwarder, serve_sdk_llm_forwarder
 from .storage import LocalCheckpointManager
-from .models import SandboxSnapshot, utc_now
+from .models import FailureCode, SandboxSnapshot, utc_now
 from .system import CrabSystem, build_default_system
 from .telemetry import build_configured_telemetry_sink
 from .workers import (
@@ -2271,7 +2271,11 @@ class Engine:
                         restore_metadata={"lazy_pages": True} if lazy else None,
                     )
                     if restore_result.status.value != "succeeded":
-                        if norm_mode == "auto":
+                        if (
+                            norm_mode == "auto"
+                            and getattr(restore_result, "failure_code", None)
+                            != FailureCode.STORAGE_ERROR
+                        ):
                             logger.warning(
                                 "Process restore failed during mode='auto' fork for %s "
                                 "(status=%s); booting fresh container on cloned filesystem",
@@ -2279,6 +2283,10 @@ class Engine:
                                 restore_result.status.value,
                             )
                             runtime.start(target_sandbox_id)
+                            if hasattr(system, "_mark_current_restore_sources_incomplete"):
+                                system._mark_current_restore_sources_incomplete(
+                                    target_sandbox_id, result.checkpoint_id
+                                )
                             if hasattr(system, "_mark_sandbox_running"):
                                 system._mark_sandbox_running(target_sandbox_id)
                         else:

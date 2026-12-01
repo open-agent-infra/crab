@@ -157,6 +157,7 @@ class _RemoteStorageShim:
             key: entry.get(source_key)
             for key, source_key in (
                 ("label", "label"),
+                ("mode", "mode"),
                 ("logical_checkpoint", "logical"),
                 ("checkpoint_materialization", "materialization"),
                 ("process_restore_checkpoint_id", "process_checkpoint_id"),
@@ -164,6 +165,15 @@ class _RemoteStorageShim:
             )
             if entry.get(source_key) is not None
         }
+        entry_user_metadata = entry.get("metadata")
+        if isinstance(entry_user_metadata, dict):
+            from .system import _RESERVED_CHECKPOINT_METADATA_KEYS
+
+            metadata["user_metadata"] = dict(entry_user_metadata)
+            for user_k, user_v in entry_user_metadata.items():
+                key_str = str(user_k)
+                if key_str not in _RESERVED_CHECKPOINT_METADATA_KEYS:
+                    metadata.setdefault(key_str, user_v)
         return SimpleNamespace(
             checkpoint_id=checkpoint_id,
             created_at=(datetime.fromisoformat(str(created_at)) if created_at else None),
@@ -243,10 +253,19 @@ class _SystemShim:
         *,
         leave_running: bool = True,
         checkpoint_id: str | None = None,
+        mode: str | None = None,
+        label: str | None = None,
+        user_metadata: dict[str, Any] | None = None,
     ):
         payload: dict[str, Any] = {"leave_running": bool(leave_running)}
         if checkpoint_id is not None:
             payload["checkpoint_id"] = str(checkpoint_id)
+        if mode is not None:
+            payload["mode"] = str(mode)
+        if label is not None:
+            payload["label"] = str(label)
+        if user_metadata is not None:
+            payload["metadata"] = dict(user_metadata)
         response = self._client.post_json(
             f"/sandboxes/{sandbox_id}/checkpoints",
             payload,
@@ -267,10 +286,17 @@ class _SystemShim:
             message=str(response.get("message") or ""),
         )
 
-    def restore_once(self, sandbox_id: SandboxId, checkpoint_id: CheckpointId):
+    def restore_once(
+        self,
+        sandbox_id: SandboxId,
+        checkpoint_id: CheckpointId,
+        *,
+        mode: str | None = None,
+    ):
+        payload: dict[str, Any] = {} if mode is None else {"mode": str(mode)}
         response = self._client.post_json(
             f"/sandboxes/{sandbox_id}/checkpoints/{checkpoint_id}/restore",
-            {},
+            payload,
             timeout_seconds=300.0,
         )
         status = JobStatus(str(response.get("status") or JobStatus.SUCCEEDED.value))

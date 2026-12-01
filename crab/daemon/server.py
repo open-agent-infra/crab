@@ -912,6 +912,14 @@ class _Routes:
                 entry["filesystem_checkpoint_id"] = metadata.get(
                     "filesystem_restore_checkpoint_id"
                 )
+                raw_mode = metadata.get("mode")
+                if isinstance(raw_mode, str) and raw_mode:
+                    entry["mode"] = raw_mode
+                else:
+                    entry["mode"] = "full" if entry["has_process"] else "filesystem"
+                user_meta = metadata.get("user_metadata")
+                if isinstance(user_meta, dict):
+                    entry["metadata"] = dict(user_meta)
             out.append(entry)
         return {"ok": True, "checkpoints": out}
 
@@ -925,6 +933,9 @@ class _Routes:
         mode_raw = body.get("mode")
         if mode_raw is not None and not isinstance(mode_raw, str):
             raise _BadRequest("checkpoint mode must be a string")
+        label_raw = body.get("label")
+        if label_raw is not None and not isinstance(label_raw, str):
+            raise _BadRequest("checkpoint label must be a string")
         metadata_raw = body.get("metadata")
         if metadata_raw is not None and not isinstance(metadata_raw, dict):
             raise _BadRequest("checkpoint metadata must be an object")
@@ -934,6 +945,8 @@ class _Routes:
         }
         if mode_raw is not None:
             ckpt_kwargs["mode"] = mode_raw
+        if label_raw is not None:
+            ckpt_kwargs["label"] = label_raw
         if metadata_raw is not None:
             ckpt_kwargs["user_metadata"] = metadata_raw
         try:

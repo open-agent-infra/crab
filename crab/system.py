@@ -155,6 +155,45 @@ _CHECKPOINT_MATERIALIZATION = "checkpoint_materialization"
 _PHYSICAL_CHECKPOINT_CREATED = "physical_checkpoint_created"
 _PROCESS_RESTORE_CHECKPOINT_ID = "process_restore_checkpoint_id"
 _FILESYSTEM_RESTORE_CHECKPOINT_ID = "filesystem_restore_checkpoint_id"
+_USER_CHECKPOINT_METADATA = "user_metadata"
+_RESERVED_CHECKPOINT_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        _USER_CHECKPOINT_METADATA,
+        _CAPTURES_INFLIGHT_LLM,
+        _CAPTURED_REQUEST_ID,
+        _CAPTURED_REQUEST_GENERATION,
+        _CAPTURED_REQUEST_PROVIDER,
+        _CAPTURED_REQUEST_STARTED_AT,
+        _CAPTURED_REQUEST_GROUP_KIND,
+        _CAPTURED_REQUEST_GROUP_ID,
+        _CAPTURED_REQUEST_IDS,
+        _CAPTURED_REQUEST_GROUP_STARTED_AT,
+        _LOGICAL_CHECKPOINT,
+        _LOGICAL_CHECKPOINT_ID,
+        _CHECKPOINT_MATERIALIZATION,
+        _PHYSICAL_CHECKPOINT_CREATED,
+        _PROCESS_RESTORE_CHECKPOINT_ID,
+        _FILESYSTEM_RESTORE_CHECKPOINT_ID,
+        "checkpoint_id",
+        "client_checkpoint_id",
+        "mode",
+        "label",
+        "job_id",
+        "reason",
+        "leave_running",
+        "checkpoint_scope",
+        "promoted_process_checkpoint",
+        "promoted_process_checkpoint_reason",
+        "process_checkpoint_size_bytes",
+        "process_checkpoint_file_count",
+        "filesystem_checkpoint_written_bytes",
+        "filesystem_checkpoint_used_bytes",
+        "checkpoint_estimated_io_bytes",
+        "restore_source_gap_turns",
+        "restore_source_gap_ms",
+        "restore_estimated_io_bytes",
+    }
+)
 _RESTORE_RUNTIME_READY_ATTEMPTS = 10
 _RESTORE_RUNTIME_READY_DELAY_S = 0.1
 
@@ -411,6 +450,7 @@ class CrabSystem:
         *,
         checkpoint_id: str | None = None,
         mode: str | None = None,
+        label: str | None = None,
         user_metadata: dict[str, object] | None = None,
     ) -> CheckpointResult:
         norm_mode = self._normalize_checkpoint_mode(mode)
@@ -429,9 +469,16 @@ class CrabSystem:
             checkpoint_metadata = self._build_checkpoint_metadata(sandbox_id, pending_request=pending_request)
             if norm_mode is not None:
                 checkpoint_metadata["mode"] = norm_mode
+            if label is not None:
+                checkpoint_metadata["label"] = str(label)
             if isinstance(user_metadata, dict):
-                for meta_k, meta_v in user_metadata.items():
-                    checkpoint_metadata.setdefault(str(meta_k), meta_v)
+                sanitized_user_metadata = {
+                    str(meta_k): meta_v for meta_k, meta_v in user_metadata.items()
+                }
+                checkpoint_metadata[_USER_CHECKPOINT_METADATA] = sanitized_user_metadata
+                for meta_k, meta_v in sanitized_user_metadata.items():
+                    if meta_k not in _RESERVED_CHECKPOINT_METADATA_KEYS:
+                        checkpoint_metadata.setdefault(meta_k, meta_v)
             if checkpoint_id is not None:
                 # Client pre-allocated the checkpoint id; the composite worker
                 # reads it from job metadata instead of minting a fresh one.
@@ -640,6 +687,34 @@ class CrabSystem:
         restore_manifest = self._resolve_restore_manifest(
             sandbox_id, restore_checkpoint_id
         )
+        if norm_mode == "full" and not bool(restore_manifest.process_artifacts):
+            missing_proc_msg = (
+                f"checkpoint {restore_checkpoint_id} has no process artifacts for mode='full'"
+            )
+            logger.warning(
+                "Skipping restore for sandbox=%s checkpoint=%s message=%s",
+                sandbox_id,
+                restore_checkpoint_id,
+                missing_proc_msg,
+            )
+            failed_result = RestoreResult(
+                job_id=JobId.new(),
+                sandbox_id=sandbox_id,
+                checkpoint_id=restore_checkpoint_id,
+                status=JobStatus.FAILED,
+                started_at=started,
+                finished_at=utc_now(),
+                failure_code=FailureCode.VALIDATION_ERROR,
+                message=missing_proc_msg,
+            )
+            operation.finish(
+                status=failed_result.status.value,
+                attributes={
+                    "job_id": str(failed_result.job_id),
+                    "failure_code": failed_result.failure_code.value,
+                },
+            )
+            return failed_result
         filesystem_only_restore = (
             norm_mode == "filesystem" or not bool(restore_manifest.process_artifacts)
         )

@@ -55,6 +55,11 @@ jobs:
             tests.test_exec_streaming \
             tests.test_exec_timeout_contract \
             tests.test_exec_write_keys \
+            tests.test_fork_daemon \
+            tests.test_fork_wiring.ForkOnceTests \
+            tests.test_fork_wiring.EngineForkPointTests \
+            tests.test_fork_wiring.ForkNetworkNamespaceRetargetTests \
+            tests.test_restore_chain_validation \
             tests.test_port_proxy \
             tests.test_zfs_async_destroy
 

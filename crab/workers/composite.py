@@ -703,6 +703,8 @@ class DefaultCWorker(CompositeCheckpointWorker):
     def _ensure_restorable_checkpoint(self, job: CheckpointJob) -> CheckpointJob:
         if job.checkpoint_process or not job.checkpoint_filesystem:
             return job
+        if str(job.metadata.get("mode") or "").strip().lower() == "filesystem":
+            return job
         if self._has_process_ancestor(job.sandbox_id):
             return job
         logger.info(
@@ -906,9 +908,23 @@ class DefaultRWorker(CompositeRestoreWorker):
                 restore_metric_attributes,
             )
 
+        requested_mode = str(job.metadata.get("mode") or "").strip().lower() or None
+        if requested_mode == "full" and not manifest.process_artifacts:
+            return RestoreResult(
+                job_id=job.job_id,
+                sandbox_id=job.sandbox_id,
+                checkpoint_id=job.checkpoint_id,
+                status=JobStatus.FAILED,
+                started_at=started,
+                finished_at=utc_now(),
+                failure_code=FailureCode.VALIDATION_ERROR,
+                message=f"checkpoint {job.checkpoint_id} has no process artifacts for mode='full'",
+                operation_statuses=tuple(operation_statuses),
+            )
+
         process_step = None
         process_duration_ms = 0.0
-        if manifest.process_artifacts:
+        if requested_mode != "filesystem" and manifest.process_artifacts:
             restore_started = time.perf_counter()
             process_operation = start_operation(
                 self._telemetry,

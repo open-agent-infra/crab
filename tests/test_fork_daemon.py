@@ -69,17 +69,25 @@ class _FakeEngine:
         self.fork_error: Exception | None = None
 
     def fork_sandbox(
-        self, source_sandbox_id, *, count=1, lazy=False, effects=None, checkpoint_id=None
+        self,
+        source_sandbox_id,
+        *,
+        count=1,
+        lazy=False,
+        effects=None,
+        checkpoint_id=None,
+        mode=None,
     ):
-        self.fork_calls.append(
-            {
-                "source": str(source_sandbox_id),
-                "count": count,
-                "lazy": lazy,
-                "effects": effects,
-                "checkpoint_id": None if checkpoint_id is None else str(checkpoint_id),
-            }
-        )
+        call = {
+            "source": str(source_sandbox_id),
+            "count": count,
+            "lazy": lazy,
+            "effects": effects,
+            "checkpoint_id": None if checkpoint_id is None else str(checkpoint_id),
+        }
+        if mode is not None:
+            call["mode"] = mode
+        self.fork_calls.append(call)
         if self.fork_error is not None:
             raise self.fork_error
         return [
@@ -210,6 +218,12 @@ class ForkRouteHandlerTests(unittest.TestCase):
         with self.assertRaises(_BadRequest):
             self.routes.fork_sandbox({"effects": 7}, sandbox_id="src")
         self.assertEqual(self.engine.fork_calls, [])
+
+    def test_fork_propagates_mode_and_rejects_non_string_mode(self) -> None:
+        self.routes.fork_sandbox({"mode": "filesystem"}, sandbox_id="src")
+        self.assertEqual(self.engine.fork_calls[-1]["mode"], "filesystem")
+        with self.assertRaises(_BadRequest):
+            self.routes.fork_sandbox({"mode": 123}, sandbox_id="src")
 
 
     def test_fork_rejects_bad_count(self) -> None:

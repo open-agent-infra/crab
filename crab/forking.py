@@ -29,12 +29,15 @@ class ForkResult:
     chain_shared: bool
     chain_links: int
     chain_bytes_saved: int
+    process_restorable: bool = True
 
 
 def resolve_checkpoint_copy_plan(
     checkpoint_order: list[CheckpointId],
     manifests: dict[CheckpointId, CheckpointManifest],
     checkpoint_id: CheckpointId,
+    *,
+    include_process: bool = True,
 ) -> list[tuple[CheckpointId, bool, bool]]:
     """Which (checkpoint, copy_process, copy_filesystem) tuples a fork needs
     so the leaf checkpoint is restorable on the fork side. Logical manifests
@@ -48,12 +51,14 @@ def resolve_checkpoint_copy_plan(
             manifests,
             checkpoint_id,
             manifest,
+            include_process=include_process,
         )
 
+    leaf_process = include_process and bool(manifest.process_artifacts)
     plan: list[tuple[CheckpointId, bool, bool]] = [
-        (checkpoint_id, bool(manifest.process_artifacts), bool(manifest.filesystem_artifacts))
+        (checkpoint_id, leaf_process, bool(manifest.filesystem_artifacts))
     ]
-    need_process = not bool(manifest.process_artifacts)
+    need_process = include_process and not bool(manifest.process_artifacts)
     need_filesystem = not bool(manifest.filesystem_artifacts)
     if not need_process and not need_filesystem:
         return plan
@@ -88,6 +93,8 @@ def _resolve_logical_checkpoint_copy_plan(
     manifests: dict[CheckpointId, CheckpointManifest],
     checkpoint_id: CheckpointId,
     manifest: CheckpointManifest,
+    *,
+    include_process: bool = True,
 ) -> list[tuple[CheckpointId, bool, bool]]:
     """Resolve a logical leaf from its exact component mappings.
 
@@ -100,7 +107,7 @@ def _resolve_logical_checkpoint_copy_plan(
     filesystem_source_raw = manifest.metadata.get(
         _FILESYSTEM_RESTORE_CHECKPOINT_ID
     )
-    if process_source_raw is None or filesystem_source_raw is None:
+    if filesystem_source_raw is None or (include_process and process_source_raw is None):
         raise ValueError(
             f"logical checkpoint {checkpoint_id} is missing explicit "
             "process/filesystem restore sources"
@@ -108,14 +115,16 @@ def _resolve_logical_checkpoint_copy_plan(
 
     required: dict[CheckpointId, list[bool]] = {
         checkpoint_id: [
-            bool(manifest.process_artifacts),
+            include_process and bool(manifest.process_artifacts),
             bool(manifest.filesystem_artifacts),
         ]
     }
-    for source_raw, component_index, component_name in (
-        (process_source_raw, 0, "process"),
+    components: list[tuple[object, int, str]] = [
         (filesystem_source_raw, 1, "filesystem"),
-    ):
+    ]
+    if include_process:
+        components.insert(0, (process_source_raw, 0, "process"))
+    for source_raw, component_index, component_name in components:
         source_id = CheckpointId(str(source_raw))
         source = manifests.get(source_id)
         if source is None:

@@ -390,19 +390,48 @@ class CrabSystem:
                 "Journal lifecycle record failed sandbox=%s event=%s", sandbox_id, event
             )
 
-    def checkpoint_once(self, sandbox_id: SandboxId, leave_running: bool=False, *, checkpoint_id: str | None = None) -> CheckpointResult:
-        logger.info("Running manual checkpoint for sandbox %s", sandbox_id)
+    @staticmethod
+    def _normalize_checkpoint_mode(
+        mode: str | None, *, allow_auto: bool = False
+    ) -> str | None:
+        if mode is None:
+            return None
+        normalized = str(mode).strip().lower()
+        allowed = {"full", "filesystem", "auto"} if allow_auto else {"full", "filesystem"}
+        if normalized not in allowed:
+            raise ValueError(
+                f"unsupported checkpoint mode: {mode!r} (expected one of {sorted(allowed)})"
+            )
+        return normalized
+
+    def checkpoint_once(
+        self,
+        sandbox_id: SandboxId,
+        leave_running: bool = False,
+        *,
+        checkpoint_id: str | None = None,
+        mode: str | None = None,
+        user_metadata: dict[str, object] | None = None,
+    ) -> CheckpointResult:
+        norm_mode = self._normalize_checkpoint_mode(mode)
+        checkpoint_process = norm_mode != "filesystem"
+        logger.info("Running manual checkpoint for sandbox %s mode=%s", sandbox_id, norm_mode or "full")
         operation = start_operation(
             self.telemetry,
             "checkpoint.flow",
             self._telemetry_attrs(sandbox_id, component="system", extra={"reason": "manual"}),
         )
-        pending_request = self._next_pending_live_request(sandbox_id)
-        paused = self._pause_for_manual_checkpoint(sandbox_id)
+        pending_request = self._next_pending_live_request(sandbox_id) if checkpoint_process else None
+        paused = self._pause_for_manual_checkpoint(sandbox_id) if checkpoint_process else False
         result: CheckpointResult | None = None
         job: CheckpointJob | None = None
         try:
             checkpoint_metadata = self._build_checkpoint_metadata(sandbox_id, pending_request=pending_request)
+            if norm_mode is not None:
+                checkpoint_metadata["mode"] = norm_mode
+            if isinstance(user_metadata, dict):
+                for meta_k, meta_v in user_metadata.items():
+                    checkpoint_metadata.setdefault(str(meta_k), meta_v)
             if checkpoint_id is not None:
                 # Client pre-allocated the checkpoint id; the composite worker
                 # reads it from job metadata instead of minting a fresh one.
@@ -412,17 +441,24 @@ class CrabSystem:
                 sandbox_id=sandbox_id,
                 requested_at=utc_now(),
                 reason="manual",
+                checkpoint_process=checkpoint_process,
+                checkpoint_filesystem=True,
                 leave_running=leave_running,
                 metadata=checkpoint_metadata,
             )
             result = self.executor.run_checkpoint(job)
             if result.status.value == "succeeded":
-                self._remember_current_restore_sources(
-                    sandbox_id,
-                    result.checkpoint_id,
-                    result.checkpoint_id,
-                    result.checkpoint_id,
-                )
+                if job.checkpoint_process:
+                    self._remember_current_restore_sources(
+                        sandbox_id,
+                        result.checkpoint_id,
+                        result.checkpoint_id,
+                        result.checkpoint_id,
+                    )
+                else:
+                    self._mark_current_restore_sources_incomplete(
+                        sandbox_id, result.checkpoint_id
+                    )
                 self.scheduler.mark_checkpoint_complete(
                     sandbox_id,
                     result.finished_at,
@@ -545,8 +581,15 @@ class CrabSystem:
         checkpoint_id,
         *,
         restore_metadata: dict[str, object] | None = None,
+        mode: str | None = None,
     ) -> RestoreResult:
-        logger.info("Running manual restore for sandbox %s checkpoint=%s", sandbox_id, checkpoint_id)
+        norm_mode = self._normalize_checkpoint_mode(mode)
+        logger.info(
+            "Running manual restore for sandbox %s checkpoint=%s mode=%s",
+            sandbox_id,
+            checkpoint_id,
+            norm_mode or "default",
+        )
         started = utc_now()
         restore_checkpoint_id = CheckpointId(str(checkpoint_id))
         operation = start_operation(
@@ -561,7 +604,7 @@ class CrabSystem:
         )
         restore_message = (
             self._validate_restore_checkpoint(sandbox_id, restore_checkpoint_id)
-            if self.enforce_restore_checkpoint_validation
+            if self.enforce_restore_checkpoint_validation and norm_mode != "filesystem"
             else None
         )
         if restore_message is not None:
@@ -597,22 +640,41 @@ class CrabSystem:
         restore_manifest = self._resolve_restore_manifest(
             sandbox_id, restore_checkpoint_id
         )
-        if self.restore_metadata_handler is not None:
+        filesystem_only_restore = (
+            norm_mode == "filesystem" or not bool(restore_manifest.process_artifacts)
+        )
+        if self.restore_metadata_handler is not None and not filesystem_only_restore:
             # Preload replay/router state before the restored process can
             # resume making requests. This avoids a narrow race where the
             # process issues its first post-restore request before the replay
             # service cursor is rewound to the checkpoint position.
             self.restore_metadata_handler(sandbox_id, restore_manifest)
         self.runtime.prepare_for_restore(sandbox_id)
+        job_meta = dict(restore_metadata or {})
+        if norm_mode is not None:
+            job_meta["mode"] = norm_mode
         job = RestoreJob(
             job_id=JobId.new(),
             sandbox_id=sandbox_id,
             checkpoint_id=restore_checkpoint_id,
             requested_at=utc_now(),
             reason="manual",
-            metadata=dict(restore_metadata or {}),
+            metadata=job_meta,
         )
         result = self.executor.run_restore(job)
+        if result.status.value == "succeeded":
+            if filesystem_only_restore and hasattr(self.runtime, "start"):
+                try:
+                    self.runtime.start(sandbox_id)
+                except Exception as exc:
+                    self.runtime.sync_runtime_state(sandbox_id, is_running=False)
+                    result = replace(
+                        result,
+                        status=JobStatus.FAILED,
+                        finished_at=utc_now(),
+                        failure_code=FailureCode.RUNTIME_ERROR,
+                        message=f"filesystem restore reboot failed for {sandbox_id}: {exc}",
+                    )
         if result.status.value == "succeeded":
             runtime_state = self._wait_for_runtime_running(sandbox_id)
             if runtime_state is None:
@@ -634,8 +696,10 @@ class CrabSystem:
                 self.runtime.mark_restored(sandbox_id)
                 self._mark_sandbox_running(sandbox_id)
                 restored_at = utc_now()
-                process_source_raw = restore_manifest.metadata.get(
-                    _PROCESS_RESTORE_CHECKPOINT_ID
+                process_source_raw = (
+                    None
+                    if filesystem_only_restore
+                    else restore_manifest.metadata.get(_PROCESS_RESTORE_CHECKPOINT_ID)
                 )
                 filesystem_source_raw = restore_manifest.metadata.get(
                     _FILESYSTEM_RESTORE_CHECKPOINT_ID
@@ -712,6 +776,7 @@ class CrabSystem:
         target_rootfs_path: Path,
         bundle_root: Path | None = None,
         checkpoint_root: Path | None = None,
+        mode: str | None = None,
     ) -> forking.ForkResult:
         """Clone a source sandbox's checkpoint state onto a new sandbox id.
 
@@ -722,6 +787,7 @@ class CrabSystem:
         callers restore it (Engine.fork_sandbox does, optionally lazily).
         Mechanics sunk from the benchmark harness's clone_checkpoint_to_fork.
         """
+        norm_mode = self._normalize_checkpoint_mode(mode, allow_auto=True)
         paths = getattr(self.runtime, "paths", None)
         if bundle_root is None:
             bundle_root = None if paths is None else paths.bundle_root
@@ -741,7 +807,26 @@ class CrabSystem:
         )
         try:
             if checkpoint_id is None:
-                checkpoint_result = self.checkpoint_once(source_sandbox_id, leave_running=True)
+                if norm_mode == "filesystem":
+                    checkpoint_result = self.checkpoint_once(
+                        source_sandbox_id, leave_running=True, mode="filesystem"
+                    )
+                else:
+                    checkpoint_result = self.checkpoint_once(source_sandbox_id, leave_running=True)
+                    if (
+                        checkpoint_result.status.value != "succeeded"
+                        or checkpoint_result.checkpoint_id is None
+                    ) and norm_mode == "auto":
+                        logger.warning(
+                            "Full process checkpoint failed during mode='auto' fork for %s "
+                            "(status=%s message=%s); falling back to mode='filesystem'",
+                            source_sandbox_id,
+                            checkpoint_result.status.value,
+                            checkpoint_result.message,
+                        )
+                        checkpoint_result = self.checkpoint_once(
+                            source_sandbox_id, leave_running=True, mode="filesystem"
+                        )
                 if checkpoint_result.status.value != "succeeded" or checkpoint_result.checkpoint_id is None:
                     raise RuntimeError(
                         f"fork checkpoint failed for sandbox {source_sandbox_id}: "
@@ -755,12 +840,30 @@ class CrabSystem:
             }
             if checkpoint_id not in manifests:
                 raise ValueError(f"checkpoint {checkpoint_id} not found for sandbox {source_sandbox_id}")
+            leaf_manifest = manifests[checkpoint_id]
+            has_process = bool(leaf_manifest.process_artifacts) or (
+                bool(leaf_manifest.metadata.get(_LOGICAL_CHECKPOINT, False))
+                and leaf_manifest.metadata.get(_PROCESS_RESTORE_CHECKPOINT_ID) is not None
+            )
+            if norm_mode == "full" and not has_process:
+                raise ValueError(
+                    f"checkpoint {checkpoint_id} has no process artifacts for mode='full' fork"
+                )
+            include_process = (norm_mode != "filesystem") and has_process
             checkpoint_order = list(manifests.keys())
-            copy_plan = forking.resolve_checkpoint_copy_plan(checkpoint_order, manifests, checkpoint_id)
+            copy_plan = forking.resolve_checkpoint_copy_plan(
+                checkpoint_order,
+                manifests,
+                checkpoint_id,
+                include_process=include_process,
+            )
             process_checkpoint_id = next(
-                copy_id
-                for copy_id, copy_process, _ in reversed(copy_plan)
-                if copy_process
+                (
+                    copy_id
+                    for copy_id, copy_process, _ in reversed(copy_plan)
+                    if copy_process
+                ),
+                None,
             )
             filesystem_checkpoint_id = next(
                 copy_id for copy_id, _, copy_filesystem in reversed(copy_plan) if copy_filesystem
@@ -831,7 +934,12 @@ class CrabSystem:
                 supports_incremental = bool(self.runtime.capabilities().supports_incremental_process)
             except Exception:
                 supports_incremental = False
-            if supports_incremental and leaf is not None and leaf.parent_checkpoint_id is not None:
+            if (
+                include_process
+                and supports_incremental
+                and leaf is not None
+                and leaf.parent_checkpoint_id is not None
+            ):
                 pin_chain = getattr(self.storage, "pin_chain", None)
                 if callable(pin_chain) and pin_chain(source_sandbox_id, checkpoint_id):
                     with self._fork_lock:
@@ -887,12 +995,17 @@ class CrabSystem:
             with self._fork_lock:
                 self._fork_children.setdefault(source_sandbox_id, set()).add(target_sandbox_id)
 
-            self._remember_current_restore_sources(
-                target_sandbox_id,
-                checkpoint_id,
-                process_checkpoint_id,
-                filesystem_checkpoint_id,
-            )
+            if process_checkpoint_id is not None:
+                self._remember_current_restore_sources(
+                    target_sandbox_id,
+                    checkpoint_id,
+                    process_checkpoint_id,
+                    filesystem_checkpoint_id,
+                )
+            else:
+                self._mark_current_restore_sources_incomplete(
+                    target_sandbox_id, checkpoint_id
+                )
 
             inherited_checkpoint_at = manifests[checkpoint_id].created_at
             upsert = getattr(self.inspector, "upsert_snapshot", None)
@@ -918,6 +1031,7 @@ class CrabSystem:
                 chain_shared=chain_sharing_active,
                 chain_links=chain_links,
                 chain_bytes_saved=chain_bytes_saved,
+                process_restorable=process_checkpoint_id is not None,
             )
             operation.finish(
                 status="succeeded",
@@ -1043,6 +1157,10 @@ class CrabSystem:
                             ),
                         )
                     )
+            copied_metadata = dict(source_manifest.metadata)
+            if not copy_process:
+                copied_metadata.pop(_PROCESS_RESTORE_CHECKPOINT_ID, None)
+                copied_metadata[_LOGICAL_CHECKPOINT] = False
             manifest = CheckpointManifest(
                 schema_version=source_manifest.schema_version,
                 checkpoint_id=source_manifest.checkpoint_id,
@@ -1052,7 +1170,7 @@ class CrabSystem:
                 runtime_version=source_manifest.runtime_version,
                 process_artifacts=process_refs,
                 filesystem_artifacts=filesystem_refs,
-                metadata=dict(source_manifest.metadata),
+                metadata=copied_metadata,
             ).with_integrity()
             self.storage.put_manifest(manifest)
         return chain_links, chain_bytes_saved

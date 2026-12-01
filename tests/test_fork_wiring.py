@@ -335,6 +335,106 @@ class ForkOnceTests(unittest.TestCase):
                 runner.commands,
             )
 
+    def test_filesystem_checkpoint_restore_and_auto_fork_fallback_without_criu(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="crab_fs_mode_") as tmp:
+            root = Path(tmp)
+            system, runtime, executor, inspector = self._build(root)
+            self.addCleanup(executor.shutdown)
+            source = SandboxId("sbx-qemu")
+            bundle_dir = root / "bundles" / str(source)
+            bundle_dir.mkdir(parents=True)
+            (bundle_dir / "config.json").write_text(
+                json.dumps({"process": {"cwd": "/work"}}), encoding="utf-8"
+            )
+            runtime.launch("runc", {"sandbox_id": str(source), "bundle_path": str(bundle_dir)})
+            inspector.upsert_snapshot(
+                SandboxSnapshot(
+                    sandbox_id=source,
+                    runtime_name="runc",
+                    is_running=True,
+                    process_changed=True,
+                    filesystem_changed=True,
+                    observed_at=utc_now(),
+                )
+            )
+            runner = runtime._runner
+            base_run = runner.run
+
+            def fake_run(command, *, cwd=None, timeout_seconds=None):
+                if len(command) >= 2 and command[-2] == "state":
+                    return type(
+                        "Result",
+                        (),
+                        {
+                            "command": tuple(command),
+                            "returncode": 0,
+                            "stdout": json.dumps(
+                                {"id": command[-1], "status": "running", "pid": 4242}
+                            ),
+                            "stderr": "",
+                        },
+                    )()
+                return base_run(command, cwd=cwd, timeout_seconds=timeout_seconds)
+
+            runner.run = fake_run
+
+            # 1) Filesystem-only checkpoint skips runc/CRIU process checkpoint and preserves metadata.
+            runner.commands.clear()
+            fs_ckpt = system.checkpoint_once(
+                source,
+                leave_running=True,
+                mode="filesystem",
+                user_metadata={"agenux-image": "tb-s57-qemu:v1"},
+            )
+            self.assertEqual(fs_ckpt.status.value, "succeeded")
+            manifest = system.storage.get_manifest(source, fs_ckpt.checkpoint_id)
+            self.assertEqual(manifest.process_artifacts, [])
+            self.assertTrue(manifest.filesystem_artifacts)
+            self.assertEqual(manifest.metadata.get("agenux-image"), "tb-s57-qemu:v1")
+            self.assertFalse(any("checkpoint" in cmd for cmd in runner.commands))
+
+            # 2) Full-mode restore of a filesystem-only checkpoint is rejected cleanly,
+            #    whereas filesystem restore rolls back ZFS and boots fresh container init.
+            bad_restore = system.restore_once(source, fs_ckpt.checkpoint_id, mode="full")
+            self.assertEqual(bad_restore.status.value, "failed")
+            ok_restore = system.restore_once(source, fs_ckpt.checkpoint_id, mode="filesystem")
+            self.assertEqual(ok_restore.status.value, "succeeded")
+            self.assertTrue(any("rollback" in cmd for cmd in runner.commands))
+            self.assertTrue(any(cmd[-2:] == ("start", str(source)) for cmd in runner.commands))
+
+            # 3) mode='auto' fork falls back to filesystem ZFS CoW clone when live CRIU dump fails
+            #    (e.g. uncheckpointable QEMU/TUN/sudo process inside the source container).
+            orig_run = runner.run
+
+            def fail_process_checkpoint(command, *, cwd=None, timeout_seconds=None):
+                if "checkpoint" in command:
+                    return type(
+                        "Result",
+                        (),
+                        {
+                            "command": tuple(command),
+                            "returncode": 1,
+                            "stdout": "",
+                            "stderr": "criu dump failed: unsupported tun/jit mapping",
+                        },
+                    )()
+                return orig_run(command, cwd=cwd, timeout_seconds=timeout_seconds)
+
+            runner.run = fail_process_checkpoint
+            fork_id = SandboxId("sbx-qemu-fork-1")
+            fork_bundle = root / "bundles" / str(fork_id)
+            fork_bundle.mkdir(parents=True)
+            fork_res = system.fork_once(
+                source,
+                fork_id,
+                target_rootfs_path=fork_bundle / "rootfs",
+                mode="auto",
+            )
+            self.assertFalse(fork_res.process_restorable)
+            fork_manifest = system.storage.get_manifest(fork_id, fork_res.checkpoint_id)
+            self.assertEqual(fork_manifest.process_artifacts, [])
+            self.assertTrue(fork_manifest.filesystem_artifacts)
+
 
 if __name__ == "__main__":
     unittest.main()

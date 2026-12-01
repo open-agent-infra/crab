@@ -72,7 +72,7 @@ from .runtime import (
 from .scheduler import CRScheduler, FaultToleranceCheckpointingPolicy, InMemorySchedulerStateStore
 from .sdk_llm_forwarder import SdkLLMForwarder, serve_sdk_llm_forwarder
 from .storage import LocalCheckpointManager
-from .models import SandboxSnapshot, utc_now
+from .models import FailureCode, SandboxSnapshot, utc_now
 from .system import CrabSystem, build_default_system
 from .telemetry import build_configured_telemetry_sink
 from .workers import (
@@ -2115,6 +2115,7 @@ class Engine:
         effects: str | None = None,
         gate_effects: bool = True,
         checkpoint_id: CheckpointId | None = None,
+        mode: str | None = None,
     ) -> list[SandboxId]:
         """Fork a running sandbox `count` times via checkpoint+restore.
 
@@ -2139,6 +2140,11 @@ class Engine:
         if count < 1:
             raise ValueError("fork count must be >= 1")
         system = self.system
+        norm_mode = (
+            system._normalize_checkpoint_mode(mode, allow_auto=True)
+            if hasattr(system, "_normalize_checkpoint_mode")
+            else (str(mode).strip().lower() if mode is not None else None)
+        )
         fork_effect_policy: str | None = None
         if gate_effects:
             # Validate before anything is created (F1): a rejected policy
@@ -2225,11 +2231,16 @@ class Engine:
                         target_bundle, str(lease.namespace_path)
                     )
 
+                fork_once_kwargs: dict[str, object] = {
+                    "checkpoint_id": checkpoint_id,
+                    "target_rootfs_path": target_bundle / "rootfs",
+                }
+                if norm_mode is not None:
+                    fork_once_kwargs["mode"] = norm_mode
                 result = system.fork_once(
                     source_sandbox_id,
                     target_sandbox_id,
-                    checkpoint_id=checkpoint_id,
-                    target_rootfs_path=target_bundle / "rootfs",
+                    **fork_once_kwargs,
                 )
                 if lease is not None:
                     update_network_metadata = getattr(
@@ -2247,15 +2258,41 @@ class Engine:
                     system.arm_fork_effect_session(
                         target_sandbox_id, fork_effect_policy
                     )
-                restore_result = system.restore_once(
-                    target_sandbox_id,
-                    result.checkpoint_id,
-                    restore_metadata={"lazy_pages": True} if lazy else None,
-                )
-                if restore_result.status.value != "succeeded":
-                    raise RuntimeError(
-                        f"fork restore failed for {target_sandbox_id}: status={restore_result.status.value}"
+                if norm_mode == "filesystem" or not getattr(
+                    result, "process_restorable", True
+                ):
+                    runtime.start(target_sandbox_id)
+                    if hasattr(system, "_mark_sandbox_running"):
+                        system._mark_sandbox_running(target_sandbox_id)
+                else:
+                    restore_result = system.restore_once(
+                        target_sandbox_id,
+                        result.checkpoint_id,
+                        restore_metadata={"lazy_pages": True} if lazy else None,
                     )
+                    if restore_result.status.value != "succeeded":
+                        if (
+                            norm_mode == "auto"
+                            and getattr(restore_result, "failure_code", None)
+                            != FailureCode.STORAGE_ERROR
+                        ):
+                            logger.warning(
+                                "Process restore failed during mode='auto' fork for %s "
+                                "(status=%s); booting fresh container on cloned filesystem",
+                                target_sandbox_id,
+                                restore_result.status.value,
+                            )
+                            runtime.start(target_sandbox_id)
+                            if hasattr(system, "_mark_current_restore_sources_incomplete"):
+                                system._mark_current_restore_sources_incomplete(
+                                    target_sandbox_id, result.checkpoint_id
+                                )
+                            if hasattr(system, "_mark_sandbox_running"):
+                                system._mark_sandbox_running(target_sandbox_id)
+                        else:
+                            raise RuntimeError(
+                                f"fork restore failed for {target_sandbox_id}: status={restore_result.status.value}"
+                            )
                 if lease is not None and not self.repair_network_lease(
                     target_sandbox_id
                 ):

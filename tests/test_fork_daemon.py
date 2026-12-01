@@ -69,17 +69,25 @@ class _FakeEngine:
         self.fork_error: Exception | None = None
 
     def fork_sandbox(
-        self, source_sandbox_id, *, count=1, lazy=False, effects=None, checkpoint_id=None
+        self,
+        source_sandbox_id,
+        *,
+        count=1,
+        lazy=False,
+        effects=None,
+        checkpoint_id=None,
+        mode=None,
     ):
-        self.fork_calls.append(
-            {
-                "source": str(source_sandbox_id),
-                "count": count,
-                "lazy": lazy,
-                "effects": effects,
-                "checkpoint_id": None if checkpoint_id is None else str(checkpoint_id),
-            }
-        )
+        call = {
+            "source": str(source_sandbox_id),
+            "count": count,
+            "lazy": lazy,
+            "effects": effects,
+            "checkpoint_id": None if checkpoint_id is None else str(checkpoint_id),
+        }
+        if mode is not None:
+            call["mode"] = mode
+        self.fork_calls.append(call)
         if self.fork_error is not None:
             raise self.fork_error
         return [
@@ -210,6 +218,85 @@ class ForkRouteHandlerTests(unittest.TestCase):
         with self.assertRaises(_BadRequest):
             self.routes.fork_sandbox({"effects": 7}, sandbox_id="src")
         self.assertEqual(self.engine.fork_calls, [])
+
+    def test_fork_propagates_mode_and_rejects_non_string_mode(self) -> None:
+        self.routes.fork_sandbox({"mode": "filesystem"}, sandbox_id="src")
+        self.assertEqual(self.engine.fork_calls[-1]["mode"], "filesystem")
+        with self.assertRaises(_BadRequest):
+            self.routes.fork_sandbox({"mode": 123}, sandbox_id="src")
+
+    def test_checkpoint_create_and_list_expose_mode_label_and_user_metadata(self) -> None:
+        from types import SimpleNamespace
+
+        recorded_kwargs: dict = {}
+
+        class _CkptStorage:
+            def list_checkpoints(_self, sid):
+                return [CheckpointId("ckpt-fs-1")]
+
+            def get_manifest(_self, sid, ckpt_id):
+                return SimpleNamespace(
+                    created_at=None,
+                    process_artifacts=[],
+                    filesystem_artifacts=[True],
+                    metadata={
+                        "label": "agenux",
+                        "mode": "filesystem",
+                        "user_metadata": {
+                            "agenux-owner": "owner-hash",
+                            "agenux-image": "ubuntu:24.04",
+                        },
+                    },
+                )
+
+        def fake_checkpoint_once(sid, **kwargs):
+            recorded_kwargs.update(kwargs)
+            return SimpleNamespace(
+                status=SimpleNamespace(value="succeeded"),
+                checkpoint_id=CheckpointId("ckpt-fs-1"),
+                failure_code=None,
+                message="",
+            )
+
+        self.engine.system.storage = _CkptStorage()
+        self.engine.system._resolve_restore_manifest = (
+            lambda sid, ckpt_id: self.engine.system.storage.get_manifest(sid, ckpt_id)
+        )
+        self.engine.system.checkpoint_once = fake_checkpoint_once
+
+        created = self.routes.create_checkpoint(
+            {
+                "mode": "filesystem",
+                "label": "agenux",
+                "metadata": {
+                    "agenux-owner": "owner-hash",
+                    "agenux-image": "ubuntu:24.04",
+                },
+            },
+            sandbox_id="src",
+        )
+        self.assertTrue(created["ok"])
+        self.assertEqual(recorded_kwargs["mode"], "filesystem")
+        self.assertEqual(recorded_kwargs["label"], "agenux")
+        self.assertEqual(
+            recorded_kwargs["user_metadata"],
+            {"agenux-owner": "owner-hash", "agenux-image": "ubuntu:24.04"},
+        )
+
+        listed = self.routes.list_checkpoints({}, sandbox_id="src")
+        self.assertEqual(len(listed["checkpoints"]), 1)
+        item = listed["checkpoints"][0]
+        self.assertEqual(item["mode"], "filesystem")
+        self.assertEqual(item["label"], "agenux")
+        self.assertEqual(
+            item["metadata"],
+            {"agenux-owner": "owner-hash", "agenux-image": "ubuntu:24.04"},
+        )
+
+        with self.assertRaises(_BadRequest):
+            self.routes.create_checkpoint({"label": 123}, sandbox_id="src")
+        with self.assertRaises(_BadRequest):
+            self.routes.create_checkpoint({"metadata": ["not-dict"]}, sandbox_id="src")
 
 
     def test_fork_rejects_bad_count(self) -> None:

@@ -912,6 +912,14 @@ class _Routes:
                 entry["filesystem_checkpoint_id"] = metadata.get(
                     "filesystem_restore_checkpoint_id"
                 )
+                raw_mode = metadata.get("mode")
+                if isinstance(raw_mode, str) and raw_mode:
+                    entry["mode"] = raw_mode
+                else:
+                    entry["mode"] = "full" if entry["has_process"] else "filesystem"
+                user_meta = metadata.get("user_metadata")
+                if isinstance(user_meta, dict):
+                    entry["metadata"] = dict(user_meta)
             out.append(entry)
         return {"ok": True, "checkpoints": out}
 
@@ -922,11 +930,27 @@ class _Routes:
         sid = SandboxId(sandbox_id)
         leave_running = bool(body.get("leave_running", True))
         client_checkpoint_id = body.get("checkpoint_id")  # client pre-allocated id
+        mode_raw = body.get("mode")
+        if mode_raw is not None and not isinstance(mode_raw, str):
+            raise _BadRequest("checkpoint mode must be a string")
+        label_raw = body.get("label")
+        if label_raw is not None and not isinstance(label_raw, str):
+            raise _BadRequest("checkpoint label must be a string")
+        metadata_raw = body.get("metadata")
+        if metadata_raw is not None and not isinstance(metadata_raw, dict):
+            raise _BadRequest("checkpoint metadata must be an object")
+        ckpt_kwargs: dict[str, Any] = {
+            "leave_running": leave_running,
+            "checkpoint_id": client_checkpoint_id,
+        }
+        if mode_raw is not None:
+            ckpt_kwargs["mode"] = mode_raw
+        if label_raw is not None:
+            ckpt_kwargs["label"] = label_raw
+        if metadata_raw is not None:
+            ckpt_kwargs["user_metadata"] = metadata_raw
         try:
-            result = eng.system.checkpoint_once(
-                sid, leave_running=leave_running,
-                checkpoint_id=client_checkpoint_id,
-            )
+            result = eng.system.checkpoint_once(sid, **ckpt_kwargs)
         except Exception as exc:
             raise _BadRequest(f"checkpoint failed: {exc}") from exc
         status = getattr(result.status, "value", str(result.status))
@@ -1025,10 +1049,21 @@ class _Routes:
         sid = SandboxId(sandbox_id)
         from ..ids import CheckpointId
 
+        mode_raw = body.get("mode")
+        if mode_raw is not None and not isinstance(mode_raw, str):
+            raise _BadRequest("restore mode must be a string")
+        restore_kwargs: dict[str, Any] = {}
+        if mode_raw is not None:
+            restore_kwargs["mode"] = mode_raw
         try:
-            result = eng.system.restore_once(sid, CheckpointId(checkpoint_id))
+            result = eng.system.restore_once(
+                sid, CheckpointId(checkpoint_id), **restore_kwargs
+            )
         except Exception as exc:
             raise _BadRequest(f"restore failed: {exc}") from exc
+        status_str = getattr(getattr(result, "status", None), "value", getattr(result, "status", "succeeded"))
+        if status_str == "failed":
+            raise _BadRequest(f"restore failed: {getattr(result, 'message', None) or status_str}")
         try:
             eng.repair_network_lease(sid)
         except Exception:
@@ -1073,14 +1108,19 @@ class _Routes:
         if checkpoint_raw is not None and not isinstance(checkpoint_raw, str):
             raise _BadRequest("fork checkpoint_id must be a string")
         checkpoint_id = None if checkpoint_raw is None else CheckpointId(checkpoint_raw)
+        mode_raw = body.get("mode")
+        if mode_raw is not None and not isinstance(mode_raw, str):
+            raise _BadRequest("fork mode must be a string")
+        fork_kwargs: dict[str, Any] = {
+            "count": count,
+            "lazy": lazy,
+            "effects": effects,
+            "checkpoint_id": checkpoint_id,
+        }
+        if mode_raw is not None:
+            fork_kwargs["mode"] = mode_raw
         try:
-            fork_ids = eng.fork_sandbox(
-                sid,
-                count=count,
-                lazy=lazy,
-                effects=effects,
-                checkpoint_id=checkpoint_id,
-            )
+            fork_ids = eng.fork_sandbox(sid, **fork_kwargs)
         except SandboxCreateCleanupError:
             raise
         except (ValueError, RuntimeError) as exc:

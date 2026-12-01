@@ -335,6 +335,144 @@ class ForkOnceTests(unittest.TestCase):
                 runner.commands,
             )
 
+    def test_filesystem_checkpoint_restore_and_auto_fork_fallback_without_criu(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="crab_fs_mode_") as tmp:
+            root = Path(tmp)
+            system, runtime, executor, inspector = self._build(root)
+            self.addCleanup(executor.shutdown)
+            source = SandboxId("sbx-qemu")
+            bundle_dir = root / "bundles" / str(source)
+            bundle_dir.mkdir(parents=True)
+            (bundle_dir / "config.json").write_text(
+                json.dumps({"process": {"cwd": "/work"}}), encoding="utf-8"
+            )
+            runtime.launch("runc", {"sandbox_id": str(source), "bundle_path": str(bundle_dir)})
+            inspector.upsert_snapshot(
+                SandboxSnapshot(
+                    sandbox_id=source,
+                    runtime_name="runc",
+                    is_running=True,
+                    process_changed=True,
+                    filesystem_changed=True,
+                    observed_at=utc_now(),
+                )
+            )
+            runner = runtime._runner
+            base_run = runner.run
+
+            def fake_run(command, *, cwd=None, timeout_seconds=None):
+                if len(command) >= 2 and command[-2] == "state":
+                    return type(
+                        "Result",
+                        (),
+                        {
+                            "command": tuple(command),
+                            "returncode": 0,
+                            "stdout": json.dumps(
+                                {"id": command[-1], "status": "running", "pid": 4242}
+                            ),
+                            "stderr": "",
+                        },
+                    )()
+                return base_run(command, cwd=cwd, timeout_seconds=timeout_seconds)
+
+            runner.run = fake_run
+
+            # 1) Filesystem-only checkpoint skips runc/CRIU process checkpoint, preserves user
+            #    metadata, and prevents user keys from spoofing internal manifest fields.
+            runner.commands.clear()
+            fs_ckpt = system.checkpoint_once(
+                source,
+                leave_running=True,
+                mode="filesystem",
+                label="agenux-fs",
+                user_metadata={
+                    "agenux-image": "tb-s57-qemu:v1",
+                    "logical_checkpoint": True,
+                    "process_restore_checkpoint_id": "spoof-proc-ckpt",
+                },
+            )
+            self.assertEqual(fs_ckpt.status.value, "succeeded")
+            manifest = system.storage.get_manifest(source, fs_ckpt.checkpoint_id)
+            self.assertEqual(manifest.process_artifacts, [])
+            self.assertTrue(manifest.filesystem_artifacts)
+            self.assertEqual(manifest.metadata.get("agenux-image"), "tb-s57-qemu:v1")
+            self.assertEqual(manifest.metadata.get("label"), "agenux-fs")
+            self.assertEqual(manifest.metadata.get("mode"), "filesystem")
+            self.assertFalse(bool(manifest.metadata.get("logical_checkpoint", False)))
+            self.assertIsNone(manifest.metadata.get("process_restore_checkpoint_id"))
+            self.assertEqual(
+                manifest.metadata.get("user_metadata", {}).get("agenux-image"),
+                "tb-s57-qemu:v1",
+            )
+            self.assertFalse(any("checkpoint" in cmd for cmd in runner.commands))
+
+            # 2) Full-mode restore of a filesystem-only checkpoint MUST be rejected BEFORE
+            #    killing the running container (`runc delete`) or rolling back ZFS, whereas
+            #    filesystem restore rolls back ZFS and boots fresh container init.
+            runner.commands.clear()
+            bad_restore = system.restore_once(source, fs_ckpt.checkpoint_id, mode="full")
+            self.assertEqual(bad_restore.status.value, "failed")
+            self.assertEqual(bad_restore.failure_code.value, "validation_error")
+            self.assertFalse(any("delete" in cmd for cmd in runner.commands))
+            self.assertFalse(any("rollback" in cmd for cmd in runner.commands))
+            self.assertEqual(runtime.describe(source).status, "running")
+
+            from crab.ids import JobId
+            from crab.models import RestoreJob
+
+            direct_bad = executor.run_restore(
+                RestoreJob(
+                    job_id=JobId.new(),
+                    sandbox_id=source,
+                    checkpoint_id=fs_ckpt.checkpoint_id,
+                    requested_at=utc_now(),
+                    reason="manual",
+                    metadata={"mode": "full"},
+                )
+            )
+            self.assertEqual(direct_bad.status.value, "failed")
+            self.assertEqual(direct_bad.failure_code.value, "validation_error")
+            self.assertFalse(any("rollback" in cmd for cmd in runner.commands))
+
+            ok_restore = system.restore_once(source, fs_ckpt.checkpoint_id, mode="filesystem")
+            self.assertEqual(ok_restore.status.value, "succeeded")
+            self.assertTrue(any("rollback" in cmd for cmd in runner.commands))
+            self.assertTrue(any(cmd[-2:] == ("start", str(source)) for cmd in runner.commands))
+
+            # 3) mode='auto' fork falls back to filesystem ZFS CoW clone when live CRIU dump fails
+            #    (e.g. uncheckpointable QEMU/TUN/sudo process inside the source container).
+            orig_run = runner.run
+
+            def fail_process_checkpoint(command, *, cwd=None, timeout_seconds=None):
+                if "checkpoint" in command:
+                    return type(
+                        "Result",
+                        (),
+                        {
+                            "command": tuple(command),
+                            "returncode": 1,
+                            "stdout": "",
+                            "stderr": "criu dump failed: unsupported tun/jit mapping",
+                        },
+                    )()
+                return orig_run(command, cwd=cwd, timeout_seconds=timeout_seconds)
+
+            runner.run = fail_process_checkpoint
+            fork_id = SandboxId("sbx-qemu-fork-1")
+            fork_bundle = root / "bundles" / str(fork_id)
+            fork_bundle.mkdir(parents=True)
+            fork_res = system.fork_once(
+                source,
+                fork_id,
+                target_rootfs_path=fork_bundle / "rootfs",
+                mode="auto",
+            )
+            self.assertFalse(fork_res.process_restorable)
+            fork_manifest = system.storage.get_manifest(fork_id, fork_res.checkpoint_id)
+            self.assertEqual(fork_manifest.process_artifacts, [])
+            self.assertTrue(fork_manifest.filesystem_artifacts)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -478,3 +616,90 @@ class EngineForkPointTests(unittest.TestCase):
             self._fork(engine, count=2, checkpoint_id=CheckpointId("ckpt-missing"))
         # Nothing was cloned, so no bundle or lease was left behind.
         self.assertEqual(calls, {})
+
+    def test_auto_mode_process_restore_fallback_clears_process_baseline_and_preserves_storage_errors(
+        self,
+    ) -> None:
+        from crab.engine import Engine
+        from crab.models import FailureCode
+
+        events: list[tuple] = []
+        state = {"failure_code": FailureCode.RUNTIME_ERROR}
+
+        class _Storage:
+            def list_checkpoints(_self, sandbox_id):
+                return [CheckpointId("ckpt-1")]
+
+        class _System:
+            storage = _Storage()
+
+            def _normalize_checkpoint_mode(_self, mode, *, allow_auto=False):
+                return mode
+
+            def validate_standalone_fork_policy(_self, effects):
+                return None
+
+            def fork_once(
+                _self, source, target, *, checkpoint_id=None, target_rootfs_path, mode=None
+            ):
+                events.append(("fork_once", str(target), mode))
+                return type(
+                    "Result",
+                    (),
+                    {
+                        "checkpoint_id": CheckpointId("ckpt-1"),
+                        "process_restorable": True,
+                    },
+                )()
+
+            def restore_once(_self, sandbox_id, checkpoint_id, *, restore_metadata=None):
+                events.append(("restore_once", str(sandbox_id)))
+                return type(
+                    "Result",
+                    (),
+                    {
+                        "status": type("S", (), {"value": "failed"})(),
+                        "failure_code": state["failure_code"],
+                    },
+                )()
+
+            def _mark_current_restore_sources_incomplete(_self, sandbox_id, checkpoint_id):
+                events.append(("mark_incomplete", str(sandbox_id), str(checkpoint_id)))
+
+            def _mark_sandbox_running(_self, sandbox_id):
+                events.append(("mark_running", str(sandbox_id)))
+
+            def release_fork(_self, sandbox_id):
+                events.append(("release_fork", str(sandbox_id)))
+
+        class _Runtime:
+            name = "runc"
+            paths = type("P", (), {"bundle_root": Path("/tmp/crab-fake-bundles")})()
+
+            def bundle_path_for(_self, sandbox_id):
+                return Path("/tmp/crab-fake-bundles") / str(sandbox_id)
+
+            def start(_self, sandbox_id):
+                events.append(("runtime_start", str(sandbox_id)))
+
+            def delete(_self, sandbox_id):
+                events.append(("runtime_delete", str(sandbox_id)))
+
+        engine = Engine.__new__(Engine)
+        engine._system = _System()
+        engine._runtime = _Runtime()
+        engine._network_manager = None
+        engine.repair_network_lease = lambda sandbox_id: True
+
+        fork_ids = self._fork(engine, count=1, mode="auto")
+        self.assertEqual(len(fork_ids), 1)
+        fid = str(fork_ids[0])
+        self.assertIn(("runtime_start", fid), events)
+        self.assertIn(("mark_incomplete", fid, "ckpt-1"), events)
+        self.assertIn(("mark_running", fid), events)
+
+        events.clear()
+        state["failure_code"] = FailureCode.STORAGE_ERROR
+        with self.assertRaises(RuntimeError):
+            self._fork(engine, count=1, mode="auto")
+        self.assertFalse(any(ev[0] == "runtime_start" for ev in events))

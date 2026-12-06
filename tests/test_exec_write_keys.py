@@ -184,6 +184,136 @@ class DaemonExecWriteKeysRouteTests(unittest.TestCase):
             )
         self.assertEqual(destroyed, ["agx-exec-fixed:False:/app:1024"])
 
+    def test_zfs_diff_concurrency_semaphore_and_snapshot_unmount_retry(self) -> None:
+        import concurrent.futures
+        import threading
+        import time
+        from unittest import mock
+        from crab.ids import CheckpointId
+        from crab.runtime.zfs_provider import ZfsProvider
+
+        in_flight = 0
+        peak_in_flight = 0
+        lock = threading.Lock()
+
+        def _slow_diff(cmd, **_kw):
+            nonlocal in_flight, peak_in_flight
+            if cmd[:3] == ["zfs", "diff", "-FH"]:
+                with lock:
+                    in_flight += 1
+                    peak_in_flight = max(peak_in_flight, in_flight)
+                try:
+                    time.sleep(0.02)
+                finally:
+                    with lock:
+                        in_flight -= 1
+                mp = (_kw.get("metadata") or {}).get("mountpoint", "/mnt/sbx")
+                return CommandResult(command=tuple(cmd), returncode=0, stdout=f"+\tF\t{mp}/app/a.py\n", stderr="")
+            return CommandResult(command=tuple(cmd), returncode=0, stdout="", stderr="")
+
+        prov1 = ZfsProvider(
+            dataset_prefix="crab-tank/sandboxes",
+            runtime_name="runc",
+            run_command=_slow_diff,
+            run_status=lambda *_a, **_kw: CommandResult(command=(), returncode=0, stdout="", stderr=""),
+            dataset_resolver=lambda sid: f"crab-tank/sandboxes/{sid}",
+            rootfs_resolver=lambda sid: Path(f"/mnt/{sid}"),
+            zfs_diff_max_concurrency=1,
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [
+                pool.submit(
+                    prov1.finish_exec_write_tracking,
+                    SandboxId(f"sbx-{i}"),
+                    CheckpointId(f"agx-exec-{i}"),
+                    workspace_dir="/app",
+                )
+                for i in range(8)
+            ]
+            for f in futs:
+                keys, truncated = f.result()
+                self.assertEqual(keys, ["a.py"])
+                self.assertFalse(truncated)
+        self.assertEqual(peak_in_flight, 1)
+
+        # Verify bounded concurrency = 2 allows >1 but never exceeds 2
+        peak_in_flight = 0
+        prov2 = ZfsProvider(
+            dataset_prefix="crab-tank/sandboxes",
+            runtime_name="runc",
+            run_command=_slow_diff,
+            run_status=lambda *_a, **_kw: CommandResult(command=(), returncode=0, stdout="", stderr=""),
+            dataset_resolver=lambda sid: f"crab-tank/sandboxes/{sid}",
+            rootfs_resolver=lambda sid: Path(f"/mnt/{sid}"),
+            zfs_diff_max_concurrency=2,
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [
+                pool.submit(
+                    prov2.finish_exec_write_tracking,
+                    SandboxId(f"sbx-{i}"),
+                    CheckpointId(f"agx-exec-{i}"),
+                    workspace_dir="/app",
+                )
+                for i in range(8)
+            ]
+            for f in futs:
+                f.result()
+        self.assertLessEqual(peak_in_flight, 2)
+
+        # Verify destroy_dataset unmounts .zfs/snapshot/* automounts on busy and retries once
+        destroy_calls: list[list[str]] = []
+
+        def _busy_then_ok(cmd, **_kw):
+            destroy_calls.append(list(cmd))
+            if len(destroy_calls) == 1:
+                return CommandResult(
+                    command=tuple(cmd),
+                    returncode=1,
+                    stdout="",
+                    stderr="cannot destroy 'crab-tank/sandboxes/crab-d3': dataset is busy",
+                )
+            return CommandResult(command=tuple(cmd), returncode=0, stdout="", stderr="")
+
+        prov_dst = ZfsProvider(
+            dataset_prefix="crab-tank/sandboxes",
+            runtime_name="runc",
+            run_command=_busy_then_ok,
+            run_status=lambda *_a, **_kw: CommandResult(command=(), returncode=0, stdout="", stderr=""),
+            dataset_resolver=lambda sid: f"crab-tank/sandboxes/{sid}",
+            rootfs_resolver=lambda sid: Path(f"/var/lib/crab/runtime/bundles/{sid}/rootfs"),
+        )
+        fake_mounts = (
+            "crab-tank/sandboxes/crab-d3@snap1 "
+            "/var/lib/crab/runtime/bundles/crab-d3/rootfs/.zfs/snapshot/snap1 zfs ro 0 0\n"
+            "crab-tank/sandboxes/crab-d3@snap2 "
+            "/var/lib/crab/runtime/bundles/crab-d3/rootfs/.zfs/snapshot/snap2 zfs ro 0 0\n"
+            "crab-tank/sandboxes/crab-other@snap1 "
+            "/var/lib/crab/runtime/bundles/crab-other/rootfs/.zfs/snapshot/snap1 zfs ro 0 0\n"
+        )
+        unmounted_mps: list[str] = []
+
+        def _fake_umount(argv, **_kw):
+            unmounted_mps.append(argv[-1])
+            return mock.MagicMock(returncode=0)
+
+        with mock.patch("crab.runtime.zfs_provider.Path.is_file", return_value=True), \
+             mock.patch("crab.runtime.zfs_provider.Path.read_text", return_value=fake_mounts), \
+             mock.patch("crab.runtime.zfs_provider.subprocess.run", side_effect=_fake_umount):
+            prov_dst.destroy_dataset(
+                "crab-tank/sandboxes/crab-d3",
+                operation="sandbox.zfs_destroy",
+                sandbox_id=SandboxId("crab-d3"),
+            )
+        self.assertEqual(len(destroy_calls), 2)
+        self.assertEqual(
+            unmounted_mps,
+            [
+                "/var/lib/crab/runtime/bundles/crab-d3/rootfs/.zfs/snapshot/snap2",
+                "/var/lib/crab/runtime/bundles/crab-d3/rootfs/.zfs/snapshot/snap1",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

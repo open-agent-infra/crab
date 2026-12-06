@@ -60,13 +60,25 @@ def _get_process_zfs_diff_semaphore(limit: int) -> threading.BoundedSemaphore:
         return sem
 
 
+_PROC_MOUNT_OCTAL_RE = re.compile(r"\\([0-7]{3})")
+
+
+def _unescape_proc_mount_field(raw: str) -> str:
+    r"""Decode Linux `/proc/mounts` 3-digit octal escapes (`mangle_path`:
+    `\040`, `\011`, `\012`, `\134`), distinct from `zfs diff`'s 4-digit octal."""
+    return _PROC_MOUNT_OCTAL_RE.sub(lambda match: chr(int(match.group(1), 8)), raw)
+
+
 def _find_zfs_snapshot_automounts(
     dataset: str,
     *,
     rootfs_path: Path | None = None,
     mounts_text: str | None = None,
 ) -> list[str]:
-    """Return unique `.zfs/snapshot/*` mountpoints associated with `dataset` or `rootfs_path`."""
+    """Return unique `.zfs/snapshot/*` mountpoints associated with `dataset` or `rootfs_path`.
+
+    Supports both whole-dataset names (`pool/ds`) and single-snapshot names (`pool/ds@snap`).
+    """
     if mounts_text is None:
         proc_mounts = Path("/proc/mounts")
         if not proc_mounts.is_file():
@@ -75,11 +87,18 @@ def _find_zfs_snapshot_automounts(
             mounts_text = proc_mounts.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return []
+    is_single_snap = "@" in dataset
+    snap_name = dataset.split("@", 1)[1] if is_single_snap else ""
     ds_prefix = f"{dataset}@"
-    rootfs_prefix = (
-        f"{str(rootfs_path).rstrip('/')}/.zfs/snapshot/"
+    rootfs_trimmed = (
+        str(rootfs_path).rstrip("/")
         if rootfs_path is not None and str(rootfs_path).strip()
         else ""
+    )
+    rootfs_snap_prefix = (
+        f"{rootfs_trimmed}/.zfs/snapshot/{snap_name}"
+        if (rootfs_trimmed and is_single_snap)
+        else (f"{rootfs_trimmed}/.zfs/snapshot/" if rootfs_trimmed else "")
     )
     found: list[str] = []
     seen: set[str] = set()
@@ -90,9 +109,17 @@ def _find_zfs_snapshot_automounts(
         parts = line.split()
         if len(parts) < 2:
             continue
-        src = parts[0].replace("\\040", " ").replace("\\011", "\t")
-        mp = parts[1].replace("\\040", " ").replace("\\011", "\t")
-        matched = src.startswith(ds_prefix) or (bool(rootfs_prefix) and mp.startswith(rootfs_prefix))
+        src = _unescape_proc_mount_field(parts[0])
+        mp = _unescape_proc_mount_field(parts[1])
+        if is_single_snap:
+            matched = src == dataset or (
+                bool(rootfs_snap_prefix)
+                and (mp == rootfs_snap_prefix or mp.startswith(f"{rootfs_snap_prefix}/"))
+            )
+        else:
+            matched = src.startswith(ds_prefix) or (
+                bool(rootfs_snap_prefix) and mp.startswith(rootfs_snap_prefix)
+            )
         if matched and mp not in seen:
             seen.add(mp)
             found.append(mp)
@@ -515,13 +542,14 @@ class ZfsProvider(FilesystemProvider):
         unmounted = 0
         for mp in reversed(mountpoints):
             try:
-                subprocess.run(
+                res = subprocess.run(
                     ["umount", "-l", mp],
                     timeout=5.0,
                     check=False,
                     capture_output=True,
                 )
-                unmounted += 1
+                if res.returncode == 0:
+                    unmounted += 1
             except Exception:
                 logger.debug("Lazy unmount failed for ZFS snapshot automount %s", mp, exc_info=True)
         return unmounted
@@ -649,6 +677,14 @@ class ZfsProvider(FilesystemProvider):
             check=False,
             metadata={"snapshot": snapshot, "fs_ref": fs_ref},
         )
+        if result.returncode != 0 and "busy" in result.stderr.lower():
+            if self._unmount_snapshot_automounts(snapshot) > 0:
+                result = self._run_command(
+                    [self._zfs_bin, "destroy", snapshot],
+                    operation="storage.zfs_destroy_snapshot_ref",
+                    check=False,
+                    metadata={"snapshot": snapshot, "fs_ref": fs_ref, "retry_after_snapshot_unmount": True},
+                )
         if (
             result.returncode != 0
             and self._async_destroy
@@ -761,7 +797,7 @@ class ZfsProvider(FilesystemProvider):
     def _destroy_dataset_sync(self, sandbox_id: SandboxId | None, dataset: str) -> None:
         result: CommandResult | None = None
         stderr = ""
-        for attempt in range(1, _DATASET_DESTROY_BUSY_RETRIES + 1):
+        for attempt in range(1, _DATASET_DESTROY_BUSY_RETRIES + 2):
             result = self._run_command(
                 [self._zfs_bin, "destroy", "-r", dataset],
                 operation="sandbox.zfs_destroy",
@@ -772,19 +808,18 @@ class ZfsProvider(FilesystemProvider):
             stderr = result.stderr.strip()
             if result.returncode == 0 or "does not exist" in stderr:
                 return
-            if "dataset is busy" not in stderr:
+            if "busy" not in stderr.lower() or attempt > _DATASET_DESTROY_BUSY_RETRIES:
                 break
             self._unmount_snapshot_automounts(dataset, sandbox_id=sandbox_id)
-            if attempt < _DATASET_DESTROY_BUSY_RETRIES:
-                logger.warning(
-                    "ZFS dataset destroy reported busy; retrying sandbox=%s dataset=%s attempt=%d/%d stderr=%s",
-                    sandbox_id,
-                    dataset,
-                    attempt,
-                    _DATASET_DESTROY_BUSY_RETRIES,
-                    stderr,
-                )
-                time.sleep(_DATASET_DESTROY_BUSY_RETRY_DELAY_S)
+            logger.warning(
+                "ZFS dataset destroy reported busy; retrying sandbox=%s dataset=%s attempt=%d/%d stderr=%s",
+                sandbox_id,
+                dataset,
+                attempt,
+                _DATASET_DESTROY_BUSY_RETRIES,
+                stderr,
+            )
+            time.sleep(_DATASET_DESTROY_BUSY_RETRY_DELAY_S)
         assert result is not None
         if result.returncode != 0 and "does not exist" not in stderr:
             raise RuntimeError(
@@ -820,7 +855,7 @@ class ZfsProvider(FilesystemProvider):
         return False
 
     def _unmount_for_detach(self, sandbox_id: SandboxId, dataset: str) -> str:
-        for attempt in range(1, _DETACH_UNMOUNT_RETRIES + 1):
+        for attempt in range(1, _DETACH_UNMOUNT_RETRIES + 2):
             result = self._run_command(
                 [self._zfs_bin, "unmount", "-f", dataset],
                 operation="sandbox.zfs_unmount",
@@ -839,10 +874,10 @@ class ZfsProvider(FilesystemProvider):
                 return "unmounted"
             if "does not exist" in stderr:
                 return "missing"
-            if "busy" not in stderr:
+            if "busy" not in stderr.lower() or attempt > _DETACH_UNMOUNT_RETRIES:
                 return "failed"
-            if attempt < _DETACH_UNMOUNT_RETRIES:
-                time.sleep(_DETACH_UNMOUNT_RETRY_DELAY_S)
+            self._unmount_snapshot_automounts(dataset, sandbox_id=sandbox_id)
+            time.sleep(_DETACH_UNMOUNT_RETRY_DELAY_S)
         return "failed"
 
     def _ensure_trash_dataset(self) -> bool:
@@ -1281,7 +1316,7 @@ class ZfsProvider(FilesystemProvider):
         finally:
             if snapshot is not None:
                 try:
-                    self._run_command(
+                    destroy_res = self._run_command(
                         [self._zfs_bin, "destroy", snapshot],
                         operation="sandbox.exec_write_keys_destroy",
                         sandbox_id=sandbox_id,
@@ -1289,6 +1324,16 @@ class ZfsProvider(FilesystemProvider):
                         check=False,
                         metadata={"snapshot": snapshot},
                     )
+                    if destroy_res.returncode != 0 and "busy" in destroy_res.stderr.lower():
+                        if self._unmount_snapshot_automounts(snapshot, sandbox_id=sandbox_id) > 0:
+                            self._run_command(
+                                [self._zfs_bin, "destroy", snapshot],
+                                operation="sandbox.exec_write_keys_destroy",
+                                sandbox_id=sandbox_id,
+                                checkpoint_id=snapshot_id,
+                                check=False,
+                                metadata={"snapshot": snapshot, "retry_after_snapshot_unmount": True},
+                            )
                 except Exception:
                     logger.debug(
                         "Failed to destroy transient exec snapshot %s", snapshot, exc_info=True

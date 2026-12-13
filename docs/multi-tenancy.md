@@ -266,6 +266,24 @@ cd / && python3 -m crab.gateway keys create --tenant <tenant_id>
 
 ---
 
+## 鉴权 HTTPS 预览端点（可选）
+
+当以 `--preview-domain` 启动 Gateway 时，Gateway 会在独立的 `asyncio` 数据面线程与端口（`--preview-bind`，默认 `127.0.0.1:8701`）提供稳定、按端点鉴权的 HTTP/SSE/WebSocket 预览入口（`https://<port>-<route_id>.<preview_domain>`）：
+
+```bash
+crab-gateway serve \
+  --bind 0.0.0.0:8900 \
+  --preview-domain preview.example.com \
+  --preview-bind 127.0.0.1:8901 \
+  --daemon-socket /run/crab/crab.sock
+```
+
+- 生产部署建议在 `:443` 前置 Caddy/Nginx 终结 `*.preview.example.com` 通配 TLS 并原样转发 `Host` 头至 `--preview-bind`；也可传入 `--preview-tls-cert` 与 `--preview-tls-key` 直接启用内置 TLS。
+- 默认仅暴露显式发布的私有端点（`access="private"`），如需全局禁用 `access="public"` 公开端点，可附加 `--no-preview-allow-public` 或设置 `CRAB_PREVIEW_ALLOW_PUBLIC=false`。
+- 未配置 `--preview-domain` 时 Gateway 正常启动，仅在调用 `/v1/sandboxes/{id}/endpoints` 时返回 `503 preview_not_configured`。
+
+---
+
 ## 管理 HTTP API（本机 Unix socket）
 
 CLI 只是下面这组接口的封装，需要脚本化时可直接调用（仅限管理

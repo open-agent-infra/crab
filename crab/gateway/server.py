@@ -56,7 +56,13 @@ from ..daemon.transport import (
 from ..ids import CheckpointId
 from ..resources import validate_claim
 from .ports import PortManager
-from .registry import GatewayRegistry, QuotaExceeded
+from .preview import PreviewConfig, PreviewServer, sanitize_next_path
+from .registry import (
+    EndpointConfigConflict,
+    GatewayRegistry,
+    PolicyRevisionConflict,
+    QuotaExceeded,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -272,6 +278,18 @@ class _BadRequest(Exception):
     pass
 
 
+class _Forbidden(Exception):
+    def __init__(self, message: str, *, error_type: str = "forbidden") -> None:
+        super().__init__(message)
+        self.error_type = error_type
+
+
+class _ServiceUnavailable(Exception):
+    def __init__(self, message: str, *, error_type: str = "service_unavailable") -> None:
+        super().__init__(message)
+        self.error_type = error_type
+
+
 class _Unauthorized(Exception):
     pass
 
@@ -474,8 +492,8 @@ class _GatewayRoutes:
     ) -> dict[str, Any]:
         assert tenant_id is not None
         self._gateway.require_owned(tenant_id, sandbox_id)
-        # S4: release port allocations before killing the sandbox
-        self._gateway.release_sandbox_ports(sandbox_id)
+        # S4 / #15: release port allocations and preview endpoints before killing
+        self._gateway.release_sandbox_ingress(sandbox_id)
         result = self._gateway.proxy(
             "DELETE", f"/sandboxes/{sandbox_id}", None, _SLOW_TIMEOUT_S
         )
@@ -709,6 +727,365 @@ class _GatewayRoutes:
         self._gateway.port_manager.release(host_port)
         return {"ok": True, "released_host_port": host_port}
 
+    # ----- authenticated HTTPS preview endpoints (issue #15) ---------------
+
+    def _require_preview_server(self) -> PreviewServer:
+        srv = self._gateway.preview_server
+        if srv is None:
+            raise _ServiceUnavailable(
+                "authenticated HTTPS preview endpoints are not configured on this gateway "
+                "(start crab-gateway with --preview-domain / $CRAB_PREVIEW_DOMAIN)",
+                error_type="preview_not_configured",
+            )
+        return srv
+
+    @staticmethod
+    def _parse_strict_port(raw_port: Any) -> int:
+        if raw_port is None:
+            raise _BadRequest("missing 'port' in body")
+        if isinstance(raw_port, bool) or not isinstance(raw_port, int):
+            raise _BadRequest("'port' must be an integer between 1 and 65535")
+        if not (1 <= raw_port <= 65535):
+            raise _BadRequest("'port' must be between 1 and 65535")
+        return raw_port
+
+    @staticmethod
+    def _parse_access(raw_access: Any, *, preview: PreviewServer) -> str:
+        if raw_access is None:
+            return "private"
+        if not isinstance(raw_access, str) or raw_access not in ("private", "public"):
+            raise _BadRequest("'access' must be 'private' or 'public'")
+        if raw_access == "public" and not preview.config.allow_public:
+            raise _Forbidden(
+                "public preview endpoints are disabled by gateway policy",
+                error_type="public_endpoints_disabled",
+            )
+        return raw_access
+
+    @staticmethod
+    def _parse_preserve_host(raw: Any, *, default: bool = False) -> bool:
+        if raw is None:
+            return default
+        if not isinstance(raw, bool):
+            raise _BadRequest("'preserve_host' must be a boolean")
+        return raw
+
+    def _format_endpoint(
+        self,
+        row: dict[str, Any],
+        preview: PreviewServer,
+        *,
+        daemon_status: str,
+    ) -> dict[str, Any]:
+        is_running = daemon_status == "running"
+        unavailable_reason = None
+        if not is_running:
+            if daemon_status == "paused":
+                unavailable_reason = "sandbox_paused"
+            elif daemon_status in ("stopped", "exited"):
+                unavailable_reason = "sandbox_stopped"
+            else:
+                unavailable_reason = "runtime_transition"
+        return {
+            "id": row["endpoint_id"],
+            "port": int(row["guest_port"]),
+            "url": preview.endpoint_url(int(row["guest_port"]), row["route_id"]),
+            "access": row["access"],
+            "status": "ready" if is_running else "unavailable",
+            "unavailable_reason": unavailable_reason,
+            "policy_revision": int(row["policy_revision"]),
+            "preserve_host": bool(row["preserve_host"]),
+            "created_at": row["created_at"],
+        }
+
+    def expose_endpoint(
+        self, tenant_id: str | None, body: dict[str, Any], *, sandbox_id: str, **_: Any
+    ) -> dict[str, Any]:
+        assert tenant_id is not None
+        preview = self._require_preview_server()
+        sbx_row = self._gateway.require_owned(tenant_id, sandbox_id)
+        incarnation_id = str(sbx_row.get("incarnation_id") or "")
+        guest_port = self._parse_strict_port(body.get("port"))
+        upstream_protocol = body.get("upstream_protocol", "http")
+        if upstream_protocol != "http":
+            raise _BadRequest("only upstream_protocol='http' is supported")
+        access = self._parse_access(body.get("access"), preview=preview)
+        preserve_host = self._parse_preserve_host(body.get("preserve_host"), default=False)
+
+        raw = self._gateway.proxy(
+            "GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S
+        )
+        daemon_status, metadata = _extract_daemon_sandbox_view(raw)
+        guest_ip = _port_forward_guest_ip(sandbox_id, metadata)
+
+        row, _created = self._gateway.registry.create_or_get_preview_endpoint(
+            tenant_id=tenant_id,
+            sandbox_id=sandbox_id,
+            incarnation_id=incarnation_id,
+            guest_port=guest_port,
+            access=access,
+            preserve_host=preserve_host,
+            guest_ip=guest_ip,
+            max_per_tenant=preview.config.endpoint_quota_per_tenant,
+            max_per_sandbox=preview.config.endpoint_quota_per_sandbox,
+        )
+        preview.register_or_update_sandbox(
+            sandbox_id, guest_ip, running=(daemon_status == "running")
+        )
+        return {
+            "ok": True,
+            "endpoint": self._format_endpoint(row, preview, daemon_status=daemon_status),
+        }
+
+    def list_endpoints(
+        self, tenant_id: str | None, body: dict[str, Any], *, sandbox_id: str, **_: Any
+    ) -> dict[str, Any]:
+        assert tenant_id is not None
+        preview = self._require_preview_server()
+        sbx_row = self._gateway.require_owned(tenant_id, sandbox_id)
+        incarnation_id = str(sbx_row.get("incarnation_id") or "")
+        rows = self._gateway.registry.list_preview_endpoints(
+            sandbox_id, incarnation_id=incarnation_id
+        )
+        daemon_status = "running"
+        if rows:
+            try:
+                raw = self._gateway.proxy(
+                    "GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S
+                )
+                daemon_status, _ = _extract_daemon_sandbox_view(raw)
+            except Exception:
+                daemon_status = "unknown"
+        return {
+            "ok": True,
+            "endpoints": [
+                self._format_endpoint(r, preview, daemon_status=daemon_status)
+                for r in rows
+            ],
+        }
+
+    def get_endpoint(
+        self,
+        tenant_id: str | None,
+        body: dict[str, Any],
+        *,
+        sandbox_id: str,
+        endpoint_ref: str,
+        **_: Any,
+    ) -> dict[str, Any]:
+        assert tenant_id is not None
+        preview = self._require_preview_server()
+        sbx_row = self._gateway.require_owned(tenant_id, sandbox_id)
+        incarnation_id = str(sbx_row.get("incarnation_id") or "")
+        row = self._gateway.registry.resolve_preview_endpoint(
+            sandbox_id, incarnation_id, endpoint_ref
+        )
+        if row is None:
+            raise _NotFound(f"unknown preview endpoint: {endpoint_ref}")
+        daemon_status = "running"
+        try:
+            raw = self._gateway.proxy(
+                "GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S
+            )
+            daemon_status, _ = _extract_daemon_sandbox_view(raw)
+        except Exception:
+            daemon_status = "unknown"
+        return {
+            "ok": True,
+            "endpoint": self._format_endpoint(row, preview, daemon_status=daemon_status),
+        }
+
+    def update_endpoint(
+        self,
+        tenant_id: str | None,
+        body: dict[str, Any],
+        *,
+        sandbox_id: str,
+        endpoint_ref: str,
+        **_: Any,
+    ) -> dict[str, Any]:
+        assert tenant_id is not None
+        preview = self._require_preview_server()
+        sbx_row = self._gateway.require_owned(tenant_id, sandbox_id)
+        incarnation_id = str(sbx_row.get("incarnation_id") or "")
+
+        access = None
+        if "access" in body and body["access"] is not None:
+            access = self._parse_access(body["access"], preview=preview)
+        preserve_host = None
+        if "preserve_host" in body and body["preserve_host"] is not None:
+            preserve_host = self._parse_preserve_host(body["preserve_host"])
+        expected_rev = body.get("expected_policy_revision")
+        if expected_rev is not None:
+            if isinstance(expected_rev, bool) or not isinstance(expected_rev, int):
+                raise _BadRequest("'expected_policy_revision' must be an integer")
+
+        updated, access_changed = self._gateway.registry.update_preview_endpoint(
+            sandbox_id=sandbox_id,
+            incarnation_id=incarnation_id,
+            endpoint_ref=endpoint_ref,
+            access=access,
+            preserve_host=preserve_host,
+            expected_policy_revision=expected_rev,
+        )
+        if updated is None:
+            raise _NotFound(f"unknown preview endpoint: {endpoint_ref}")
+        if access_changed:
+            preview.note_endpoint_policy_updated(
+                updated["endpoint_id"], int(updated["policy_revision"])
+            )
+        daemon_status = "running"
+        try:
+            raw = self._gateway.proxy(
+                "GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S
+            )
+            daemon_status, _ = _extract_daemon_sandbox_view(raw)
+        except Exception:
+            daemon_status = "unknown"
+        return {
+            "ok": True,
+            "endpoint": self._format_endpoint(updated, preview, daemon_status=daemon_status),
+        }
+
+    def release_endpoint(
+        self,
+        tenant_id: str | None,
+        body: dict[str, Any],
+        *,
+        sandbox_id: str,
+        endpoint_ref: str,
+        **_: Any,
+    ) -> dict[str, Any]:
+        assert tenant_id is not None
+        preview = self._require_preview_server()
+        sbx_row = self._gateway.require_owned(tenant_id, sandbox_id)
+        incarnation_id = str(sbx_row.get("incarnation_id") or "")
+        revoked = self._gateway.registry.revoke_preview_endpoint(
+            sandbox_id, incarnation_id, endpoint_ref
+        )
+        if revoked is None:
+            raise _NotFound(f"unknown preview endpoint: {endpoint_ref}")
+        preview.drain_endpoint(revoked["endpoint_id"])
+        return {"ok": True, "revoked_endpoint_id": revoked["endpoint_id"]}
+
+    def create_endpoint_grant(
+        self,
+        tenant_id: str | None,
+        body: dict[str, Any],
+        *,
+        sandbox_id: str,
+        endpoint_ref: str,
+        **_: Any,
+    ) -> dict[str, Any]:
+        assert tenant_id is not None
+        preview = self._require_preview_server()
+        sbx_row = self._gateway.require_owned(tenant_id, sandbox_id)
+        incarnation_id = str(sbx_row.get("incarnation_id") or "")
+        endpoint = self._gateway.registry.resolve_preview_endpoint(
+            sandbox_id, incarnation_id, endpoint_ref
+        )
+        if endpoint is None:
+            raise _NotFound(f"unknown preview endpoint: {endpoint_ref}")
+
+        kind = body.get("kind")
+        if kind not in ("api", "share"):
+            raise _BadRequest("'kind' must be 'api' or 'share'")
+
+        raw_ttl = body.get("expires_in", preview.config.grant_ttl_default_seconds)
+        if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
+            raise _BadRequest("'expires_in' must be an integer number of seconds")
+        if not (
+            preview.config.grant_ttl_min_seconds
+            <= raw_ttl
+            <= preview.config.grant_ttl_max_seconds
+        ):
+            raise _BadRequest(
+                f"'expires_in' must be between {preview.config.grant_ttl_min_seconds} "
+                f"and {preview.config.grant_ttl_max_seconds} seconds"
+            )
+        name = body.get("name")
+        if name is not None and not isinstance(name, str):
+            raise _BadRequest("'name' must be a string or null")
+
+        grant, plaintext = self._gateway.registry.create_preview_grant(
+            endpoint=endpoint,
+            kind=kind,
+            expires_in_seconds=raw_ttl,
+            name=name,
+        )
+        if kind == "api":
+            return {
+                "ok": True,
+                "grant": {
+                    **grant,
+                    "token": plaintext,
+                },
+            }
+        raw_path = body.get("path", "/")
+        if raw_path is not None and not isinstance(raw_path, str):
+            raise _BadRequest("'path' must be a string")
+        share_link = preview.share_url(
+            endpoint["guest_port"],
+            endpoint["route_id"],
+            plaintext,
+            path=sanitize_next_path(raw_path),
+        )
+        return {
+            "ok": True,
+            "grant": {
+                **grant,
+                "url": share_link,
+            },
+        }
+
+    def list_endpoint_grants(
+        self,
+        tenant_id: str | None,
+        body: dict[str, Any],
+        *,
+        sandbox_id: str,
+        endpoint_ref: str,
+        **_: Any,
+    ) -> dict[str, Any]:
+        assert tenant_id is not None
+        self._require_preview_server()
+        sbx_row = self._gateway.require_owned(tenant_id, sandbox_id)
+        incarnation_id = str(sbx_row.get("incarnation_id") or "")
+        endpoint = self._gateway.registry.resolve_preview_endpoint(
+            sandbox_id, incarnation_id, endpoint_ref
+        )
+        if endpoint is None:
+            raise _NotFound(f"unknown preview endpoint: {endpoint_ref}")
+        grants = self._gateway.registry.list_preview_grants(endpoint["endpoint_id"])
+        return {"ok": True, "grants": grants}
+
+    def revoke_endpoint_grant(
+        self,
+        tenant_id: str | None,
+        body: dict[str, Any],
+        *,
+        sandbox_id: str,
+        endpoint_ref: str,
+        grant_id: str,
+        **_: Any,
+    ) -> dict[str, Any]:
+        assert tenant_id is not None
+        preview = self._require_preview_server()
+        sbx_row = self._gateway.require_owned(tenant_id, sandbox_id)
+        incarnation_id = str(sbx_row.get("incarnation_id") or "")
+        endpoint = self._gateway.registry.resolve_preview_endpoint(
+            sandbox_id, incarnation_id, endpoint_ref
+        )
+        if endpoint is None:
+            raise _NotFound(f"unknown preview endpoint: {endpoint_ref}")
+        existed = self._gateway.registry.revoke_preview_grant(
+            endpoint["endpoint_id"], grant_id
+        )
+        if not existed:
+            raise _NotFound(f"unknown preview grant: {grant_id}")
+        preview.drain_grant(grant_id)
+        return {"ok": True, "revoked_grant_id": grant_id}
+
 
 _PRE_SUSPEND_SUBPATHS = {"/pause", "/stop", "/checkpoint-stop"}
 _POST_SYNC_SUBPATHS = {"/resume", "/start", "/restart", "/network/lease"}
@@ -740,38 +1117,38 @@ def _make_passthrough(gateway: "GatewayServer", method: str, timeout: float, sub
             and isinstance(payload, dict)
             and payload.get("leave_running", True) is False
         ):
-            had_ports = gateway.registry.has_ports(sandbox_id)
-            if had_ports:
-                gateway.port_manager.suspend_sandbox(sandbox_id)
+            had_ingress = gateway.registry.has_ingress(sandbox_id)
+            if had_ingress:
+                gateway.suspend_sandbox_ingress(sandbox_id)
             try:
                 return gateway.proxy(method, daemon_path, payload, timeout)
             except Exception:
-                if had_ports:
-                    gateway._best_effort_sync_sandbox_ports(sandbox_id)
+                if had_ingress:
+                    gateway._best_effort_sync_sandbox_ingress(sandbox_id)
                 raise
 
         if restore_fence:
-            had_ports = gateway.registry.has_ports(sandbox_id)
-            if had_ports:
-                gateway.port_manager.suspend_sandbox(sandbox_id)
+            had_ingress = gateway.registry.has_ingress(sandbox_id)
+            if had_ingress:
+                gateway.suspend_sandbox_ingress(sandbox_id)
             try:
                 return gateway.proxy(method, daemon_path, payload, timeout)
             finally:
-                if had_ports:
-                    gateway._best_effort_sync_sandbox_ports(sandbox_id)
+                if had_ingress:
+                    gateway._best_effort_sync_sandbox_ingress(sandbox_id)
 
         if release_lease_fence:
-            had_ports = gateway.registry.has_ports(sandbox_id)
-            if had_ports:
-                gateway.port_manager.suspend_sandbox(sandbox_id)
+            had_ingress = gateway.registry.has_ingress(sandbox_id)
+            if had_ingress:
+                gateway.suspend_sandbox_ingress(sandbox_id)
             try:
                 result = gateway.proxy(method, daemon_path, payload, timeout)
             except Exception:
-                if had_ports:
-                    gateway._best_effort_sync_sandbox_ports(sandbox_id)
+                if had_ingress:
+                    gateway._best_effort_sync_sandbox_ingress(sandbox_id)
                 raise
-            if had_ports:
-                gateway.release_sandbox_ports(sandbox_id)
+            if had_ingress:
+                gateway.release_sandbox_ingress(sandbox_id)
             return result
 
         if promotion_fence:
@@ -786,7 +1163,7 @@ def _make_passthrough(gateway: "GatewayServer", method: str, timeout: float, sub
 
         result = gateway.proxy(method, daemon_path, payload, timeout)
         if post_sync:
-            gateway._best_effort_sync_sandbox_ports(sandbox_id)
+            gateway._best_effort_sync_sandbox_ingress(sandbox_id)
         return result
 
     def handler(
@@ -892,6 +1269,9 @@ class _JsonHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         self._dispatch("POST")
 
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._dispatch("PATCH")
+
     def do_DELETE(self) -> None:  # noqa: N802
         self._dispatch("DELETE")
 
@@ -953,6 +1333,15 @@ def _build_handler(gateway: "GatewayServer"):
         ("POST", f"{API_PREFIX}/sandboxes/{{sandbox_id}}/ports", True, routes.expose_port),
         ("GET", f"{API_PREFIX}/sandboxes/{{sandbox_id}}/ports", True, routes.list_ports),
         ("DELETE", f"{API_PREFIX}/sandboxes/{{sandbox_id}}/ports/{{guest_port}}", True, routes.release_port),
+        # Issue #15: authenticated HTTPS preview endpoint routes
+        ("POST", f"{API_PREFIX}/sandboxes/{{sandbox_id}}/endpoints", True, routes.expose_endpoint),
+        ("GET", f"{API_PREFIX}/sandboxes/{{sandbox_id}}/endpoints", True, routes.list_endpoints),
+        ("GET", f"{API_PREFIX}/sandboxes/{{sandbox_id}}/endpoints/{{endpoint_ref}}", True, routes.get_endpoint),
+        ("PATCH", f"{API_PREFIX}/sandboxes/{{sandbox_id}}/endpoints/{{endpoint_ref}}", True, routes.update_endpoint),
+        ("DELETE", f"{API_PREFIX}/sandboxes/{{sandbox_id}}/endpoints/{{endpoint_ref}}", True, routes.release_endpoint),
+        ("POST", f"{API_PREFIX}/sandboxes/{{sandbox_id}}/endpoints/{{endpoint_ref}}/grants", True, routes.create_endpoint_grant),
+        ("GET", f"{API_PREFIX}/sandboxes/{{sandbox_id}}/endpoints/{{endpoint_ref}}/grants", True, routes.list_endpoint_grants),
+        ("DELETE", f"{API_PREFIX}/sandboxes/{{sandbox_id}}/endpoints/{{endpoint_ref}}/grants/{{grant_id}}", True, routes.revoke_endpoint_grant),
         # S5 full-access: runtime helper route
         ("POST", f"{API_PREFIX}/runtime/write_bundle_spec", True,
          _make_global_passthrough(gateway, "POST", _FAST_TIMEOUT_S)),
@@ -1010,6 +1399,36 @@ def _build_handler(gateway: "GatewayServer"):
                 )
             except _BadRequest as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            except _Forbidden as exc:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": str(exc), "error_type": exc.error_type},
+                )
+            except _ServiceUnavailable as exc:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"ok": False, "error": str(exc), "error_type": exc.error_type},
+                )
+            except EndpointConfigConflict as exc:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {
+                        "ok": False,
+                        "error": str(exc),
+                        "error_type": "endpoint_config_conflict",
+                    },
+                )
+            except PolicyRevisionConflict as exc:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {
+                        "ok": False,
+                        "error": str(exc),
+                        "error_type": "policy_revision_conflict",
+                        "expected_policy_revision": exc.expected,
+                        "actual_policy_revision": exc.actual,
+                    },
+                )
             except _NotFound as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
             except _SandboxLost as exc:
@@ -1224,6 +1643,36 @@ def _build_admin_handler(gateway: "GatewayServer"):
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             except _BadRequest as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            except _Forbidden as exc:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": str(exc), "error_type": exc.error_type},
+                )
+            except _ServiceUnavailable as exc:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"ok": False, "error": str(exc), "error_type": exc.error_type},
+                )
+            except EndpointConfigConflict as exc:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {
+                        "ok": False,
+                        "error": str(exc),
+                        "error_type": "endpoint_config_conflict",
+                    },
+                )
+            except PolicyRevisionConflict as exc:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {
+                        "ok": False,
+                        "error": str(exc),
+                        "error_type": "policy_revision_conflict",
+                        "expected_policy_revision": exc.expected,
+                        "actual_policy_revision": exc.actual,
+                    },
+                )
             except _NotFound as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
             except Exception as exc:
@@ -1241,6 +1690,38 @@ def _build_admin_handler(gateway: "GatewayServer"):
 # ---------------------------------------------------------------------------
 
 
+def _preview_config_from_env() -> PreviewConfig | None:
+    """Build PreviewConfig from CRAB_PREVIEW_* env vars when CRAB_PREVIEW_DOMAIN is set."""
+    domain = os.environ.get("CRAB_PREVIEW_DOMAIN", "").strip()
+    if not domain:
+        return None
+    bind = os.environ.get("CRAB_PREVIEW_BIND", "127.0.0.1:8701").strip()
+    b_host, _, b_port_raw = bind.rpartition(":")
+    if not b_host or not b_port_raw.isdigit():
+        raise ValueError(f"invalid CRAB_PREVIEW_BIND (expected HOST:PORT): {bind!r}")
+    scheme = os.environ.get("CRAB_PREVIEW_SCHEME", "https").strip().lower()
+    raw_pub_port = os.environ.get("CRAB_PREVIEW_PUBLIC_PORT", "").strip()
+    public_port = int(raw_pub_port) if raw_pub_port.isdigit() else None
+    allow_public = os.environ.get("CRAB_PREVIEW_ALLOW_PUBLIC", "true").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    cert_raw = os.environ.get("CRAB_PREVIEW_TLS_CERT", "").strip()
+    key_raw = os.environ.get("CRAB_PREVIEW_TLS_KEY", "").strip()
+    return PreviewConfig(
+        public_domain=domain,
+        bind_host=b_host,
+        bind_port=int(b_port_raw),
+        external_scheme=scheme,
+        public_port=public_port,
+        allow_public=allow_public,
+        tls_cert=Path(cert_raw) if cert_raw else None,
+        tls_key=Path(key_raw) if key_raw else None,
+    )
+
+
 class GatewayServer:
     """The crab-gateway process."""
 
@@ -1256,6 +1737,7 @@ class GatewayServer:
         port: int = DEFAULT_BIND_PORT,
         admin_socket_path: Path | None = None,
         advertise_host: str | None = None,
+        preview_config: PreviewConfig | None = None,
     ) -> None:
         self._data_dir = (data_dir or default_data_dir()).expanduser().resolve()
         self._client = daemon_client or DaemonClient(daemon_socket)
@@ -1270,6 +1752,10 @@ class GatewayServer:
         self._admin_socket_path = (
             (admin_socket_path or default_admin_socket_path()).expanduser().resolve()
         )
+        self._preview_config: PreviewConfig | None = (
+            preview_config if preview_config is not None else _preview_config_from_env()
+        )
+        self._preview_server: PreviewServer | None = None
         self._registry: GatewayRegistry | None = None
         self._http_server: ThreadingHTTPServer | None = None
         self._admin_server = None
@@ -1280,6 +1766,10 @@ class GatewayServer:
         self._reconcile_interval: float = float(
             os.environ.get("CRAB_GATEWAY_RECONCILE_S", self._RECONCILE_INTERVAL_S)
         )
+
+    @property
+    def preview_server(self) -> PreviewServer | None:
+        return self._preview_server
 
     def public_port_url(
         self, host_port: int, request_host: str | None = None
@@ -1309,58 +1799,86 @@ class GatewayServer:
             host = f"[{host}]"
         return f"tcp://{host}:{int(host_port)}"
 
+    def suspend_sandbox_ingress(self, sandbox_id: str) -> None:
+        """Fence both L4 PortForwarders and L7 preview streams for sandbox_id."""
+        self._port_manager.suspend_sandbox(sandbox_id)
+        if self._preview_server is not None:
+            self._preview_server.fence_sandbox(sandbox_id)
+
     def release_sandbox_ports(self, sandbox_id: str) -> list[int]:
         """Revoke all persisted and live port forwarders for sandbox_id."""
         host_ports = self.registry.release_all_ports(sandbox_id)
         self._port_manager.release_all(sandbox_id, host_ports)
         return host_ports
 
-    def sync_sandbox_ports(
+    def release_sandbox_ingress(self, sandbox_id: str) -> None:
+        """Revoke all L4 ports and L7 preview endpoints/grants for sandbox_id."""
+        self.release_sandbox_ports(sandbox_id)
+        revoked_eids = self.registry.revoke_sandbox_preview_endpoints(sandbox_id)
+        if self._preview_server is not None:
+            for eid in revoked_eids:
+                self._preview_server.drain_endpoint(eid)
+            self._preview_server.remove_sandbox(sandbox_id)
+
+    def sync_sandbox_ingress(
         self, sandbox_id: str
     ) -> tuple[str | None, str | None]:
-        """Reconcile a sandbox's port forwarders with live daemon state.
-
-        Returns ``(status, guest_ip)`` when synchronized, or ``(None, None)``
-        if the sandbox has no exposed ports (performing zero daemon RPCs) or
-        its ports were revoked because the sandbox/lease is gone.
-        """
-        if not self.registry.has_ports(sandbox_id):
+        """Reconcile a sandbox's L4 port forwarders and L7 preview targets with
+        live daemon state. Performs zero daemon RPCs when no ingress is exposed."""
+        if not self.registry.has_ingress(sandbox_id):
             return None, None
         try:
             raw = self.proxy("GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S)
         except _NotFound:
-            self.release_sandbox_ports(sandbox_id)
+            self.release_sandbox_ingress(sandbox_id)
             return None, None
         except _DaemonError as exc:
             if exc.status_code == 404:
-                self.release_sandbox_ports(sandbox_id)
+                self.release_sandbox_ingress(sandbox_id)
                 return None, None
             raise
         status, metadata = _extract_daemon_sandbox_view(raw)
         try:
             guest_ip = _port_forward_guest_ip(sandbox_id, metadata)
         except _BadRequest:
-            self.release_sandbox_ports(sandbox_id)
+            self.release_sandbox_ingress(sandbox_id)
             return status, None
-        self.registry.update_sandbox_ports_guest_ip(sandbox_id, guest_ip)
-        if status == "running":
-            self._port_manager.activate_sandbox(sandbox_id, guest_ip)
-        else:
-            self._port_manager.suspend_sandbox(sandbox_id)
+        if self.registry.has_ports(sandbox_id):
+            self.registry.update_sandbox_ports_guest_ip(sandbox_id, guest_ip)
+            if status == "running":
+                self._port_manager.activate_sandbox(sandbox_id, guest_ip)
+            else:
+                self._port_manager.suspend_sandbox(sandbox_id)
+        if self.registry.has_preview_endpoints(sandbox_id):
+            self.registry.update_sandbox_preview_guest_ip(sandbox_id, guest_ip)
+            if self._preview_server is not None:
+                self._preview_server.register_or_update_sandbox(
+                    sandbox_id, guest_ip, running=(status == "running")
+                )
         return status, guest_ip
 
-    def _best_effort_sync_sandbox_ports(
+    def sync_sandbox_ports(
+        self, sandbox_id: str
+    ) -> tuple[str | None, str | None]:
+        return self.sync_sandbox_ingress(sandbox_id)
+
+    def _best_effort_sync_sandbox_ingress(
         self, sandbox_id: str
     ) -> tuple[str | None, str | None]:
         try:
-            return self.sync_sandbox_ports(sandbox_id)
+            return self.sync_sandbox_ingress(sandbox_id)
         except Exception as exc:
             logger.warning(
-                "port state sync failed for %s (keeping fenced state): %s",
+                "ingress state sync failed for %s (keeping fenced state): %s",
                 sandbox_id,
                 exc,
             )
             return None, None
+
+    def _best_effort_sync_sandbox_ports(
+        self, sandbox_id: str
+    ) -> tuple[str | None, str | None]:
+        return self._best_effort_sync_sandbox_ingress(sandbox_id)
 
     def _proxy_with_promotion_port_fencing(
         self,
@@ -1372,14 +1890,9 @@ class GatewayServer:
         payload: dict[str, Any] | None,
         timeout: float,
     ) -> dict[str, Any]:
-        """Fence exposed ports around fork promotion / txn commit.
-
-        When a tenant has no exposed ports, performs zero extra daemon RPCs.
-        Otherwise suspends both source and fork forwarders before the daemon
-        swaps network leases, then retargets source ports to the new guest_ip
-        and revokes fork ports if the fork lost its lease or was replaced.
-        """
-        if self.registry.count_tenant_ports(tenant_id) == 0:
+        """Fence exposed L4 ports and L7 preview endpoints around fork promotion
+        / txn commit. Zero extra daemon RPCs when the tenant has no ingress."""
+        if self.registry.count_tenant_ingress(tenant_id) == 0:
             return self.proxy("POST", daemon_path, payload, timeout)
 
         fork_id: str | None = None
@@ -1399,7 +1912,7 @@ class GatewayServer:
                         fork_id = raw_fork
             except Exception as exc:
                 logger.debug(
-                    "promotion port fencing: unable to inspect active txn for %s: %s",
+                    "promotion ingress fencing: unable to inspect active txn for %s: %s",
                     sandbox_id,
                     exc,
                 )
@@ -1411,21 +1924,23 @@ class GatewayServer:
             fork_row = self.registry.get_sandbox(fork_id)
             fork_owned = fork_row is not None and fork_row["tenant_id"] == tenant_id
 
-        source_had_ports = self.registry.has_ports(sandbox_id)
-        fork_had_ports = fork_owned and fork_id is not None and self.registry.has_ports(fork_id)
+        source_had_ingress = self.registry.has_ingress(sandbox_id)
+        fork_had_ingress = (
+            fork_owned and fork_id is not None and self.registry.has_ingress(fork_id)
+        )
 
-        if source_had_ports:
-            self._port_manager.suspend_sandbox(sandbox_id)
-        if fork_had_ports and fork_id is not None:
-            self._port_manager.suspend_sandbox(fork_id)
+        if source_had_ingress:
+            self.suspend_sandbox_ingress(sandbox_id)
+        if fork_had_ingress and fork_id is not None:
+            self.suspend_sandbox_ingress(fork_id)
 
         try:
             return self.proxy("POST", daemon_path, payload, timeout)
         finally:
             source_guest_ip: str | None = None
-            if source_had_ports:
-                _, source_guest_ip = self._best_effort_sync_sandbox_ports(sandbox_id)
-            if fork_had_ports and fork_id is not None:
+            if source_had_ingress:
+                _, source_guest_ip = self._best_effort_sync_sandbox_ingress(sandbox_id)
+            if fork_had_ingress and fork_id is not None:
                 self._reconcile_promoted_fork_ports(
                     sandbox_id=sandbox_id,
                     fork_id=fork_id,
@@ -1439,26 +1954,26 @@ class GatewayServer:
         fork_id: str,
         source_guest_ip: str | None,
     ) -> None:
-        """After promotion, revoke fork ports if the fork lost its lease to
+        """After promotion, revoke fork ingress if the fork lost its lease to
         the source sandbox; otherwise reconcile normally."""
         try:
             raw_fork = self.proxy("GET", f"/sandboxes/{fork_id}", None, _FAST_TIMEOUT_S)
         except _NotFound:
-            self.release_sandbox_ports(fork_id)
+            self.release_sandbox_ingress(fork_id)
             return
         except _DaemonError as exc:
             if exc.status_code == 404:
-                self.release_sandbox_ports(fork_id)
+                self.release_sandbox_ingress(fork_id)
                 return
             logger.warning(
-                "promotion port reconcile failed for fork %s (keeping fenced): %s",
+                "promotion ingress reconcile failed for fork %s (keeping fenced): %s",
                 fork_id,
                 exc,
             )
             return
         except Exception as exc:
             logger.warning(
-                "promotion port reconcile failed for fork %s (keeping fenced): %s",
+                "promotion ingress reconcile failed for fork %s (keeping fenced): %s",
                 fork_id,
                 exc,
             )
@@ -1468,7 +1983,7 @@ class GatewayServer:
         try:
             fork_guest_ip = _port_forward_guest_ip(fork_id, fork_meta)
         except _BadRequest:
-            self.release_sandbox_ports(fork_id)
+            self.release_sandbox_ingress(fork_id)
             return
 
         if source_guest_ip is None:
@@ -1483,14 +1998,21 @@ class GatewayServer:
 
         if source_guest_ip is not None and fork_guest_ip == source_guest_ip:
             # The fork's IP lease was transferred to the promoted source.
-            self.release_sandbox_ports(fork_id)
+            self.release_sandbox_ingress(fork_id)
             return
 
-        self.registry.update_sandbox_ports_guest_ip(fork_id, fork_guest_ip)
-        if fork_status == "running":
-            self._port_manager.activate_sandbox(fork_id, fork_guest_ip)
-        else:
-            self._port_manager.suspend_sandbox(fork_id)
+        if self.registry.has_ports(fork_id):
+            self.registry.update_sandbox_ports_guest_ip(fork_id, fork_guest_ip)
+            if fork_status == "running":
+                self._port_manager.activate_sandbox(fork_id, fork_guest_ip)
+            else:
+                self._port_manager.suspend_sandbox(fork_id)
+        if self.registry.has_preview_endpoints(fork_id):
+            self.registry.update_sandbox_preview_guest_ip(fork_id, fork_guest_ip)
+            if self._preview_server is not None:
+                self._preview_server.register_or_update_sandbox(
+                    fork_id, fork_guest_ip, running=(fork_status == "running")
+                )
 
     @property
     def registry(self) -> GatewayRegistry:
@@ -1650,15 +2172,44 @@ class GatewayServer:
         lost_ids = self.registry.mark_missing_lost(present)
         if lost_ids:
             for sid in lost_ids:
-                self.release_sandbox_ports(sid)
+                self.release_sandbox_ingress(sid)
             logger.warning("periodic reconcile: marked %d sandboxes lost", len(lost_ids))
         self._reconcile_ports(daemon_rows)
+        self._reconcile_preview_endpoints(daemon_rows)
         orphans = present - self.registry.all_tracked_ids()
         if orphans:
             logger.info(
                 "periodic reconcile: %d daemon orphans (not in registry)", len(orphans)
             )
         self._reap_idle_sandboxes(daemon_status)
+
+    def _reconcile_preview_endpoints(
+        self, daemon_rows: dict[str, dict[str, Any]]
+    ) -> None:
+        if self._preview_server is None:
+            return
+        endpoints = self.registry.list_all_active_preview_endpoints()
+        if not endpoints:
+            return
+        by_sandbox: dict[str, list[dict[str, Any]]] = {}
+        for ep in endpoints:
+            by_sandbox.setdefault(str(ep["sandbox_id"]), []).append(ep)
+        for sid, eps in by_sandbox.items():
+            row = daemon_rows.get(sid)
+            if row is None:
+                self.release_sandbox_ingress(sid)
+                continue
+            status, metadata = _extract_daemon_sandbox_view(row)
+            try:
+                guest_ip = _port_forward_guest_ip(sid, metadata)
+            except _BadRequest:
+                self.release_sandbox_ingress(sid)
+                continue
+            if any(e.get("guest_ip") != guest_ip for e in eps):
+                self.registry.update_sandbox_preview_guest_ip(sid, guest_ip)
+            self._preview_server.register_or_update_sandbox(
+                sid, guest_ip, running=(status == "running")
+            )
 
     def _reconcile_ports(self, daemon_rows: dict[str, dict[str, Any]]) -> None:
         """Ensure persisted port forwarders match live daemon status & guest_ip."""
@@ -1696,6 +2247,11 @@ class GatewayServer:
         for row in self.registry.list_active_with_idle():
             sid = str(row["sandbox_id"])
             if daemon_status.get(sid, "").lower() != "running":
+                continue
+            if (
+                self._preview_server is not None
+                and self._preview_server.has_active_traffic(sid)
+            ):
                 continue
             if not _idle_timeout_expired(row, now_ts):
                 continue
@@ -1781,9 +2337,9 @@ class GatewayServer:
     ) -> dict[str, Any]:
         result: dict[str, Any]
         if action == "pause":
-            had_ports = self.registry.has_ports(sandbox_id)
-            if had_ports:
-                self._port_manager.suspend_sandbox(sandbox_id)
+            had_ingress = self.registry.has_ingress(sandbox_id)
+            if had_ingress:
+                self.suspend_sandbox_ingress(sandbox_id)
             try:
                 result = self.proxy(
                     "POST",
@@ -1792,14 +2348,14 @@ class GatewayServer:
                     _RECLAIM_TIMEOUT_S,
                 )
             except Exception:
-                if had_ports:
-                    self._best_effort_sync_sandbox_ports(sandbox_id)
+                if had_ingress:
+                    self._best_effort_sync_sandbox_ingress(sandbox_id)
                 raise
             logger.info("idle reclaim: paused %s", sandbox_id)
         elif action == "stop":
-            had_ports = self.registry.has_ports(sandbox_id)
-            if had_ports:
-                self._port_manager.suspend_sandbox(sandbox_id)
+            had_ingress = self.registry.has_ingress(sandbox_id)
+            if had_ingress:
+                self.suspend_sandbox_ingress(sandbox_id)
             try:
                 result = self.proxy(
                     "POST",
@@ -1808,16 +2364,16 @@ class GatewayServer:
                     _RECLAIM_TIMEOUT_S,
                 )
             except Exception:
-                if had_ports:
-                    self._best_effort_sync_sandbox_ports(sandbox_id)
+                if had_ingress:
+                    self._best_effort_sync_sandbox_ingress(sandbox_id)
                 raise
             logger.info("idle reclaim: stopped %s", sandbox_id)
         elif action == "checkpoint_stop":
             if checkpoint_id is None:
                 raise ValueError("checkpoint_stop requires a preallocated checkpoint id")
-            had_ports = self.registry.has_ports(sandbox_id)
-            if had_ports:
-                self._port_manager.suspend_sandbox(sandbox_id)
+            had_ingress = self.registry.has_ingress(sandbox_id)
+            if had_ingress:
+                self.suspend_sandbox_ingress(sandbox_id)
             try:
                 result = self.proxy(
                     "POST",
@@ -1826,8 +2382,8 @@ class GatewayServer:
                     _RECLAIM_TIMEOUT_S,
                 )
             except Exception:
-                if had_ports:
-                    self._best_effort_sync_sandbox_ports(sandbox_id)
+                if had_ingress:
+                    self._best_effort_sync_sandbox_ingress(sandbox_id)
                 raise
             if (
                 not result.get("ok")
@@ -1836,8 +2392,8 @@ class GatewayServer:
                 or str(result.get("checkpoint_id")) != checkpoint_id
                 or not result.get("stopped")
             ):
-                if had_ports:
-                    self._best_effort_sync_sandbox_ports(sandbox_id)
+                if had_ingress:
+                    self._best_effort_sync_sandbox_ingress(sandbox_id)
                 return {**result, "ok": False}
             logger.info(
                 "idle reclaim: checkpoint=%s + stopped %s",
@@ -1845,7 +2401,7 @@ class GatewayServer:
                 sandbox_id,
             )
         elif action == "kill":
-            self.release_sandbox_ports(sandbox_id)
+            self.release_sandbox_ingress(sandbox_id)
             result = self.proxy(
                 "DELETE", f"/sandboxes/{sandbox_id}", None, _RECLAIM_TIMEOUT_S
             )
@@ -1927,6 +2483,48 @@ class GatewayServer:
                 rebuilt, cleaned,
             )
 
+    def _rehydrate_preview_endpoints(self) -> None:
+        """Seed PreviewServer targets for persisted active preview endpoints."""
+        endpoints = self.registry.list_all_active_preview_endpoints()
+        if not endpoints:
+            return
+        active_ids = self.registry.active_sandbox_ids()
+        listing = self.proxy("GET", "/sandboxes", None, _FAST_TIMEOUT_S)
+        daemon_rows = {
+            str(row.get("sandbox_id")): row
+            for row in listing.get("sandboxes") or []
+            if row.get("sandbox_id")
+        }
+        seen_sids: set[str] = set()
+        for ep in endpoints:
+            sid = str(ep["sandbox_id"])
+            if sid in seen_sids:
+                continue
+            seen_sids.add(sid)
+            sbx_row = self.registry.get_sandbox(sid)
+            if (
+                sid not in active_ids
+                or sbx_row is None
+                or sbx_row.get("incarnation_id") != ep["incarnation_id"]
+            ):
+                self.registry.revoke_sandbox_preview_endpoints(sid)
+                continue
+            row = daemon_rows.get(sid)
+            if row is None:
+                self.registry.revoke_sandbox_preview_endpoints(sid)
+                continue
+            status, metadata = _extract_daemon_sandbox_view(row)
+            try:
+                guest_ip = _port_forward_guest_ip(sid, metadata)
+            except _BadRequest:
+                self.registry.revoke_sandbox_preview_endpoints(sid)
+                continue
+            self.registry.update_sandbox_preview_guest_ip(sid, guest_ip)
+            if self._preview_server is not None:
+                self._preview_server.register_or_update_sandbox(
+                    sid, guest_ip, running=(status == "running")
+                )
+
     # ----- lifecycle ------------------------------------------------------
 
     def start(self) -> None:
@@ -1938,7 +2536,15 @@ class GatewayServer:
             # Fail fast when the daemon is unreachable at boot — a gateway
             # that cannot see its daemon has nothing truthful to serve.
             self.reconcile()
+            if self._preview_config is not None:
+                self._preview_server = PreviewServer(
+                    self._preview_config,
+                    self._registry,
+                    on_sandbox_activity=self._registry.touch,
+                )
+                self._preview_server.start()
             self._rehydrate_ports()
+            self._rehydrate_preview_endpoints()
             handler = _build_handler(self)
 
             class _HighBacklogHTTPServer(ThreadingHTTPServer):
@@ -1986,6 +2592,12 @@ class GatewayServer:
                 self._admin_socket_path.unlink()
         except OSError:
             pass
+        if self._preview_server is not None:
+            try:
+                self._preview_server.stop()
+            except Exception:
+                logger.exception("preview server shutdown failed")
+            self._preview_server = None
         if self._registry is not None:
             self._registry.close()
             self._registry = None

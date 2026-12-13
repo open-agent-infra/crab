@@ -60,7 +60,9 @@ jobs:
             tests.test_fork_wiring.EngineForkPointTests \
             tests.test_fork_wiring.ForkNetworkNamespaceRetargetTests \
             tests.test_restore_chain_validation \
+            tests.test_sandbox_network_contract \
             tests.test_port_proxy \
+            tests.test_preview_endpoints \
             tests.test_zfs_async_destroy
 
       - name: Run TLS tests

@@ -18,6 +18,7 @@ from typing import Any
 
 from ..daemon.transport import DaemonClient, DaemonRequestError
 from ..resources import parse_memory_bytes
+from .preview import PreviewConfig
 from .server import (
     DEFAULT_BIND_HOST,
     DEFAULT_BIND_PORT,
@@ -71,6 +72,33 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     if not host or not port_raw.isdigit():
         print(f"invalid --bind (expected HOST:PORT): {args.bind}", file=sys.stderr)
         return 2
+    preview_config: PreviewConfig | None = None
+    preview_domain = (
+        args.preview_domain
+        if args.preview_domain is not None
+        else os.environ.get("CRAB_PREVIEW_DOMAIN", "")
+    ).strip()
+    if preview_domain:
+        p_bind = args.preview_bind or os.environ.get("CRAB_PREVIEW_BIND", "127.0.0.1:8701")
+        p_host, _, p_port_raw = p_bind.rpartition(":")
+        if not p_host or not p_port_raw.isdigit():
+            print(
+                f"invalid --preview-bind (expected HOST:PORT): {p_bind}",
+                file=sys.stderr,
+            )
+            return 2
+        tls_cert = Path(args.preview_tls_cert) if args.preview_tls_cert else None
+        tls_key = Path(args.preview_tls_key) if args.preview_tls_key else None
+        preview_config = PreviewConfig(
+            public_domain=preview_domain,
+            bind_host=p_host,
+            bind_port=int(p_port_raw),
+            external_scheme=args.preview_scheme,
+            public_port=args.preview_public_port,
+            allow_public=bool(args.preview_allow_public),
+            tls_cert=tls_cert,
+            tls_key=tls_key,
+        )
     gateway = GatewayServer(
         data_dir=args.data_dir,
         daemon_socket=args.daemon_socket,
@@ -78,6 +106,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         port=int(port_raw),
         admin_socket_path=args.admin_socket,
         advertise_host=args.advertise_host,
+        preview_config=preview_config,
     )
     try:
         gateway.start()
@@ -196,6 +225,52 @@ def main(argv: list[str] | None = None) -> int:
         help="Host/IP advertised in exposed port URLs (default: "
         "$CRAB_GATEWAY_ADVERTISE_HOST, then the request Host header, "
         "then non-wildcard --bind host).",
+    )
+    serve_p.add_argument(
+        "--preview-domain",
+        default=None,
+        help="Base wildcard domain for authenticated HTTPS preview endpoints "
+        "(e.g. preview.example.com; default: $CRAB_PREVIEW_DOMAIN). Unset disables previews.",
+    )
+    serve_p.add_argument(
+        "--preview-bind",
+        default=None,
+        help="HOST:PORT for the isolated asyncio preview data plane "
+        "(default: $CRAB_PREVIEW_BIND or 127.0.0.1:8701).",
+    )
+    serve_p.add_argument(
+        "--preview-scheme",
+        choices=("https", "http"),
+        default=os.environ.get("CRAB_PREVIEW_SCHEME", "https"),
+        help="External scheme for preview URLs and cookie security (default: https).",
+    )
+    serve_p.add_argument(
+        "--preview-public-port",
+        type=int,
+        default=(
+            int(os.environ["CRAB_PREVIEW_PUBLIC_PORT"])
+            if os.environ.get("CRAB_PREVIEW_PUBLIC_PORT")
+            else None
+        ),
+        help="Optional non-standard external port advertised in preview URLs.",
+    )
+    serve_p.add_argument(
+        "--preview-allow-public",
+        action=argparse.BooleanOptionalAction,
+        default=os.environ.get("CRAB_PREVIEW_ALLOW_PUBLIC", "true").strip().lower()
+        not in ("0", "false", "no", "off"),
+        help="Allow tenants to explicitly publish access='public' preview endpoints "
+        "(use --no-preview-allow-public to globally restrict to private endpoints).",
+    )
+    serve_p.add_argument(
+        "--preview-tls-cert",
+        default=os.environ.get("CRAB_PREVIEW_TLS_CERT") or None,
+        help="Optional TLS certificate PEM for built-in preview HTTPS termination.",
+    )
+    serve_p.add_argument(
+        "--preview-tls-key",
+        default=os.environ.get("CRAB_PREVIEW_TLS_KEY") or None,
+        help="Optional TLS private key PEM for built-in preview HTTPS termination.",
     )
     serve_p.add_argument(
         "--daemon-socket",

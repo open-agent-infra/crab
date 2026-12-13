@@ -336,6 +336,24 @@ class _Routes:
         self._daemon.request_shutdown()
         return {"ok": True, "scheduled": True}
 
+    def _attach_lease_generation(
+        self, eng: Any, sandbox_id: SandboxId, serialized: dict[str, Any]
+    ) -> dict[str, Any]:
+        net_mgr = getattr(eng, "_network_manager", None)
+        lease_for = getattr(net_mgr, "lease_for", None)
+        if callable(lease_for):
+            try:
+                lease = lease_for(sandbox_id)
+            except Exception:
+                lease = None
+            if lease is not None:
+                gen = getattr(lease, "lease_generation", None)
+                if isinstance(gen, int):
+                    meta = dict(serialized.get("metadata") or {})
+                    meta["lease_generation"] = gen
+                    serialized = {**serialized, "metadata": meta}
+        return serialized
+
     def list_sandboxes(self, body: dict[str, Any], **_: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
         rows: list[dict[str, Any]] = []
@@ -344,7 +362,11 @@ class _Routes:
                 description = eng.runtime.describe(sandbox_id)
             except KeyError:
                 continue
-            rows.append(_serialize_description(description))
+            rows.append(
+                self._attach_lease_generation(
+                    eng, sandbox_id, _serialize_description(description)
+                )
+            )
         return {"ok": True, "sandboxes": rows}
 
     def describe_sandbox(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
@@ -361,7 +383,9 @@ class _Routes:
             logger.debug("inspect_runtime failed for %s", sandbox_id, exc_info=True)
         return {
             "ok": True,
-            "description": _serialize_description(description),
+            "description": self._attach_lease_generation(
+                eng, sid, _serialize_description(description)
+            ),
             "runtime_state": _serialize_runtime_state(runtime_state) if runtime_state else None,
         }
 

@@ -218,6 +218,16 @@ class DaemonClient:
         body = b"" if payload is None else json.dumps(payload).encode("utf-8")
         return self._request_json("POST", path, body=body, timeout_seconds=timeout_seconds)
 
+    def patch_json(
+        self,
+        path: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        body = b"" if payload is None else json.dumps(payload).encode("utf-8")
+        return self._request_json("PATCH", path, body=body, timeout_seconds=timeout_seconds)
+
     def delete(self, path: str, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         return self._request_json("DELETE", path, body=None, timeout_seconds=timeout_seconds)
 

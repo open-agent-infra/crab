@@ -106,6 +106,7 @@ class BenchmarkNetworkLease:
     host_veth_name: str
     guest_veth_name: str
     guest_ip: str
+    lease_generation: int = 1
 
 
 class BenchmarkNetworkManager:
@@ -114,6 +115,7 @@ class BenchmarkNetworkManager:
         self._bridge_ip = "10.250.0.1"
         self._network_cidr = _DEFAULT_BENCHMARK_NETWORK_CIDR
         self._ip_cursor = 2
+        self._lease_generation_seq = 0
         self._free_ip_indices: list[int] = []
         self._quarantined_ip_indices: set[int] = set()
         self._leases: dict[SandboxId, BenchmarkNetworkLease] = {}
@@ -417,6 +419,7 @@ class BenchmarkNetworkManager:
                         resources=tuple(leaked_resources),
                     ) from exc
                 raise
+            self._lease_generation_seq += 1
             lease = BenchmarkNetworkLease(
                 sandbox_id=sandbox_id,
                 namespace_name=namespace_name,
@@ -424,6 +427,7 @@ class BenchmarkNetworkManager:
                 host_veth_name=host_veth_name,
                 guest_veth_name=guest_veth_name,
                 guest_ip=guest_ip,
+                lease_generation=self._lease_generation_seq,
             )
             self._leases[sandbox_id] = lease
             logger.info(
@@ -526,7 +530,12 @@ class BenchmarkNetworkManager:
                 self._ip_to_sandbox.pop(outgoing.guest_ip, None)
             # 2. re-key the incoming record onto the target identity.
             del self._leases[from_sandbox_id]
-            transferred = replace(incoming, sandbox_id=to_sandbox_id)
+            self._lease_generation_seq += 1
+            transferred = replace(
+                incoming,
+                sandbox_id=to_sandbox_id,
+                lease_generation=self._lease_generation_seq,
+            )
             self._leases[to_sandbox_id] = transferred
             # 3. attribution follows the address.
             self._ip_to_sandbox[transferred.guest_ip] = to_sandbox_id

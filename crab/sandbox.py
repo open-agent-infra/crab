@@ -38,6 +38,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator
+from urllib.parse import urlsplit
 
 from .errors import ImageCompatibilityError, SandboxCreateCleanupError
 from .ids import CheckpointId, SandboxId
@@ -747,14 +748,30 @@ class _PortsNamespace:
         result = client.get_json(
             f"/sandboxes/{self._sandbox.sandbox_id}/ports",
         )
-        return [
-            PortAllocation(
-                host_port=int(p["host_port"]),
-                guest_port=int(p["guest_port"]),
-                url=f"tcp://unknown:{p['host_port']}",
+        fallback_host = getattr(client, "_host", None) or "127.0.0.1"
+        if ":" in fallback_host and not fallback_host.startswith("["):
+            fallback_host = f"[{fallback_host}]"
+        allocations: list[PortAllocation] = []
+        for p in result.get("ports") or []:
+            host_port = int(p["host_port"])
+            guest_port = int(p["guest_port"])
+            raw_url = p.get("url")
+            if (
+                isinstance(raw_url, str)
+                and raw_url.strip()
+                and not raw_url.startswith("tcp://unknown:")
+            ):
+                url = raw_url
+            else:
+                url = f"tcp://{fallback_host}:{host_port}"
+            allocations.append(
+                PortAllocation(
+                    host_port=host_port,
+                    guest_port=guest_port,
+                    url=url,
+                )
             )
-            for p in result.get("ports") or []
-        ]
+        return allocations
 
     def release(self, port: int) -> None:
         """Release a port allocation."""
@@ -2329,21 +2346,55 @@ class Sandbox:
     def get_host(self, port: int) -> str:
         """Return a host-reachable URL for a port exposed inside the sandbox.
 
-        First-cut implementation returns the host-side address that the
-        runtime's network namespace publishes. Operators wiring a per-sandbox
-        bridge IP into the runtime metadata get a real URL; without a bridge
-        IP the URL points to `127.0.0.1:<port>` and assumes the operator has
-        configured host networking accordingly.
+        In Cloud mode (``CloudClient``), ports must be explicitly published via
+        ``sandbox.ports.expose(port)`` first; returns ``http://<gateway_host>:<host_port>``
+        and raises ``RuntimeError`` if the port has not been exposed.
+
+        In local/daemon mode, resolves the sandbox's isolated ``guest_ip`` (or
+        ``bridge_ip`` / ``host_ip``) from runtime state or sandbox description
+        metadata, falling back to ``127.0.0.1:<port>`` for host-networked
+        sandboxes.
         """
+        guest_port = int(port)
+        client = getattr(self._engine.runtime, "_client", None)
+        if client is not None:
+            from .cloud_client import CloudClient
+
+            if isinstance(client, CloudClient):
+                for alloc in self.ports.list():
+                    if alloc.guest_port == guest_port:
+                        parsed = urlsplit(alloc.url)
+                        host = parsed.hostname or getattr(client, "_host", None) or "127.0.0.1"
+                        if ":" in host and not host.startswith("["):
+                            host = f"[{host}]"
+                        return f"http://{host}:{alloc.host_port}"
+                raise RuntimeError(
+                    f"port {guest_port} on cloud sandbox {self.sandbox_id} is not exposed; "
+                    f"call sandbox.ports.expose({guest_port}) first"
+                )
+
         host_ip = "127.0.0.1"
         runtime_state = self._engine.runtime.inspect_runtime(self.sandbox_id)
-        metadata = runtime_state.metadata or {}
-        for key in ("guest_ip", "bridge_ip", "host_ip"):
-            value = metadata.get(key)
-            if isinstance(value, str) and value:
-                host_ip = value
+        metadata_sources: list[dict[str, Any]] = [runtime_state.metadata or {}]
+        try:
+            description = self.describe()
+            if description is not None and isinstance(description.metadata, dict):
+                metadata_sources.append(description.metadata)
+        except Exception:
+            pass
+        found = False
+        for metadata in metadata_sources:
+            for key in ("guest_ip", "bridge_ip", "host_ip"):
+                value = metadata.get(key)
+                if isinstance(value, str) and value.strip():
+                    host_ip = value.strip()
+                    found = True
+                    break
+            if found:
                 break
-        return f"http://{host_ip}:{int(port)}"
+        if ":" in host_ip and not host_ip.startswith("["):
+            host_ip = f"[{host_ip}]"
+        return f"http://{host_ip}:{guest_port}"
 
     # ------------------------------------------------------------------
     # Internals

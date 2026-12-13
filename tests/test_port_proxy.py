@@ -128,6 +128,129 @@ class PortForwarderTests(unittest.TestCase):
             client.connect(("127.0.0.1", fwd.host_port))
         client.close()
 
+    def test_suspend_retains_listener_severs_active_connections_and_retargets(self) -> None:
+        echo1, echo1_port = _start_echo_server()
+        self.addCleanup(echo1.close)
+
+        fwd = PortForwarder(_find_free_port(), "127.0.0.1", echo1_port, bind_host="127.0.0.1")
+        fwd.start()
+        self.addCleanup(fwd.stop)
+
+        # Open an active connection and confirm relay works.
+        active = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        active.settimeout(2.0)
+        active.connect(("127.0.0.1", fwd.host_port))
+        active.sendall(b"before-suspend")
+        self.assertEqual(active.recv(1024), b"before-suspend")
+
+        # Suspend: existing connection is severed promptly, listener remains bound.
+        fwd.suspend()
+        self.assertTrue(fwd.suspended)
+        try:
+            data = active.recv(1024)
+            self.assertEqual(data, b"")
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            pass
+        finally:
+            active.close()
+
+        # Listener must still hold host_port (preventing port theft).
+        probe_bind = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            with self.assertRaises(OSError):
+                probe_bind.bind(("127.0.0.1", fwd.host_port))
+        finally:
+            probe_bind.close()
+
+        # New client connection during suspend is immediately closed (no forwarding).
+        blocked = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocked.settimeout(2.0)
+        try:
+            blocked.connect(("127.0.0.1", fwd.host_port))
+            blocked.sendall(b"should-not-echo")
+            reply = blocked.recv(1024)
+            self.assertEqual(reply, b"")
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            pass
+        finally:
+            blocked.close()
+
+        # Activate restores forwarding on the exact same host_port.
+        fwd.activate("127.0.0.1")
+        self.assertFalse(fwd.suspended)
+        resumed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        resumed.settimeout(2.0)
+        resumed.connect(("127.0.0.1", fwd.host_port))
+        resumed.sendall(b"after-activate")
+        self.assertEqual(resumed.recv(1024), b"after-activate")
+        resumed.close()
+
+    def test_hard_revocation_barrier_interrupts_stalled_connect_immediately(self) -> None:
+        import errno
+        from unittest.mock import patch
+
+        # Create a socketpair whose write end has a full kernel buffer so
+        # select([], [w], []) never becomes writable until cancelled.
+        sp_r, sp_w = socket.socketpair()
+        self.addCleanup(sp_r.close)
+        self.addCleanup(sp_w.close)
+        sp_w.setblocking(False)
+        try:
+            while True:
+                sp_w.send(b"x" * 65536)
+        except BlockingIOError:
+            pass
+
+        dial_started = threading.Event()
+
+        class _StalledSocket:
+            def setblocking(self, flag: bool) -> None:
+                pass
+
+            def connect_ex(self, addr: Any) -> int:
+                dial_started.set()
+                return errno.EINPROGRESS
+
+            def fileno(self) -> int:
+                return sp_w.fileno()
+
+            def close(self) -> None:
+                pass
+
+        fwd = PortForwarder(
+            _find_free_port(),
+            "10.250.0.99",
+            8080,
+            bind_host="127.0.0.1",
+            connect_timeout=10.0,
+        )
+        fwd.start()
+        self.addCleanup(fwd.stop)
+
+        real_socket = socket.socket
+
+        def fake_socket(family=socket.AF_INET, type=socket.SOCK_STREAM, *args, **kwargs):
+            if family == socket.AF_INET and type == socket.SOCK_STREAM:
+                return _StalledSocket()
+            return real_socket(family, type, *args, **kwargs)
+
+        client = real_socket(socket.AF_INET, socket.SOCK_STREAM)
+        client.settimeout(2.0)
+        self.addCleanup(client.close)
+
+        with patch("crab.gateway.ports.socket.socket", side_effect=fake_socket):
+            client.connect(("127.0.0.1", fwd.host_port))
+            self.assertTrue(dial_started.wait(timeout=2.0), "upstream dial did not start")
+            t0 = time.monotonic()
+            fwd.stop()
+            elapsed = time.monotonic() - t0
+
+        self.assertLess(
+            elapsed,
+            1.5,
+            f"stop() must abort stalled 10s upstream dial immediately, took {elapsed:.2f}s",
+        )
+
 
 # ---------------------------------------------------------------------------
 # PortManager tests
@@ -486,6 +609,442 @@ class GatewayPortRouteTests(GatewayPortTestBase):
         status, body = self.request("POST", "/v1/sandboxes/sbx-1/ports", {})
         self.assertEqual(status, 400)
 
+    def test_expose_port_is_idempotent_no_duplicate_forwarder_or_quota(self) -> None:
+        guest_port = self._start_echo_for_guest()
+        s1, b1 = self.request("POST", "/v1/sandboxes/sbx-1/ports", {"port": guest_port})
+        s2, b2 = self.request("POST", "/v1/sandboxes/sbx-1/ports", {"port": guest_port})
+        self.assertEqual(s1, 200)
+        self.assertEqual(s2, 200)
+        self.assertEqual(b1["host_port"], b2["host_port"])
+        self.assertEqual(b1["url"], b2["url"])
+        self.assertEqual(self.gateway.registry.count_tenant_ports(self.tenant_id), 1)
+        self.assertEqual(len(self.gateway.port_manager._forwarders), 1)
+
+    def test_list_ports_includes_url(self) -> None:
+        guest_port = self._start_echo_for_guest()
+        _, alloc = self.request("POST", "/v1/sandboxes/sbx-1/ports", {"port": guest_port})
+        status, body = self.request("GET", "/v1/sandboxes/sbx-1/ports")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["ports"]), 1)
+        self.assertEqual(body["ports"][0]["url"], alloc["url"])
+        self.assertNotIn("unknown", body["ports"][0]["url"])
+
+    def test_public_port_url_prefers_advertise_host_then_host_header_never_wildcard(self) -> None:
+        gw_wild = GatewayServer(
+            data_dir=self.base / "gw_wild",
+            daemon_socket=self.daemon_socket,
+            host="0.0.0.0",
+            port=0,
+            admin_socket_path=self.base / "admin_wild.sock",
+        )
+        gw_wild.start()
+        self.addCleanup(gw_wild.stop)
+        self.assertEqual(
+            gw_wild.public_port_url(30123, "198.51.100.10:8900"),
+            "tcp://198.51.100.10:30123",
+        )
+        self.assertEqual(
+            gw_wild.public_port_url(30123, "0.0.0.0:8900"),
+            "tcp://127.0.0.1:30123",
+        )
+        self.assertEqual(
+            gw_wild.public_port_url(30123, None),
+            "tcp://127.0.0.1:30123",
+        )
+
+        gw_adv = GatewayServer(
+            data_dir=self.base / "gw_adv",
+            daemon_socket=self.daemon_socket,
+            host="0.0.0.0",
+            port=0,
+            admin_socket_path=self.base / "admin_adv.sock",
+            advertise_host="gw.example.com",
+        )
+        gw_adv.start()
+        self.addCleanup(gw_adv.stop)
+        self.assertEqual(
+            gw_adv.public_port_url(30123, "198.51.100.10:8900"),
+            "tcp://gw.example.com:30123",
+        )
+
+    def test_cloud_sandbox_get_host_and_ports_list_contract(self) -> None:
+        from crab.engine import Engine
+        from crab.sandbox import Sandbox
+
+        guest_port = self._start_echo_for_guest()
+        engine = Engine.connect(
+            url=f"http://127.0.0.1:{self.gateway.port}",
+            api_key=self.api_key,
+            timeout_seconds=10.0,
+        )
+        sbx = Sandbox.connect("sbx-1", engine=engine)
+
+        # Unexposed port must raise RuntimeError explicitly (never silently return 127.0.0.1).
+        with self.assertRaisesRegex(RuntimeError, "sandbox.ports.expose"):
+            sbx.get_host(guest_port)
+
+        alloc = sbx.ports.expose(guest_port)
+        self.assertEqual(alloc.url, f"tcp://127.0.0.1:{alloc.host_port}")
+
+        listed = sbx.ports.list()
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0].url, alloc.url)
+        self.assertEqual(sbx.get_host(guest_port), f"http://127.0.0.1:{alloc.host_port}")
+
+
+class GatewayPortLifecycleFencingTests(unittest.TestCase):
+    """Lifecycle fencing across pause/resume, stop/start, idle reclaim,
+    restore, fork promotion, and network lease release."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.daemon_socket = self.base / "daemon.sock"
+        self.echo_sock, self.echo_port = _start_echo_server()
+        self.addCleanup(self.echo_sock.close)
+
+        self.sandboxes: dict[str, dict[str, Any]] = {
+            "sbx-src": {
+                "sandbox_id": "sbx-src",
+                "status": "running",
+                "metadata": {
+                    "guest_ip": "127.0.0.1",
+                    "network_mode": "isolated",
+                    "network_namespace_path": "/var/run/netns/ns-src",
+                },
+            },
+            "sbx-fork": {
+                "sandbox_id": "sbx-fork",
+                "status": "running",
+                "metadata": {
+                    "guest_ip": "127.0.0.2",
+                    "network_mode": "isolated",
+                    "network_namespace_path": "/var/run/netns/ns-fork",
+                },
+            },
+        }
+        self.active_txn: dict[str, dict[str, Any] | None] = {"sbx-src": None}
+        self.lease_delete_conflict = False
+        self._start_stub_daemon()
+        self._start_gateway()
+
+    def _start_stub_daemon(self) -> None:
+        from http.server import BaseHTTPRequestHandler
+
+        outer = self
+
+        class StatefulDaemonHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a: Any) -> None:
+                pass
+
+            def _read_body(self) -> dict[str, Any]:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0:
+                    return {}
+                return json.loads(self.rfile.read(length))
+
+            def _json(self, status: int, payload: dict[str, Any]) -> None:
+                body = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                path = self.path.split("?", 1)[0]
+                if path == "/healthz":
+                    self._json(200, {"ok": True})
+                elif path == "/info":
+                    self._json(200, {"ok": True, "pid": 4242})
+                elif path == "/sandboxes":
+                    self._json(200, {"ok": True, "sandboxes": list(outer.sandboxes.values())})
+                elif path.startswith("/sandboxes/") and path.endswith("/txn"):
+                    sid = path.split("/")[2]
+                    self._json(200, {"ok": True, "txn": outer.active_txn.get(sid)})
+                elif path.startswith("/sandboxes/") and path.count("/") == 2:
+                    sid = path.split("/")[2]
+                    row = outer.sandboxes.get(sid)
+                    if row is None:
+                        self._json(404, {"ok": False, "error": "not found"})
+                        return
+                    self._json(
+                        200,
+                        {
+                            "ok": True,
+                            "description": {
+                                "sandbox_id": sid,
+                                "runtime_name": "fake",
+                                "status": row["status"],
+                                "metadata": dict(row["metadata"]),
+                            },
+                            "runtime_state": {
+                                "sandbox_id": sid,
+                                "runtime_name": "fake",
+                                "status": row["status"],
+                                "metadata": dict(row["metadata"]),
+                            },
+                        },
+                    )
+                else:
+                    self._json(404, {"ok": False, "error": "not found"})
+
+            def do_POST(self) -> None:
+                path = self.path.split("?", 1)[0]
+                body = self._read_body()
+                parts = [p for p in path.split("/") if p]
+                if len(parts) >= 3 and parts[0] == "sandboxes":
+                    sid = parts[1]
+                    action = parts[2]
+                    row = outer.sandboxes.get(sid)
+                    if row is None:
+                        self._json(404, {"ok": False, "error": "not found"})
+                        return
+                    if action == "pause":
+                        row["status"] = "paused"
+                    elif action in ("stop", "checkpoint-stop"):
+                        row["status"] = "stopped"
+                    elif action in ("resume", "start", "restart"):
+                        row["status"] = "running"
+                    elif action == "checkpoints" and len(parts) == 3:
+                        if body.get("leave_running", True) is False:
+                            row["status"] = "stopped"
+                    elif action == "checkpoints" and len(parts) == 5 and parts[4] == "restore":
+                        row["status"] = "running"
+                        row["metadata"]["guest_ip"] = "127.0.0.1"
+                    elif (action == "processes" and len(parts) == 4 and parts[3] == "merge") or (
+                        action == "txn" and len(parts) == 5 and parts[4] == "commit"
+                    ):
+                        fork_id = body.get("fork_sandbox_id") or (
+                            (outer.active_txn.get(sid) or {}).get("fork_sandbox_id")
+                        )
+                        if fork_id and fork_id in outer.sandboxes:
+                            fork_row = outer.sandboxes[fork_id]
+                            row["metadata"]["guest_ip"] = fork_row["metadata"]["guest_ip"]
+                            row["metadata"]["network_namespace_path"] = fork_row["metadata"][
+                                "network_namespace_path"
+                            ]
+                            fork_row["metadata"].pop("guest_ip", None)
+                            fork_row["metadata"].pop("network_namespace_path", None)
+                            fork_row["metadata"]["network_mode"] = "host"
+                            fork_row["status"] = "stopped"
+                    self._json(200, {"ok": True})
+                    return
+                self._json(404, {"ok": False, "error": "not found"})
+
+            def do_DELETE(self) -> None:
+                path = self.path.split("?", 1)[0]
+                parts = [p for p in path.split("/") if p]
+                if len(parts) == 4 and parts[0] == "sandboxes" and parts[2:] == ["network", "lease"]:
+                    sid = parts[1]
+                    if outer.lease_delete_conflict:
+                        self._json(
+                            409,
+                            {
+                                "ok": False,
+                                "error": "cannot release active lease",
+                                "error_type": "lease_in_use",
+                            },
+                        )
+                        return
+                    row = outer.sandboxes.get(sid)
+                    if row is not None:
+                        row["metadata"].pop("guest_ip", None)
+                        row["metadata"].pop("network_namespace_path", None)
+                        row["metadata"]["network_mode"] = "host"
+                    self._json(200, {"ok": True, "released": True})
+                    return
+                self._json(200, {"ok": True})
+
+        self.daemon_server = serve_unix_socket(self.daemon_socket, StatefulDaemonHandler)
+        thread = threading.Thread(target=self.daemon_server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self._stop_daemon)
+
+    def _stop_daemon(self) -> None:
+        if self.daemon_server:
+            self.daemon_server.shutdown()
+            self.daemon_server.server_close()
+
+    def _start_gateway(self) -> None:
+        self.gateway = GatewayServer(
+            data_dir=self.base / "gw",
+            daemon_socket=self.daemon_socket,
+            host="127.0.0.1",
+            port=0,
+            admin_socket_path=self.base / "admin.sock",
+        )
+        self.gateway.start()
+        self.addCleanup(self.gateway.stop)
+        admin = DaemonClient(self.base / "admin.sock")
+        tenant = admin.post_json("/admin/tenants", {"name": "fence-tenant"})["tenant"]
+        self.tenant_id = tenant["id"]
+        self.api_key = admin.post_json("/admin/keys", {"tenant_id": self.tenant_id})["api_key"]
+        self.gateway.registry.register_sandbox(self.tenant_id, "sbx-src")
+        self.gateway.registry.register_sandbox(self.tenant_id, "sbx-fork")
+
+    def request(
+        self, method: str, path: str, body: dict | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.gateway.port, timeout=10)
+        headers: dict[str, str] = {"Authorization": f"Bearer {self.api_key}"}
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=payload, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        status = resp.status
+        conn.close()
+        return status, json.loads(raw) if raw else {}
+
+    def _assert_echo_works(self, host_port: int, payload: bytes = b"ping") -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(2.0)
+        try:
+            sock.connect(("127.0.0.1", host_port))
+            sock.sendall(payload)
+            self.assertEqual(sock.recv(1024), payload)
+        finally:
+            sock.close()
+
+    def _assert_port_fenced_closed(self, host_port: int) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(2.0)
+        try:
+            sock.connect(("127.0.0.1", host_port))
+            sock.sendall(b"blocked")
+            data = sock.recv(1024)
+            self.assertEqual(data, b"")
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            pass
+        finally:
+            sock.close()
+
+    def test_pause_resume_stop_start_and_idle_reclaim_fence_ports(self) -> None:
+        status, alloc = self.request(
+            "POST", "/v1/sandboxes/sbx-src/ports", {"port": self.echo_port}
+        )
+        self.assertEqual(status, 200)
+        hp = alloc["host_port"]
+        self._assert_echo_works(hp, b"live-1")
+
+        # Pause suspends forwarding while retaining host_port
+        self.assertEqual(self.request("POST", "/v1/sandboxes/sbx-src/pause")[0], 200)
+        fwd = self.gateway.port_manager.get_forwarder(hp)
+        self.assertIsNotNone(fwd)
+        assert fwd is not None
+        self.assertTrue(fwd.suspended)
+        self._assert_port_fenced_closed(hp)
+
+        # Resume reactivates forwarding on the exact same host_port
+        self.assertEqual(self.request("POST", "/v1/sandboxes/sbx-src/resume")[0], 200)
+        self.assertFalse(fwd.suspended)
+        self._assert_echo_works(hp, b"live-2")
+
+        # Stop suspends; Start reactivates
+        self.assertEqual(self.request("POST", "/v1/sandboxes/sbx-src/stop")[0], 200)
+        self.assertTrue(fwd.suspended)
+        self.assertEqual(self.request("POST", "/v1/sandboxes/sbx-src/start")[0], 200)
+        self.assertFalse(fwd.suspended)
+
+        # Checkpoint with leave_running=False suspends
+        self.assertEqual(
+            self.request(
+                "POST", "/v1/sandboxes/sbx-src/checkpoints", {"leave_running": False}
+            )[0],
+            200,
+        )
+        self.assertTrue(fwd.suspended)
+
+        # Restore reactivates
+        self.assertEqual(
+            self.request("POST", "/v1/sandboxes/sbx-src/checkpoints/ckpt-1/restore")[0],
+            200,
+        )
+        self.assertFalse(fwd.suspended)
+
+        # Idle reclaim pause fences forwarder too
+        self.gateway._apply_idle_action("sbx-src", "pause")
+        self.assertTrue(fwd.suspended)
+
+    def test_promotion_retargets_source_and_revokes_fork_ports(self) -> None:
+        _, src_alloc = self.request(
+            "POST", "/v1/sandboxes/sbx-src/ports", {"port": self.echo_port}
+        )
+        _, fork_alloc = self.request(
+            "POST", "/v1/sandboxes/sbx-fork/ports", {"port": self.echo_port}
+        )
+        src_hp = src_alloc["host_port"]
+        fork_hp = fork_alloc["host_port"]
+
+        # Promote sbx-fork into sbx-src via processes/merge
+        status, _ = self.request(
+            "POST",
+            "/v1/sandboxes/sbx-src/processes/merge",
+            {"fork_sandbox_id": "sbx-fork", "strategy": "promote"},
+        )
+        self.assertEqual(status, 200)
+
+        # Source forwarder keeps its host_port and retargets to fork's transferred guest_ip
+        src_fwd = self.gateway.port_manager.get_forwarder(src_hp)
+        self.assertIsNotNone(src_fwd)
+        assert src_fwd is not None
+        self.assertEqual(src_fwd.guest_ip, "127.0.0.2")
+        self.assertFalse(src_fwd.suspended)
+
+        # Fork's port allocation & forwarder must be completely revoked
+        self.assertEqual(self.gateway.registry.list_ports("sbx-fork"), [])
+        self.assertIsNone(self.gateway.port_manager.get_forwarder(fork_hp))
+
+    def test_txn_commit_promotion_retargets_source_and_revokes_fork_ports(self) -> None:
+        self.active_txn["sbx-src"] = {
+            "txn_id": "txn-1",
+            "sandbox_id": "sbx-src",
+            "fork_sandbox_id": "sbx-fork",
+        }
+        _, src_alloc = self.request(
+            "POST", "/v1/sandboxes/sbx-src/ports", {"port": self.echo_port}
+        )
+        _, fork_alloc = self.request(
+            "POST", "/v1/sandboxes/sbx-fork/ports", {"port": self.echo_port}
+        )
+
+        status, _ = self.request("POST", "/v1/sandboxes/sbx-src/txn/txn-1/commit", {})
+        self.assertEqual(status, 200)
+
+        src_fwd = self.gateway.port_manager.get_forwarder(src_alloc["host_port"])
+        self.assertIsNotNone(src_fwd)
+        assert src_fwd is not None
+        self.assertEqual(src_fwd.guest_ip, "127.0.0.2")
+        self.assertEqual(self.gateway.registry.list_ports("sbx-fork"), [])
+        self.assertIsNone(self.gateway.port_manager.get_forwarder(fork_alloc["host_port"]))
+
+    def test_delete_network_lease_conflict_recovers_and_success_releases_ports(self) -> None:
+        _, alloc = self.request(
+            "POST", "/v1/sandboxes/sbx-src/ports", {"port": self.echo_port}
+        )
+        hp = alloc["host_port"]
+        fwd = self.gateway.port_manager.get_forwarder(hp)
+        self.assertIsNotNone(fwd)
+        assert fwd is not None
+
+        # Daemon refuses with 409 (running container): forwarder recovers to active
+        self.lease_delete_conflict = True
+        status, _ = self.request("DELETE", "/v1/sandboxes/sbx-src/network/lease")
+        self.assertEqual(status, 409)
+        self.assertFalse(fwd.suspended)
+        self._assert_echo_works(hp, b"still-alive")
+
+        # Daemon accepts lease release (stopped container): ports completely revoked
+        self.lease_delete_conflict = False
+        status, _ = self.request("DELETE", "/v1/sandboxes/sbx-src/network/lease")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.gateway.registry.list_ports("sbx-src"), [])
+        self.assertIsNone(self.gateway.port_manager.get_forwarder(hp))
+
 
 # ---------------------------------------------------------------------------
 # Port rehydration tests (S5)
@@ -726,6 +1285,41 @@ class PortRehydrationTests(unittest.TestCase):
         self.assertIn("guest_ip", cols2)
         conn2.close()
         reg2.close()
+
+    def test_rehydrate_preserves_suspended_state_for_paused_sandbox(self) -> None:
+        gw1 = self._make_gateway()
+        admin = DaemonClient(self.base / "admin.sock")
+        tenant = admin.post_json("/admin/tenants", {"name": "t-paused"})["tenant"]
+        gw1.registry.register_sandbox(tenant["id"], "sbx-1")
+        host_port = gw1.port_manager.allocate("sbx-1", "127.0.0.1", self.echo_port)
+        gw1.registry.allocate_port(
+            "sbx-1", tenant["id"], self.echo_port, host_port, guest_ip="127.0.0.1"
+        )
+        gw1.stop()
+
+        # Mark sandbox paused before gateway restarts
+        self.state["sandboxes"][0]["status"] = "paused"
+        admin_sock_path = self.base / "admin.sock"
+        if admin_sock_path.exists():
+            admin_sock_path.unlink()
+        gw2 = self._make_gateway()
+        self.addCleanup(gw2.stop)
+
+        fwd = gw2.port_manager.get_forwarder(host_port)
+        self.assertIsNotNone(fwd)
+        assert fwd is not None
+        self.assertTrue(fwd.suspended)
+        # TCP connection must be closed while paused
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(2.0)
+        try:
+            sock.connect(("127.0.0.1", host_port))
+            sock.sendall(b"paused-probe")
+            self.assertEqual(sock.recv(1024), b"")
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            pass
+        finally:
+            sock.close()
 
 
 # ---------------------------------------------------------------------------

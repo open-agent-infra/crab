@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import signal
+import sqlite3
 import threading
 import time
 from contextlib import contextmanager
@@ -45,6 +46,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterator
+from urllib.parse import urlsplit
 
 from ..daemon.transport import (
     DaemonClient,
@@ -338,6 +340,41 @@ def _port_forward_guest_ip(
     return str(guest_ip)
 
 
+def _extract_daemon_sandbox_view(
+    raw: dict[str, Any]
+) -> tuple[str, dict[str, Any]]:
+    """Extract normalized ``(status, metadata)`` from a daemon sandbox payload.
+
+    Accepts both ``GET /sandboxes/{id}`` responses (which carry ``description``
+    and optional ``runtime_state``) and ``GET /sandboxes`` listing rows.
+    """
+    status = ""
+    runtime_state = raw.get("runtime_state")
+    if isinstance(runtime_state, dict):
+        rs_status = str(runtime_state.get("status") or "").strip().lower()
+        if rs_status and rs_status != "unknown":
+            status = rs_status
+    description = raw.get("description")
+    if not status and isinstance(description, dict):
+        desc_status = str(description.get("status") or "").strip().lower()
+        if desc_status and desc_status != "unknown":
+            status = desc_status
+    if not status:
+        raw_status = str(raw.get("status") or "").strip().lower()
+        if raw_status and raw_status != "unknown":
+            status = raw_status
+    if not status:
+        status = "running"
+
+    if isinstance(description, dict):
+        metadata = description.get("metadata") or {}
+    else:
+        metadata = raw.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    return status, metadata
+
+
 # ---------------------------------------------------------------------------
 # Tenant-facing routes.
 # ---------------------------------------------------------------------------
@@ -438,9 +475,7 @@ class _GatewayRoutes:
         assert tenant_id is not None
         self._gateway.require_owned(tenant_id, sandbox_id)
         # S4: release port allocations before killing the sandbox
-        host_ports = self._gateway.registry.release_all_ports(sandbox_id)
-        if host_ports:
-            self._gateway.port_manager.release_all(sandbox_id, host_ports)
+        self._gateway.release_sandbox_ports(sandbox_id)
         result = self._gateway.proxy(
             "DELETE", f"/sandboxes/{sandbox_id}", None, _SLOW_TIMEOUT_S
         )
@@ -538,7 +573,13 @@ class _GatewayRoutes:
     _MAX_PORTS_PER_TENANT = 10
 
     def expose_port(
-        self, tenant_id: str | None, body: dict[str, Any], *, sandbox_id: str, **_: Any
+        self,
+        tenant_id: str | None,
+        body: dict[str, Any],
+        *,
+        sandbox_id: str,
+        request_host: str | None = None,
+        **_: Any,
     ) -> dict[str, Any]:
         assert tenant_id is not None
         self._gateway.require_owned(tenant_id, sandbox_id)
@@ -558,15 +599,41 @@ class _GatewayRoutes:
         raw = self._gateway.proxy(
             "GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S
         )
-        description = raw.get("description")
-        if isinstance(description, dict):
-            metadata = description.get("metadata") or {}
-        else:
-            # Compatibility with pre-description daemon responses.
-            metadata = raw.get("metadata") or {}
-        if not isinstance(metadata, dict):
-            metadata = {}
+        status, metadata = _extract_daemon_sandbox_view(raw)
         guest_ip = _port_forward_guest_ip(sandbox_id, metadata)
+        suspended = status != "running"
+
+        # Idempotent contract: repeating expose(port) for an already exposed
+        # (sandbox_id, guest_port) refreshes its target & running/suspended
+        # state and returns the existing host_port without consuming quota or
+        # spawning a duplicate forwarder.
+        existing = self._gateway.registry.get_port_allocation(sandbox_id, guest_port)
+        if existing is not None:
+            existing_host_port = int(existing["host_port"])
+            if existing.get("guest_ip") != guest_ip:
+                self._gateway.registry.update_port_guest_ip(
+                    sandbox_id, guest_port, guest_ip
+                )
+            fwd = self._gateway.port_manager.get_forwarder(existing_host_port)
+            if fwd is None:
+                self._gateway.port_manager.rehydrate(
+                    existing_host_port,
+                    guest_ip,
+                    guest_port,
+                    sandbox_id=sandbox_id,
+                    suspended=suspended,
+                )
+            elif suspended:
+                fwd.suspend()
+            else:
+                fwd.activate(guest_ip)
+            return {
+                "ok": True,
+                "host_port": existing_host_port,
+                "guest_port": guest_port,
+                "url": self._gateway.public_port_url(existing_host_port, request_host),
+            }
+
         # Quota check
         count = self._gateway.registry.count_tenant_ports(tenant_id)
         if count >= self._MAX_PORTS_PER_TENANT:
@@ -576,26 +643,56 @@ class _GatewayRoutes:
             )
         # Allocate host port and start forwarder
         host_port = self._gateway.port_manager.allocate(
-            sandbox_id, guest_ip, guest_port
+            sandbox_id, guest_ip, guest_port, suspended=suspended
         )
-        self._gateway.registry.allocate_port(
-            sandbox_id, tenant_id, guest_port, host_port, guest_ip=guest_ip
-        )
-        host = self._gateway._host
+        try:
+            self._gateway.registry.allocate_port(
+                sandbox_id, tenant_id, guest_port, host_port, guest_ip=guest_ip
+            )
+        except sqlite3.IntegrityError:
+            # Concurrent expose_port raced and won the UNIQUE constraint:
+            # stop our duplicate forwarder and return the winner idempotently.
+            self._gateway.port_manager.release(host_port)
+            winner = self._gateway.registry.get_port_allocation(sandbox_id, guest_port)
+            if winner is None:
+                raise
+            winner_host_port = int(winner["host_port"])
+            return {
+                "ok": True,
+                "host_port": winner_host_port,
+                "guest_port": guest_port,
+                "url": self._gateway.public_port_url(winner_host_port, request_host),
+            }
+        except Exception:
+            self._gateway.port_manager.release(host_port)
+            raise
         return {
             "ok": True,
             "host_port": host_port,
             "guest_port": guest_port,
-            "url": f"tcp://{host}:{host_port}",
+            "url": self._gateway.public_port_url(host_port, request_host),
         }
 
     def list_ports(
-        self, tenant_id: str | None, body: dict[str, Any], *, sandbox_id: str, **_: Any
+        self,
+        tenant_id: str | None,
+        body: dict[str, Any],
+        *,
+        sandbox_id: str,
+        request_host: str | None = None,
+        **_: Any,
     ) -> dict[str, Any]:
         assert tenant_id is not None
         self._gateway.require_owned(tenant_id, sandbox_id)
         ports = self._gateway.registry.list_ports(sandbox_id)
-        return {"ok": True, "ports": ports}
+        enriched = [
+            {
+                **p,
+                "url": self._gateway.public_port_url(int(p["host_port"]), request_host),
+            }
+            for p in ports
+        ]
+        return {"ok": True, "ports": enriched}
 
     def release_port(
         self, tenant_id: str | None, body: dict[str, Any], *, sandbox_id: str, guest_port: str, **_: Any
@@ -613,11 +710,84 @@ class _GatewayRoutes:
         return {"ok": True, "released_host_port": host_port}
 
 
+_PRE_SUSPEND_SUBPATHS = {"/pause", "/stop", "/checkpoint-stop"}
+_POST_SYNC_SUBPATHS = {"/resume", "/start", "/restart", "/network/lease"}
+_PROMOTION_SUBPATHS = {"/txn/{txn_id}/commit", "/processes/merge"}
+
+
 def _make_passthrough(gateway: "GatewayServer", method: str, timeout: float, subpath: str = ""):
     """Ownership-checked 1:1 proxy: the daemon path is the request path
     minus the `/v1` prefix, the body rides verbatim. Activity-bearing POST
-    routes reset the sandbox's idle timer before entering the daemon."""
+    routes reset the sandbox's idle timer before entering the daemon.
+    Lifecycle and network-lease transitions fence any exposed port forwarders
+    without adding extra daemon RPCs when no ports are exposed."""
     activity = method == "POST" and subpath in _ACTIVITY_SUBPATHS
+    pre_suspend = method == "POST" and subpath in _PRE_SUSPEND_SUBPATHS
+    checkpoint_may_stop = method == "POST" and subpath == "/checkpoints"
+    post_sync = method == "POST" and subpath in _POST_SYNC_SUBPATHS
+    restore_fence = method == "POST" and subpath == "/checkpoints/{checkpoint_id}/restore"
+    promotion_fence = method == "POST" and subpath in _PROMOTION_SUBPATHS
+    release_lease_fence = method == "DELETE" and subpath == "/network/lease"
+
+    def _invoke(
+        tenant_id: str,
+        sandbox_id: str,
+        daemon_path: str,
+        payload: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        if pre_suspend or (
+            checkpoint_may_stop
+            and isinstance(payload, dict)
+            and payload.get("leave_running", True) is False
+        ):
+            had_ports = gateway.registry.has_ports(sandbox_id)
+            if had_ports:
+                gateway.port_manager.suspend_sandbox(sandbox_id)
+            try:
+                return gateway.proxy(method, daemon_path, payload, timeout)
+            except Exception:
+                if had_ports:
+                    gateway._best_effort_sync_sandbox_ports(sandbox_id)
+                raise
+
+        if restore_fence:
+            had_ports = gateway.registry.has_ports(sandbox_id)
+            if had_ports:
+                gateway.port_manager.suspend_sandbox(sandbox_id)
+            try:
+                return gateway.proxy(method, daemon_path, payload, timeout)
+            finally:
+                if had_ports:
+                    gateway._best_effort_sync_sandbox_ports(sandbox_id)
+
+        if release_lease_fence:
+            had_ports = gateway.registry.has_ports(sandbox_id)
+            if had_ports:
+                gateway.port_manager.suspend_sandbox(sandbox_id)
+            try:
+                result = gateway.proxy(method, daemon_path, payload, timeout)
+            except Exception:
+                if had_ports:
+                    gateway._best_effort_sync_sandbox_ports(sandbox_id)
+                raise
+            if had_ports:
+                gateway.release_sandbox_ports(sandbox_id)
+            return result
+
+        if promotion_fence:
+            return gateway._proxy_with_promotion_port_fencing(
+                tenant_id=tenant_id,
+                sandbox_id=sandbox_id,
+                subpath=subpath,
+                daemon_path=daemon_path,
+                payload=payload,
+                timeout=timeout,
+            )
+
+        result = gateway.proxy(method, daemon_path, payload, timeout)
+        if post_sync:
+            gateway._best_effort_sync_sandbox_ports(sandbox_id)
+        return result
 
     def handler(
         tenant_id: str | None, body: dict[str, Any], *, path: str, sandbox_id: str, **_: Any
@@ -627,15 +797,14 @@ def _make_passthrough(gateway: "GatewayServer", method: str, timeout: float, sub
         # POST and DELETE both forward their body verbatim (the daemon's
         # checkpoint DELETE accepts a `{"cascade": true}` body).
         payload = body if method in ("POST", "DELETE") else None
+        daemon_path = path[len(API_PREFIX):]
         if activity:
             with gateway._activity_gate.activity(sandbox_id):
                 # Mark activity before the potentially long daemon call so the
                 # periodic reaper does not classify an in-flight command as idle.
                 gateway.registry.touch(sandbox_id)
-                return gateway.proxy(
-                    method, path[len(API_PREFIX):], payload, timeout
-                )
-        return gateway.proxy(method, path[len(API_PREFIX):], payload, timeout)
+                return _invoke(tenant_id, sandbox_id, daemon_path, payload)
+        return _invoke(tenant_id, sandbox_id, daemon_path, payload)
 
     return handler
 
@@ -826,7 +995,13 @@ def _build_handler(gateway: "GatewayServer"):
                         tenant_id, body, variables["sandbox_id"]
                     )
                     return
-                result = fn(tenant_id, body, path=path, **(variables or {}))
+                result = fn(
+                    tenant_id,
+                    body,
+                    path=path,
+                    request_host=self.headers.get("Host"),
+                    **(variables or {}),
+                )
                 self._send_json(HTTPStatus.OK, result)
             except _Unauthorized as exc:
                 self._send_json(
@@ -1080,11 +1255,18 @@ class GatewayServer:
         host: str = DEFAULT_BIND_HOST,
         port: int = DEFAULT_BIND_PORT,
         admin_socket_path: Path | None = None,
+        advertise_host: str | None = None,
     ) -> None:
         self._data_dir = (data_dir or default_data_dir()).expanduser().resolve()
         self._client = daemon_client or DaemonClient(daemon_socket)
         self._host = host
         self._port = int(port)
+        raw_advertise = (
+            advertise_host
+            if advertise_host is not None
+            else os.environ.get("CRAB_GATEWAY_ADVERTISE_HOST", "")
+        )
+        self._advertise_host: str | None = raw_advertise.strip() or None
         self._admin_socket_path = (
             (admin_socket_path or default_admin_socket_path()).expanduser().resolve()
         )
@@ -1094,10 +1276,221 @@ class GatewayServer:
         self._threads: list[threading.Thread] = []
         self._stop_event = threading.Event()
         self._activity_gate = _GatewayActivityGate()
-        self._port_manager = PortManager()
+        self._port_manager = PortManager(bind_host=self._host)
         self._reconcile_interval: float = float(
             os.environ.get("CRAB_GATEWAY_RECONCILE_S", self._RECONCILE_INTERVAL_S)
         )
+
+    def public_port_url(
+        self, host_port: int, request_host: str | None = None
+    ) -> str:
+        """Compute the client-reachable ``tcp://<host>:<port>`` URL.
+
+        Precedence:
+        1. Explicit ``--advertise-host`` / ``$CRAB_GATEWAY_ADVERTISE_HOST``.
+        2. Hostname from the incoming HTTP ``Host`` header (excluding wildcards).
+        3. Non-wildcard gateway bind host.
+        4. Fallback ``127.0.0.1``.
+        """
+        host = self._advertise_host
+        if not host and request_host:
+            try:
+                parsed = urlsplit(f"//{request_host.strip()}")
+                candidate = parsed.hostname
+            except ValueError:
+                candidate = None
+            if candidate and candidate not in ("0.0.0.0", "::", ""):
+                host = candidate
+        if not host and self._host not in ("0.0.0.0", "::", ""):
+            host = self._host
+        if not host:
+            host = "127.0.0.1"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return f"tcp://{host}:{int(host_port)}"
+
+    def release_sandbox_ports(self, sandbox_id: str) -> list[int]:
+        """Revoke all persisted and live port forwarders for sandbox_id."""
+        host_ports = self.registry.release_all_ports(sandbox_id)
+        self._port_manager.release_all(sandbox_id, host_ports)
+        return host_ports
+
+    def sync_sandbox_ports(
+        self, sandbox_id: str
+    ) -> tuple[str | None, str | None]:
+        """Reconcile a sandbox's port forwarders with live daemon state.
+
+        Returns ``(status, guest_ip)`` when synchronized, or ``(None, None)``
+        if the sandbox has no exposed ports (performing zero daemon RPCs) or
+        its ports were revoked because the sandbox/lease is gone.
+        """
+        if not self.registry.has_ports(sandbox_id):
+            return None, None
+        try:
+            raw = self.proxy("GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S)
+        except _NotFound:
+            self.release_sandbox_ports(sandbox_id)
+            return None, None
+        except _DaemonError as exc:
+            if exc.status_code == 404:
+                self.release_sandbox_ports(sandbox_id)
+                return None, None
+            raise
+        status, metadata = _extract_daemon_sandbox_view(raw)
+        try:
+            guest_ip = _port_forward_guest_ip(sandbox_id, metadata)
+        except _BadRequest:
+            self.release_sandbox_ports(sandbox_id)
+            return status, None
+        self.registry.update_sandbox_ports_guest_ip(sandbox_id, guest_ip)
+        if status == "running":
+            self._port_manager.activate_sandbox(sandbox_id, guest_ip)
+        else:
+            self._port_manager.suspend_sandbox(sandbox_id)
+        return status, guest_ip
+
+    def _best_effort_sync_sandbox_ports(
+        self, sandbox_id: str
+    ) -> tuple[str | None, str | None]:
+        try:
+            return self.sync_sandbox_ports(sandbox_id)
+        except Exception as exc:
+            logger.warning(
+                "port state sync failed for %s (keeping fenced state): %s",
+                sandbox_id,
+                exc,
+            )
+            return None, None
+
+    def _proxy_with_promotion_port_fencing(
+        self,
+        *,
+        tenant_id: str,
+        sandbox_id: str,
+        subpath: str,
+        daemon_path: str,
+        payload: dict[str, Any] | None,
+        timeout: float,
+    ) -> dict[str, Any]:
+        """Fence exposed ports around fork promotion / txn commit.
+
+        When a tenant has no exposed ports, performs zero extra daemon RPCs.
+        Otherwise suspends both source and fork forwarders before the daemon
+        swaps network leases, then retargets source ports to the new guest_ip
+        and revokes fork ports if the fork lost its lease or was replaced.
+        """
+        if self.registry.count_tenant_ports(tenant_id) == 0:
+            return self.proxy("POST", daemon_path, payload, timeout)
+
+        fork_id: str | None = None
+        if subpath == "/processes/merge":
+            raw_fork = (payload or {}).get("fork_sandbox_id")
+            if isinstance(raw_fork, str) and raw_fork:
+                fork_id = raw_fork
+        else:
+            try:
+                txn_resp = self.proxy(
+                    "GET", f"/sandboxes/{sandbox_id}/txn", None, _FAST_TIMEOUT_S
+                )
+                txn_obj = txn_resp.get("txn") if isinstance(txn_resp, dict) else None
+                if isinstance(txn_obj, dict):
+                    raw_fork = txn_obj.get("fork_sandbox_id")
+                    if isinstance(raw_fork, str) and raw_fork:
+                        fork_id = raw_fork
+            except Exception as exc:
+                logger.debug(
+                    "promotion port fencing: unable to inspect active txn for %s: %s",
+                    sandbox_id,
+                    exc,
+                )
+
+        if fork_id == sandbox_id:
+            fork_id = None
+        fork_owned = False
+        if fork_id is not None:
+            fork_row = self.registry.get_sandbox(fork_id)
+            fork_owned = fork_row is not None and fork_row["tenant_id"] == tenant_id
+
+        source_had_ports = self.registry.has_ports(sandbox_id)
+        fork_had_ports = fork_owned and fork_id is not None and self.registry.has_ports(fork_id)
+
+        if source_had_ports:
+            self._port_manager.suspend_sandbox(sandbox_id)
+        if fork_had_ports and fork_id is not None:
+            self._port_manager.suspend_sandbox(fork_id)
+
+        try:
+            return self.proxy("POST", daemon_path, payload, timeout)
+        finally:
+            source_guest_ip: str | None = None
+            if source_had_ports:
+                _, source_guest_ip = self._best_effort_sync_sandbox_ports(sandbox_id)
+            if fork_had_ports and fork_id is not None:
+                self._reconcile_promoted_fork_ports(
+                    sandbox_id=sandbox_id,
+                    fork_id=fork_id,
+                    source_guest_ip=source_guest_ip,
+                )
+
+    def _reconcile_promoted_fork_ports(
+        self,
+        *,
+        sandbox_id: str,
+        fork_id: str,
+        source_guest_ip: str | None,
+    ) -> None:
+        """After promotion, revoke fork ports if the fork lost its lease to
+        the source sandbox; otherwise reconcile normally."""
+        try:
+            raw_fork = self.proxy("GET", f"/sandboxes/{fork_id}", None, _FAST_TIMEOUT_S)
+        except _NotFound:
+            self.release_sandbox_ports(fork_id)
+            return
+        except _DaemonError as exc:
+            if exc.status_code == 404:
+                self.release_sandbox_ports(fork_id)
+                return
+            logger.warning(
+                "promotion port reconcile failed for fork %s (keeping fenced): %s",
+                fork_id,
+                exc,
+            )
+            return
+        except Exception as exc:
+            logger.warning(
+                "promotion port reconcile failed for fork %s (keeping fenced): %s",
+                fork_id,
+                exc,
+            )
+            return
+
+        fork_status, fork_meta = _extract_daemon_sandbox_view(raw_fork)
+        try:
+            fork_guest_ip = _port_forward_guest_ip(fork_id, fork_meta)
+        except _BadRequest:
+            self.release_sandbox_ports(fork_id)
+            return
+
+        if source_guest_ip is None:
+            try:
+                raw_source = self.proxy(
+                    "GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S
+                )
+                _, src_meta = _extract_daemon_sandbox_view(raw_source)
+                source_guest_ip = _port_forward_guest_ip(sandbox_id, src_meta)
+            except Exception:
+                source_guest_ip = None
+
+        if source_guest_ip is not None and fork_guest_ip == source_guest_ip:
+            # The fork's IP lease was transferred to the promoted source.
+            self.release_sandbox_ports(fork_id)
+            return
+
+        self.registry.update_sandbox_ports_guest_ip(fork_id, fork_guest_ip)
+        if fork_status == "running":
+            self._port_manager.activate_sandbox(fork_id, fork_guest_ip)
+        else:
+            self._port_manager.suspend_sandbox(fork_id)
 
     @property
     def registry(self) -> GatewayRegistry:
@@ -1247,24 +1640,51 @@ class GatewayServer:
             return
         present: set[str] = set()
         daemon_status: dict[str, str] = {}
+        daemon_rows: dict[str, dict[str, Any]] = {}
         for row in listing.get("sandboxes") or []:
             sid = str(row.get("sandbox_id") or "")
             if sid:
                 present.add(sid)
                 daemon_status[sid] = str(row.get("status") or "")
+                daemon_rows[sid] = row
         lost_ids = self.registry.mark_missing_lost(present)
         if lost_ids:
             for sid in lost_ids:
-                host_ports = self.registry.release_all_ports(sid)
-                if host_ports:
-                    self._port_manager.release_all(sid, host_ports)
+                self.release_sandbox_ports(sid)
             logger.warning("periodic reconcile: marked %d sandboxes lost", len(lost_ids))
+        self._reconcile_ports(daemon_rows)
         orphans = present - self.registry.all_tracked_ids()
         if orphans:
             logger.info(
                 "periodic reconcile: %d daemon orphans (not in registry)", len(orphans)
             )
         self._reap_idle_sandboxes(daemon_status)
+
+    def _reconcile_ports(self, daemon_rows: dict[str, dict[str, Any]]) -> None:
+        """Ensure persisted port forwarders match live daemon status & guest_ip."""
+        allocations = self.registry.list_all_port_allocations()
+        if not allocations:
+            return
+        by_sandbox: dict[str, list[dict[str, Any]]] = {}
+        for alloc in allocations:
+            by_sandbox.setdefault(str(alloc["sandbox_id"]), []).append(alloc)
+        for sid, allocs in by_sandbox.items():
+            row = daemon_rows.get(sid)
+            if row is None:
+                self.release_sandbox_ports(sid)
+                continue
+            status, metadata = _extract_daemon_sandbox_view(row)
+            try:
+                guest_ip = _port_forward_guest_ip(sid, metadata)
+            except _BadRequest:
+                self.release_sandbox_ports(sid)
+                continue
+            if any(a.get("guest_ip") != guest_ip for a in allocs):
+                self.registry.update_sandbox_ports_guest_ip(sid, guest_ip)
+            if status == "running":
+                self._port_manager.activate_sandbox(sid, guest_ip)
+            else:
+                self._port_manager.suspend_sandbox(sid)
 
     def _reap_idle_sandboxes(self, daemon_status: dict[str, str]) -> None:
         """Apply ``idle_action`` to active sandboxes past their ``idle_timeout``.
@@ -1361,30 +1781,54 @@ class GatewayServer:
     ) -> dict[str, Any]:
         result: dict[str, Any]
         if action == "pause":
-            result = self.proxy(
-                "POST",
-                f"/sandboxes/{sandbox_id}/pause",
-                None,
-                _RECLAIM_TIMEOUT_S,
-            )
+            had_ports = self.registry.has_ports(sandbox_id)
+            if had_ports:
+                self._port_manager.suspend_sandbox(sandbox_id)
+            try:
+                result = self.proxy(
+                    "POST",
+                    f"/sandboxes/{sandbox_id}/pause",
+                    None,
+                    _RECLAIM_TIMEOUT_S,
+                )
+            except Exception:
+                if had_ports:
+                    self._best_effort_sync_sandbox_ports(sandbox_id)
+                raise
             logger.info("idle reclaim: paused %s", sandbox_id)
         elif action == "stop":
-            result = self.proxy(
-                "POST",
-                f"/sandboxes/{sandbox_id}/stop",
-                None,
-                _RECLAIM_TIMEOUT_S,
-            )
+            had_ports = self.registry.has_ports(sandbox_id)
+            if had_ports:
+                self._port_manager.suspend_sandbox(sandbox_id)
+            try:
+                result = self.proxy(
+                    "POST",
+                    f"/sandboxes/{sandbox_id}/stop",
+                    None,
+                    _RECLAIM_TIMEOUT_S,
+                )
+            except Exception:
+                if had_ports:
+                    self._best_effort_sync_sandbox_ports(sandbox_id)
+                raise
             logger.info("idle reclaim: stopped %s", sandbox_id)
         elif action == "checkpoint_stop":
             if checkpoint_id is None:
                 raise ValueError("checkpoint_stop requires a preallocated checkpoint id")
-            result = self.proxy(
-                "POST",
-                f"/sandboxes/{sandbox_id}/checkpoint-stop",
-                {"checkpoint_id": checkpoint_id},
-                _RECLAIM_TIMEOUT_S,
-            )
+            had_ports = self.registry.has_ports(sandbox_id)
+            if had_ports:
+                self._port_manager.suspend_sandbox(sandbox_id)
+            try:
+                result = self.proxy(
+                    "POST",
+                    f"/sandboxes/{sandbox_id}/checkpoint-stop",
+                    {"checkpoint_id": checkpoint_id},
+                    _RECLAIM_TIMEOUT_S,
+                )
+            except Exception:
+                if had_ports:
+                    self._best_effort_sync_sandbox_ports(sandbox_id)
+                raise
             if (
                 not result.get("ok")
                 or result.get("status") != "succeeded"
@@ -1392,6 +1836,8 @@ class GatewayServer:
                 or str(result.get("checkpoint_id")) != checkpoint_id
                 or not result.get("stopped")
             ):
+                if had_ports:
+                    self._best_effort_sync_sandbox_ports(sandbox_id)
                 return {**result, "ok": False}
             logger.info(
                 "idle reclaim: checkpoint=%s + stopped %s",
@@ -1399,9 +1845,7 @@ class GatewayServer:
                 sandbox_id,
             )
         elif action == "kill":
-            host_ports = self.registry.release_all_ports(sandbox_id)
-            if host_ports:
-                self._port_manager.release_all(sandbox_id, host_ports)
+            self.release_sandbox_ports(sandbox_id)
             result = self.proxy(
                 "DELETE", f"/sandboxes/{sandbox_id}", None, _RECLAIM_TIMEOUT_S
             )
@@ -1416,15 +1860,16 @@ class GatewayServer:
 
         Called once at startup after reconcile(). Skips allocations whose
         sandbox is no longer active or no longer has a safe isolated-network
-        target; removes DB rows for ports that cannot be re-bound."""
+        target; removes DB rows for ports that cannot be re-bound; preserves
+        suspended fencing for paused/stopped sandboxes."""
         allocations = self.registry.list_all_port_allocations()
         if not allocations:
             return
         # Only rehydrate for sandboxes that are still active
         active_ids = self.registry.active_sandbox_ids()
         listing = self.proxy("GET", "/sandboxes", None, _FAST_TIMEOUT_S)
-        daemon_metadata = {
-            str(row.get("sandbox_id")): row.get("metadata") or {}
+        daemon_rows = {
+            str(row.get("sandbox_id")): row
             for row in listing.get("sandboxes") or []
             if row.get("sandbox_id")
         }
@@ -1437,11 +1882,14 @@ class GatewayServer:
                 self.registry.release_port(sid, alloc["guest_port"])
                 cleaned += 1
                 continue
-            metadata = daemon_metadata.get(sid)
+            row = daemon_rows.get(sid)
+            if row is None:
+                self.registry.release_port(sid, alloc["guest_port"])
+                cleaned += 1
+                continue
+            status, metadata = _extract_daemon_sandbox_view(row)
             try:
-                guest_ip = _port_forward_guest_ip(
-                    sid, metadata if isinstance(metadata, dict) else {}
-                )
+                guest_ip = _port_forward_guest_ip(sid, metadata)
             except _BadRequest as exc:
                 self.registry.release_port(sid, alloc["guest_port"])
                 cleaned += 1
@@ -1458,7 +1906,11 @@ class GatewayServer:
                 )
             try:
                 self._port_manager.rehydrate(
-                    alloc["host_port"], guest_ip, alloc["guest_port"]
+                    alloc["host_port"],
+                    guest_ip,
+                    alloc["guest_port"],
+                    sandbox_id=sid,
+                    suspended=(status != "running"),
                 )
                 rebuilt += 1
             except OSError:

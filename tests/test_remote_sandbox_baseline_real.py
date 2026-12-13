@@ -687,6 +687,125 @@ class RemoteSandboxBaselineRealTests(unittest.TestCase):
         )
         self.assertEqual(pinned_metadata["image_id"], first_metadata["image_id"])
 
+    def test_port_fencing_across_pause_resume_and_fork_promotion_with_ip_reuse(
+        self,
+    ) -> None:
+        """Real root/runc/CRIU/ZFS/netns E2E for issue #14:
+        1. Idempotent expose() + get_host() contract in Cloud mode.
+        2. Pause fences port while preserving host_port; resume restores it.
+        3. Fork promotion retargets source port to fork's transferred IP,
+           revokes fork's port, and guarantees Tenant B reusing the old IP
+           cannot be reached through Tenant A's exposed port.
+        """
+        admin = DaemonClient(Path(self._temp.name) / "gateway-admin.sock")
+        tenant_b = admin.post_json(
+            "/admin/tenants",
+            {"name": f"tenant-b-{uuid.uuid4().hex[:8]}", "quotas": {"max_sandboxes": 5}},
+        )["tenant"]
+        key_b = admin.post_json(
+            "/admin/keys", {"tenant_id": tenant_b["id"]}
+        )["api_key"]
+        engine_b = Engine.connect(
+            url=f"http://127.0.0.1:{self.gateway.port}",
+            api_key=key_b,
+            timeout_seconds=1200.0,
+        )
+
+        guest_port = 18123
+
+        def _start_http_marker(sbx: Sandbox, marker: str) -> None:
+            sbx.files.write("/tmp/marker.txt", marker)
+            sbx.commands.run(
+                [
+                    "sh",
+                    "-c",
+                    "pkill -f 'http.server' >/dev/null 2>&1 || true; "
+                    f"nohup python3 -m http.server {guest_port} --bind 0.0.0.0 "
+                    "--directory /tmp >/dev/null 2>&1 </dev/null &",
+                ],
+                timeout=15,
+                check=True,
+            )
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                res = sbx.commands.run(
+                    [
+                        "python3",
+                        "-c",
+                        f"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:{guest_port}/marker.txt', timeout=2).read().decode())",
+                    ],
+                    timeout=10,
+                    check=False,
+                )
+                if res.returncode == 0 and marker in res.stdout:
+                    return
+                time.sleep(0.1)
+            self.fail(f"HTTP server in {sbx.sandbox_id} did not serve {marker!r}")
+
+        def _fetch_marker(url: str, timeout_s: float = 10.0) -> str:
+            deadline = time.monotonic() + timeout_s
+            last_exc: BaseException | None = None
+            while time.monotonic() < deadline:
+                try:
+                    with urllib.request.urlopen(f"{url}/marker.txt", timeout=2) as resp:
+                        return resp.read().decode().strip()
+                except Exception as exc:
+                    last_exc = exc
+                    time.sleep(0.1)
+            raise AssertionError(f"failed to fetch {url}/marker.txt: {last_exc}")
+
+        sbx_a = self._sandbox("python:3.12-slim", network=True)
+        _start_http_marker(sbx_a, "tenant-a-initial")
+
+        # Cloud get_host must refuse before explicit expose()
+        with self.assertRaisesRegex(RuntimeError, "sandbox.ports.expose"):
+            sbx_a.get_host(guest_port)
+
+        alloc_a = sbx_a.ports.expose(guest_port)
+        alloc_a_again = sbx_a.ports.expose(guest_port)
+        self.assertEqual(alloc_a.host_port, alloc_a_again.host_port)
+        self.assertEqual(sbx_a.get_host(guest_port), f"http://127.0.0.1:{alloc_a.host_port}")
+        self.assertEqual(_fetch_marker(sbx_a.get_host(guest_port)), "tenant-a-initial")
+
+        # Pause fences forwarding while preserving host_port
+        sbx_a.pause()
+        with self.assertRaises(Exception):
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{alloc_a.host_port}/marker.txt", timeout=2
+            ):
+                pass
+
+        # Resume restores forwarding on the exact same host_port
+        sbx_a.resume()
+        self.assertEqual(_fetch_marker(sbx_a.get_host(guest_port)), "tenant-a-initial")
+
+        # Fork A -> F, update marker in F, expose F's port, then promote F into A
+        old_a_ip = sbx_a.describe().metadata["guest_ip"]
+        fork_f = sbx_a.fork(1)[0]
+        self.addCleanup(fork_f.kill)
+        fork_ip = fork_f.describe().metadata["guest_ip"]
+        self.assertNotEqual(fork_ip, old_a_ip)
+        fork_f.files.write("/tmp/marker.txt", "tenant-a-promoted-fork")
+        alloc_f = fork_f.ports.expose(guest_port)
+        self.assertEqual(_fetch_marker(fork_f.get_host(guest_port)), "tenant-a-promoted-fork")
+
+        sbx_a.merge_processes(fork_f, strategy="promote", force=True)
+
+        # Source A now owns fork_ip and its original host_port serves the promoted fork
+        self.assertEqual(sbx_a.describe().metadata.get("guest_ip"), fork_ip)
+        self.assertEqual(_fetch_marker(sbx_a.get_host(guest_port)), "tenant-a-promoted-fork")
+        # Fork's exposed port must have been revoked
+        self.assertEqual(fork_f.ports.list(), [])
+        with self.assertRaises(OSError):
+            with socket.create_connection(("127.0.0.1", alloc_f.host_port), timeout=1):
+                pass
+
+        # Tenant B creates a new isolated sandbox that recycles old_a_ip
+        sbx_b = self._sandbox("python:3.12-slim", network=True, engine=engine_b)
+        _start_http_marker(sbx_b, "tenant-b-secret")
+        # Tenant A's port must NEVER reach Tenant B's secret even when old_a_ip is reused
+        self.assertEqual(_fetch_marker(sbx_a.get_host(guest_port)), "tenant-a-promoted-fork")
+
 
 if __name__ == "__main__":
     unittest.main()

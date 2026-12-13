@@ -809,7 +809,22 @@ class _Routes:
 
     def allocate_network_lease(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        lease = eng.allocate_network_lease(SandboxId(sandbox_id))
+        sid = SandboxId(sandbox_id)
+        lease = eng.allocate_network_lease(sid)
+        update_metadata = getattr(eng.runtime, "update_network_metadata", None)
+        if callable(update_metadata):
+            try:
+                update_metadata(
+                    sid,
+                    guest_ip=str(lease.guest_ip),
+                    network_namespace_path=str(lease.namespace_path),
+                )
+            except Exception:
+                logger.debug(
+                    "update_network_metadata failed after allocate_network_lease for %s",
+                    sandbox_id,
+                    exc_info=True,
+                )
         return {
             "ok": True,
             "lease": {
@@ -821,7 +836,33 @@ class _Routes:
 
     def release_network_lease(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        eng.release_network_lease(SandboxId(sandbox_id))
+        sid = SandboxId(sandbox_id)
+        state = None
+        inspect_runtime = getattr(eng.runtime, "inspect_runtime", None)
+        if callable(inspect_runtime):
+            try:
+                state = inspect_runtime(sid)
+            except Exception:
+                state = None
+        if state is not None:
+            status = str(getattr(state, "status", "") or "").strip().lower()
+            if status in {"running", "paused", "created"}:
+                raise _TxnConflict(
+                    "lease_in_use",
+                    f"cannot release network lease for active sandbox {sandbox_id} (status={status}); "
+                    "stop or delete the sandbox first",
+                )
+        eng.release_network_lease(sid)
+        clear_metadata = getattr(eng.runtime, "clear_network_metadata", None)
+        if callable(clear_metadata):
+            try:
+                clear_metadata(sid)
+            except Exception:
+                logger.debug(
+                    "clear_network_metadata failed after release_network_lease for %s",
+                    sandbox_id,
+                    exc_info=True,
+                )
         return {"ok": True}
 
     # ----- sandbox lifecycle (stop/pause/resume) --------------------------

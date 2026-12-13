@@ -1125,6 +1125,18 @@ class RuncRuntime(Runtime):
         new_metadata["network_mode"] = "isolated"
         self._update_description(replace(description, metadata=new_metadata))
 
+    def clear_network_metadata(self, sandbox_id: SandboxId) -> None:
+        """Clear isolated network metadata after a sandbox's lease is released."""
+        with self._lock:
+            description = self._items.get(sandbox_id)
+        if description is None:
+            return
+        new_metadata = dict(description.metadata)
+        new_metadata.pop("guest_ip", None)
+        new_metadata.pop("network_namespace_path", None)
+        new_metadata["network_mode"] = "host"
+        self._update_description(replace(description, metadata=new_metadata))
+
     def update_host_inspector_filters(
         self,
         sandbox_id: SandboxId,

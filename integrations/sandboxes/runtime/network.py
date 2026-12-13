@@ -115,11 +115,17 @@ class BenchmarkNetworkManager:
         self._network_cidr = _DEFAULT_BENCHMARK_NETWORK_CIDR
         self._ip_cursor = 2
         self._free_ip_indices: list[int] = []
+        self._quarantined_ip_indices: set[int] = set()
         self._leases: dict[SandboxId, BenchmarkNetworkLease] = {}
         self._ip_to_sandbox: dict[str, SandboxId] = {}
         self._lock = threading.Lock()
         self._nat_rules_configured = False
         self._egress_redirect_port: int | None = None
+
+    @property
+    def quarantined_ip_count(self) -> int:
+        with self._lock:
+            return len(self._quarantined_ip_indices)
 
     @property
     def bridge_ip(self) -> str:
@@ -288,10 +294,18 @@ class BenchmarkNetworkManager:
         self.ensure_bridge()
         with self._lock:
             assert self._bridge_name is not None
+            existing = self._leases.get(sandbox_id)
+            if existing is not None:
+                self._ip_to_sandbox[existing.guest_ip] = sandbox_id
+                return existing
             network = ipaddress.ip_network(self._network_cidr, strict=False)
-            if self._free_ip_indices:
-                guest_index = heapq.heappop(self._free_ip_indices)
-            else:
+            guest_index: int | None = None
+            while self._free_ip_indices:
+                candidate = heapq.heappop(self._free_ip_indices)
+                if candidate not in self._quarantined_ip_indices:
+                    guest_index = candidate
+                    break
+            if guest_index is None:
                 if self._ip_cursor >= network.num_addresses - 1:
                     raise RuntimeError(
                         f"benchmark network exhausted guest IP capacity "
@@ -505,20 +519,21 @@ class BenchmarkNetworkManager:
             incoming = self._leases.get(from_sandbox_id)
             if incoming is None:
                 return None
-            # 1. the outgoing record leaves the table first.
+            # 1. the outgoing record leaves the table first (its IP stays
+            #    held out of `_free_ip_indices` until teardown finishes).
             outgoing = self._leases.pop(to_sandbox_id, None)
             if outgoing is not None:
                 self._ip_to_sandbox.pop(outgoing.guest_ip, None)
-                self._recycle_guest_ip_locked(outgoing.guest_ip)
             # 2. re-key the incoming record onto the target identity.
             del self._leases[from_sandbox_id]
             transferred = replace(incoming, sandbox_id=to_sandbox_id)
             self._leases[to_sandbox_id] = transferred
             # 3. attribution follows the address.
             self._ip_to_sandbox[transferred.guest_ip] = to_sandbox_id
-        # 4. only the popped record's plumbing is destroyed, outside the lock.
+        # 4. only the popped record's plumbing is destroyed, outside the lock,
+        #    and its IP is recycled only after teardown is verified clean.
         if outgoing is not None:
-            self._destroy_lease_plumbing(outgoing)
+            self._finalize_released_lease(outgoing)
         logger.info(
             "Transferred benchmark network lease from=%s to=%s guest_ip=%s namespace=%s",
             from_sandbox_id,
@@ -533,10 +548,9 @@ class BenchmarkNetworkManager:
             lease = self._leases.pop(sandbox_id, None)
             if lease is not None:
                 self._ip_to_sandbox.pop(lease.guest_ip, None)
-                self._recycle_guest_ip_locked(lease.guest_ip)
         if lease is None:
             return
-        self._destroy_lease_plumbing(lease)
+        self._finalize_released_lease(lease)
         logger.info(
             "Released benchmark network lease sandbox=%s guest_ip=%s namespace=%s",
             sandbox_id,
@@ -544,20 +558,86 @@ class BenchmarkNetworkManager:
             lease.namespace_name,
         )
 
-    def _recycle_guest_ip_locked(self, guest_ip: str) -> None:
-        """Return a freed address to the allocation pool. Caller holds the lock."""
+    def _guest_ip_index(self, guest_ip: str) -> int:
         network = ipaddress.ip_network(self._network_cidr, strict=False)
         try:
             guest_index = int(ipaddress.ip_address(guest_ip)) - int(network.network_address)
         except ValueError:
-            guest_index = -1
-        if 2 <= guest_index < network.num_addresses - 1:
+            return -1
+        return guest_index if 2 <= guest_index < network.num_addresses - 1 else -1
+
+    def _recycle_guest_ip_locked(self, guest_ip: str) -> None:
+        """Return a freed address to the allocation pool. Caller holds the lock."""
+        guest_index = self._guest_ip_index(guest_ip)
+        if guest_index >= 2 and guest_index not in self._quarantined_ip_indices:
             heapq.heappush(self._free_ip_indices, guest_index)
 
+    def _finalize_released_lease(self, lease: BenchmarkNetworkLease) -> None:
+        """Tear down host veth + netns outside the lock, then recycle or quarantine IP."""
+        clean = self._destroy_lease_plumbing(lease)
+        with self._lock:
+            if clean:
+                self._recycle_guest_ip_locked(lease.guest_ip)
+                return
+            guest_index = self._guest_ip_index(lease.guest_ip)
+            if guest_index >= 2:
+                self._quarantined_ip_indices.add(guest_index)
+        logger.error(
+            "Quarantined benchmark guest_ip=%s (index=%d) after incomplete lease teardown "
+            "sandbox=%s veth=%s netns=%s",
+            lease.guest_ip,
+            guest_index,
+            lease.sandbox_id,
+            lease.host_veth_name,
+            lease.namespace_name,
+        )
+
     @staticmethod
-    def _destroy_lease_plumbing(lease: BenchmarkNetworkLease) -> None:
-        subprocess.run(["ip", "netns", "del", lease.namespace_name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["ip", "link", "delete", lease.host_veth_name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def _destroy_lease_plumbing(lease: BenchmarkNetworkLease) -> bool:
+        """Sever host veth first (atomic L2 disconnect), then remove netns mount.
+
+        Returns True only when both commands succeed (or confirm the device/netns
+        is already absent) AND kernel post-conditions verify neither `/sys/class/net/<veth>`
+        nor `lease.namespace_path` remains present.
+        """
+        veth_ok = True
+        try:
+            veth_res = subprocess.run(
+                ["ip", "link", "delete", lease.host_veth_name],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if veth_res.returncode != 0:
+                stderr = (veth_res.stderr or "").lower()
+                if "cannot find device" not in stderr and "does not exist" not in stderr:
+                    veth_ok = False
+        except OSError:
+            veth_ok = False
+
+        netns_ok = True
+        try:
+            ns_res = subprocess.run(
+                ["ip", "netns", "del", lease.namespace_name],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if ns_res.returncode != 0:
+                stderr = (ns_res.stderr or "").lower()
+                not_found = (
+                    "no such file" in stderr
+                    or "does not exist" in stderr
+                    or ("cannot remove" in stderr and not os.path.lexists(lease.namespace_path))
+                )
+                if not not_found:
+                    netns_ok = False
+        except OSError:
+            netns_ok = False
+
+        veth_gone = not (Path("/sys/class/net") / lease.host_veth_name).exists()
+        netns_gone = not os.path.lexists(lease.namespace_path)
+        return bool(veth_ok and netns_ok and veth_gone and netns_gone)
 
     def cleanup(self) -> None:
         self.disable_egress_redirect()

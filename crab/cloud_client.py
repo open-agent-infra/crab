@@ -41,6 +41,7 @@ from urllib.parse import urlsplit
 
 from .daemon import DaemonRequestError
 from .daemon.transport import StreamIterator
+from .errors import PreviewError
 
 API_KEY_ENV = "CRAB_API_KEY"
 """Environment variable consulted when no explicit `api_key=` is given."""
@@ -90,6 +91,13 @@ class GatewayTimeoutError(CloudRequestError):
     """504 — the *gateway's* daemon call timed out. A timeout of the
     client's own TCP request raises plain `TimeoutError` instead, same
     as `DaemonClient`."""
+
+
+class PreviewNotConfiguredError(CloudRequestError, PreviewError):
+    """503 with `error_type: preview_not_configured` — gateway does not have
+    HTTPS preview endpoints configured (`--preview-domain` unset)."""
+
+    error_type = "preview_not_configured"
 
 
 class CloudConnectionError(ConnectionError):
@@ -158,6 +166,8 @@ def _error_from_response(status_code: int, path: str, body: bytes) -> CloudReque
         return SandboxLost(status_code, path, body)
     if status_code == 502:
         return DaemonUnreachableError(status_code, path, body)
+    if status_code == 503 and error_type == "preview_not_configured":
+        return PreviewNotConfiguredError(status_code, path, body)
     if status_code == 504:
         return GatewayTimeoutError(status_code, path, body)
     return CloudRequestError(status_code, path, body)
@@ -229,6 +239,16 @@ class CloudClient:
     ) -> dict[str, Any]:
         body = b"" if payload is None else json.dumps(payload).encode("utf-8")
         return self._request_json("POST", path, body=body, timeout_seconds=timeout_seconds)
+
+    def patch_json(
+        self,
+        path: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        body = b"" if payload is None else json.dumps(payload).encode("utf-8")
+        return self._request_json("PATCH", path, body=body, timeout_seconds=timeout_seconds)
 
     def delete(self, path: str, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         return self._request_json("DELETE", path, body=None, timeout_seconds=timeout_seconds)

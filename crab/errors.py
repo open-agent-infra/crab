@@ -131,6 +131,24 @@ class ImagePullError(SandboxImageError):
     error_type = "image_pull_failed"
 
 
+class PreviewError(RuntimeError):
+    """Base error for authenticated HTTPS preview endpoints."""
+
+    error_type = "preview_error"
+
+
+class PreviewNotSupportedError(PreviewError):
+    """Raised when preview endpoints are invoked outside Cloud Gateway mode."""
+
+    error_type = "preview_not_supported"
+
+
+class EndpointNotExposedError(PreviewError):
+    """Raised by read-only `get_preview_url(port)` when `port` is not exposed."""
+
+    error_type = "endpoint_not_exposed"
+
+
 __all__ = [
     "SandboxCreateCleanupError",
     "SandboxExecCleanupError",
@@ -147,4 +165,7 @@ __all__ = [
     "ImageRateLimitError",
     "ImageReferenceError",
     "ImageTooLargeError",
+    "PreviewError",
+    "PreviewNotSupportedError",
+    "EndpointNotExposedError",
 ]

@@ -22,18 +22,29 @@ API keys are stored as SHA-256 digests only; the plaintext
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
 import secrets
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
 API_KEY_PREFIX = "crab_sk_"
 """Plaintext API keys look like `crab_sk_<48 hex chars>`."""
+
+PREVIEW_API_TOKEN_PREFIX = "crab_pt_"
+"""Scoped per-endpoint API preview tokens (`X-Crab-Preview-Token`)."""
+
+PREVIEW_SHARE_TOKEN_PREFIX = "crab_ps_"
+"""Scoped per-endpoint browser share tokens (redeemed via fragment auth)."""
+
+PREVIEW_SESSION_PREFIX = "crab_pws_"
+"""Server-side browser preview session cookie secret."""
 
 PENDING_ID_PREFIX = "pending:"
 """Placeholder `sandbox_id` used for rows inserted by `begin_create`
@@ -82,6 +93,17 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _utc_after(seconds: int) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=int(seconds))).isoformat(
+        timespec="seconds"
+    )
+
+
+def _new_route_id() -> str:
+    """128-bit CSPRNG route label (26 lowercase base32 chars, DNS-safe)."""
+    return base64.b32encode(secrets.token_bytes(16)).decode("ascii").lower().rstrip("=")
+
+
 def hash_api_key(plaintext: str) -> str:
     return hashlib.sha256(plaintext.encode("utf-8")).hexdigest()
 
@@ -96,6 +118,23 @@ class QuotaExceeded(Exception):
     def __init__(self, message: str, quota: dict[str, Any]) -> None:
         super().__init__(message)
         self.quota = dict(quota)
+
+
+class EndpointConfigConflict(Exception):
+    """An active preview endpoint already exists on the port with different settings."""
+
+    def __init__(self, message: str, existing: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.existing = dict(existing)
+
+
+class PolicyRevisionConflict(Exception):
+    """Optimistic concurrency check failed on preview endpoint PATCH."""
+
+    def __init__(self, message: str, *, expected: int, actual: int) -> None:
+        super().__init__(message)
+        self.expected = int(expected)
+        self.actual = int(actual)
 
 
 class GatewayRegistry:
@@ -123,6 +162,7 @@ class GatewayRegistry:
         self._conn.executescript(_SCHEMA)
         self._migrate()
         self._migrate_ports()
+        self._migrate_preview()
 
     def _migrate(self) -> None:
         """Additive migrations for registries created by older gateways.
@@ -158,6 +198,17 @@ class GatewayRegistry:
             )
         if "last_idle_error" not in columns:
             self._conn.execute("ALTER TABLE sandboxes ADD COLUMN last_idle_error TEXT")
+        if "incarnation_id" not in columns:
+            self._conn.execute("ALTER TABLE sandboxes ADD COLUMN incarnation_id TEXT")
+        # Backfill any rows created before incarnation_id existed.
+        missing_inc = self._conn.execute(
+            "SELECT sandbox_id FROM sandboxes WHERE incarnation_id IS NULL OR incarnation_id = ''"
+        ).fetchall()
+        for row in missing_inc:
+            self._conn.execute(
+                "UPDATE sandboxes SET incarnation_id = ? WHERE sandbox_id = ?",
+                (uuid.uuid4().hex, row["sandbox_id"]),
+            )
 
     @property
     def path(self) -> Path:
@@ -290,6 +341,7 @@ class GatewayRegistry:
         in-flight creates. Returns the intent id the caller must inject
         into the daemon create request's metadata."""
         intent_id = PENDING_ID_PREFIX + uuid.uuid4().hex
+        incarnation_id = uuid.uuid4().hex
         claim = dict(resources or {})
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -297,9 +349,9 @@ class GatewayRegistry:
                 self._check_capacity_locked(tenant_id, additional=1, resources=claim)
                 self._conn.execute(
                     "INSERT INTO sandboxes"
-                    " (sandbox_id, tenant_id, name, created_at, status, resources_json)"
-                    " VALUES (?, ?, ?, ?, 'pending', ?)",
-                    (intent_id, tenant_id, name, _utc_now(), json.dumps(claim)),
+                    " (sandbox_id, tenant_id, name, created_at, status, resources_json, incarnation_id)"
+                    " VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+                    (intent_id, tenant_id, name, _utc_now(), json.dumps(claim), incarnation_id),
                 )
                 self._conn.execute("COMMIT")
             except BaseException:
@@ -441,12 +493,13 @@ class GatewayRegistry:
         idle_action: str | None = None,
     ) -> None:
         last_activity = _utc_now() if idle_timeout is not None else None
+        incarnation_id = uuid.uuid4().hex
         with self._lock:
             self._conn.execute(
                 "INSERT INTO sandboxes"
                 " (sandbox_id, tenant_id, name, created_at, status, resources_json,"
-                " idle_timeout, idle_action, last_activity)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " idle_timeout, idle_action, last_activity, incarnation_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     sandbox_id,
                     tenant_id,
@@ -457,6 +510,7 @@ class GatewayRegistry:
                     idle_timeout,
                     idle_action,
                     last_activity,
+                    incarnation_id,
                 ),
             )
 
@@ -468,6 +522,7 @@ class GatewayRegistry:
     ) -> bool:
         """Register an existing daemon sandbox into a tenant. Idempotent:
         returns True if newly adopted, False if already registered."""
+        incarnation_id = uuid.uuid4().hex
         with self._lock:
             existing = self._conn.execute(
                 "SELECT sandbox_id FROM sandboxes WHERE sandbox_id = ?",
@@ -477,9 +532,16 @@ class GatewayRegistry:
                 return False
             self._conn.execute(
                 "INSERT INTO sandboxes"
-                " (sandbox_id, tenant_id, name, created_at, status, resources_json)"
-                " VALUES (?, ?, ?, ?, 'active', ?)",
-                (sandbox_id, tenant_id, None, _utc_now(), json.dumps(dict(resources or {}))),
+                " (sandbox_id, tenant_id, name, created_at, status, resources_json, incarnation_id)"
+                " VALUES (?, ?, ?, ?, 'active', ?, ?)",
+                (
+                    sandbox_id,
+                    tenant_id,
+                    None,
+                    _utc_now(),
+                    json.dumps(dict(resources or {})),
+                    incarnation_id,
+                ),
             )
             return True
 
@@ -496,7 +558,7 @@ class GatewayRegistry:
                 "SELECT sandbox_id, tenant_id, name, created_at, status, resources_json,"
                 " idle_timeout, idle_action, last_activity, last_idle_action,"
                 " last_idle_status, last_idle_checkpoint_id, last_idle_reclaim_at,"
-                " last_idle_error"
+                " last_idle_error, incarnation_id"
                 " FROM sandboxes WHERE sandbox_id = ?",
                 (sandbox_id,),
             ).fetchone()
@@ -859,6 +921,727 @@ class GatewayRegistry:
                 " FROM port_allocations"
             ).fetchall()
         return [dict(row) for row in rows]
+
+    # ----- authenticated preview endpoints (issue #15) --------------------
+
+    def _migrate_preview(self) -> None:
+        """Additive schema migration for authenticated HTTPS preview endpoints."""
+        with self._lock:
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS preview_endpoints ("
+                "  endpoint_id TEXT PRIMARY KEY,"
+                "  tenant_id TEXT NOT NULL,"
+                "  sandbox_id TEXT NOT NULL,"
+                "  incarnation_id TEXT NOT NULL,"
+                "  guest_port INTEGER NOT NULL,"
+                "  route_id TEXT NOT NULL UNIQUE,"
+                "  access TEXT NOT NULL,"
+                "  preserve_host INTEGER NOT NULL DEFAULT 0,"
+                "  policy_revision INTEGER NOT NULL DEFAULT 1,"
+                "  guest_ip TEXT NOT NULL,"
+                "  status TEXT NOT NULL,"
+                "  created_at TEXT NOT NULL,"
+                "  revoked_at TEXT"
+                ")"
+            )
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_preview_endpoints_active_port"
+                " ON preview_endpoints (sandbox_id, incarnation_id, guest_port)"
+                " WHERE status = 'active'"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_preview_endpoints_sandbox_status"
+                " ON preview_endpoints (sandbox_id, status)"
+            )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS preview_grants ("
+                "  grant_id TEXT PRIMARY KEY,"
+                "  endpoint_id TEXT NOT NULL REFERENCES preview_endpoints(endpoint_id),"
+                "  tenant_id TEXT NOT NULL,"
+                "  sandbox_id TEXT NOT NULL,"
+                "  incarnation_id TEXT NOT NULL,"
+                "  kind TEXT NOT NULL,"
+                "  name TEXT,"
+                "  token_sha256 TEXT NOT NULL UNIQUE,"
+                "  policy_revision INTEGER NOT NULL,"
+                "  expires_at TEXT NOT NULL,"
+                "  created_at TEXT NOT NULL,"
+                "  revoked_at TEXT"
+                ")"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_preview_grants_endpoint"
+                " ON preview_grants (endpoint_id, revoked_at)"
+            )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS preview_sessions ("
+                "  session_id TEXT PRIMARY KEY,"
+                "  grant_id TEXT NOT NULL REFERENCES preview_grants(grant_id),"
+                "  endpoint_id TEXT NOT NULL REFERENCES preview_endpoints(endpoint_id),"
+                "  session_sha256 TEXT NOT NULL UNIQUE,"
+                "  policy_revision INTEGER NOT NULL,"
+                "  expires_at TEXT NOT NULL,"
+                "  created_at TEXT NOT NULL,"
+                "  revoked_at TEXT"
+                ")"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_preview_sessions_grant"
+                " ON preview_sessions (grant_id, revoked_at)"
+            )
+
+    @staticmethod
+    def _preview_endpoint_dict(row: sqlite3.Row) -> dict[str, Any]:
+        out = dict(row)
+        out["guest_port"] = int(out["guest_port"])
+        out["preserve_host"] = bool(out["preserve_host"])
+        out["policy_revision"] = int(out["policy_revision"])
+        return out
+
+    def create_or_get_preview_endpoint(
+        self,
+        *,
+        tenant_id: str,
+        sandbox_id: str,
+        incarnation_id: str,
+        guest_port: int,
+        access: str,
+        preserve_host: bool,
+        guest_ip: str,
+        max_per_tenant: int = 10,
+        max_per_sandbox: int = 5,
+    ) -> tuple[dict[str, Any], bool]:
+        """Atomically create an active preview endpoint or return an identical
+        existing one. Raises `EndpointConfigConflict` if an active endpoint on
+        the same port has a different `access` or `preserve_host`, or
+        `QuotaExceeded` when tenant/sandbox endpoint limits are reached."""
+        port_int = int(guest_port)
+        preserve_int = 1 if preserve_host else 0
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing_row = self._conn.execute(
+                    "SELECT * FROM preview_endpoints"
+                    " WHERE sandbox_id = ? AND incarnation_id = ?"
+                    " AND guest_port = ? AND status = 'active'",
+                    (sandbox_id, incarnation_id, port_int),
+                ).fetchone()
+                if existing_row is not None:
+                    existing = self._preview_endpoint_dict(existing_row)
+                    if (
+                        existing["access"] != access
+                        or existing["preserve_host"] != bool(preserve_host)
+                    ):
+                        raise EndpointConfigConflict(
+                            f"preview endpoint on port {port_int} already exists with "
+                            f"access={existing['access']!r}, preserve_host={existing['preserve_host']!r}; "
+                            "use PATCH to update settings or DELETE to recreate",
+                            existing,
+                        )
+                    if existing["guest_ip"] != guest_ip:
+                        self._conn.execute(
+                            "UPDATE preview_endpoints SET guest_ip = ? WHERE endpoint_id = ?",
+                            (guest_ip, existing["endpoint_id"]),
+                        )
+                        existing["guest_ip"] = guest_ip
+                    self._conn.execute("COMMIT")
+                    return existing, False
+
+                tenant_count = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM preview_endpoints"
+                        " WHERE tenant_id = ? AND status = 'active'",
+                        (tenant_id,),
+                    ).fetchone()[0]
+                )
+                if tenant_count >= max_per_tenant:
+                    raise QuotaExceeded(
+                        f"preview endpoint quota exceeded for tenant {tenant_id}",
+                        {
+                            "max_endpoints_per_tenant": max_per_tenant,
+                            "current_endpoints": tenant_count,
+                        },
+                    )
+                sandbox_count = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM preview_endpoints"
+                        " WHERE sandbox_id = ? AND incarnation_id = ? AND status = 'active'",
+                        (sandbox_id, incarnation_id),
+                    ).fetchone()[0]
+                )
+                if sandbox_count >= max_per_sandbox:
+                    raise QuotaExceeded(
+                        f"preview endpoint quota exceeded for sandbox {sandbox_id}",
+                        {
+                            "max_endpoints_per_sandbox": max_per_sandbox,
+                            "current_endpoints": sandbox_count,
+                        },
+                    )
+
+                endpoint_id = "ep_" + secrets.token_hex(8)
+                route_id = _new_route_id()
+                now = _utc_now()
+                self._conn.execute(
+                    "INSERT INTO preview_endpoints"
+                    " (endpoint_id, tenant_id, sandbox_id, incarnation_id, guest_port,"
+                    " route_id, access, preserve_host, policy_revision, guest_ip,"
+                    " status, created_at, revoked_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'active', ?, NULL)",
+                    (
+                        endpoint_id,
+                        tenant_id,
+                        sandbox_id,
+                        incarnation_id,
+                        port_int,
+                        route_id,
+                        access,
+                        preserve_int,
+                        guest_ip,
+                        now,
+                    ),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM preview_endpoints WHERE endpoint_id = ?",
+                    (endpoint_id,),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                assert row is not None
+                return self._preview_endpoint_dict(row), True
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def list_preview_endpoints(
+        self,
+        sandbox_id: str,
+        *,
+        incarnation_id: str | None = None,
+        include_revoked: bool = False,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            clauses = ["sandbox_id = ?"]
+            params: list[Any] = [sandbox_id]
+            if incarnation_id is not None:
+                clauses.append("incarnation_id = ?")
+                params.append(incarnation_id)
+            if not include_revoked:
+                clauses.append("status = 'active'")
+            where = " AND ".join(clauses)
+            rows = self._conn.execute(
+                f"SELECT * FROM preview_endpoints WHERE {where} ORDER BY guest_port, created_at",
+                tuple(params),
+            ).fetchall()
+        return [self._preview_endpoint_dict(r) for r in rows]
+
+    def list_all_active_preview_endpoints(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM preview_endpoints WHERE status = 'active'"
+            ).fetchall()
+        return [self._preview_endpoint_dict(r) for r in rows]
+
+    def resolve_preview_endpoint(
+        self,
+        sandbox_id: str,
+        incarnation_id: str,
+        endpoint_ref: str | int,
+    ) -> dict[str, Any] | None:
+        """Resolve an active preview endpoint by endpoint_id (`ep_...`) or guest port."""
+        with self._lock:
+            if isinstance(endpoint_ref, str) and endpoint_ref.startswith("ep_"):
+                row = self._conn.execute(
+                    "SELECT * FROM preview_endpoints"
+                    " WHERE endpoint_id = ? AND sandbox_id = ? AND incarnation_id = ?"
+                    " AND status = 'active'",
+                    (endpoint_ref, sandbox_id, incarnation_id),
+                ).fetchone()
+            else:
+                try:
+                    if isinstance(endpoint_ref, bool):
+                        return None
+                    port_int = int(endpoint_ref)
+                except (TypeError, ValueError):
+                    return None
+                row = self._conn.execute(
+                    "SELECT * FROM preview_endpoints"
+                    " WHERE sandbox_id = ? AND incarnation_id = ?"
+                    " AND guest_port = ? AND status = 'active'",
+                    (sandbox_id, incarnation_id, port_int),
+                ).fetchone()
+        return None if row is None else self._preview_endpoint_dict(row)
+
+    def get_active_preview_endpoint_by_route(
+        self, route_id: str
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM preview_endpoints WHERE route_id = ? AND status = 'active'",
+                (route_id,),
+            ).fetchone()
+        return None if row is None else self._preview_endpoint_dict(row)
+
+    def update_preview_endpoint(
+        self,
+        *,
+        sandbox_id: str,
+        incarnation_id: str,
+        endpoint_ref: str | int,
+        access: str | None = None,
+        preserve_host: bool | None = None,
+        expected_policy_revision: int | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Update endpoint policy/host settings under BEGIN IMMEDIATE.
+
+        Returns `(updated_endpoint, policy_changed)`. When `access` changes,
+        increments `policy_revision` and revokes all prior grants and sessions
+        for this endpoint so private credentials never survive an access change.
+        """
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if isinstance(endpoint_ref, str) and endpoint_ref.startswith("ep_"):
+                    row = self._conn.execute(
+                        "SELECT * FROM preview_endpoints"
+                        " WHERE endpoint_id = ? AND sandbox_id = ? AND incarnation_id = ?"
+                        " AND status = 'active'",
+                        (endpoint_ref, sandbox_id, incarnation_id),
+                    ).fetchone()
+                else:
+                    if isinstance(endpoint_ref, bool):
+                        self._conn.execute("ROLLBACK")
+                        return None, False
+                    try:
+                        port_int = int(endpoint_ref)
+                    except (TypeError, ValueError):
+                        self._conn.execute("ROLLBACK")
+                        return None, False
+                    row = self._conn.execute(
+                        "SELECT * FROM preview_endpoints"
+                        " WHERE sandbox_id = ? AND incarnation_id = ?"
+                        " AND guest_port = ? AND status = 'active'",
+                        (sandbox_id, incarnation_id, port_int),
+                    ).fetchone()
+                if row is None:
+                    self._conn.execute("COMMIT")
+                    return None, False
+
+                current = self._preview_endpoint_dict(row)
+                if (
+                    expected_policy_revision is not None
+                    and current["policy_revision"] != int(expected_policy_revision)
+                ):
+                    raise PolicyRevisionConflict(
+                        f"expected policy_revision={expected_policy_revision}, "
+                        f"got {current['policy_revision']}",
+                        expected=int(expected_policy_revision),
+                        actual=current["policy_revision"],
+                    )
+
+                new_access = current["access"] if access is None else access
+                new_preserve = (
+                    current["preserve_host"] if preserve_host is None else bool(preserve_host)
+                )
+                access_changed = new_access != current["access"]
+                new_rev = current["policy_revision"] + (1 if access_changed else 0)
+                now = _utc_now()
+
+                self._conn.execute(
+                    "UPDATE preview_endpoints"
+                    " SET access = ?, preserve_host = ?, policy_revision = ?"
+                    " WHERE endpoint_id = ?",
+                    (new_access, 1 if new_preserve else 0, new_rev, current["endpoint_id"]),
+                )
+                if access_changed:
+                    self._conn.execute(
+                        "UPDATE preview_grants SET revoked_at = ?"
+                        " WHERE endpoint_id = ? AND revoked_at IS NULL",
+                        (now, current["endpoint_id"]),
+                    )
+                    self._conn.execute(
+                        "UPDATE preview_sessions SET revoked_at = ?"
+                        " WHERE endpoint_id = ? AND revoked_at IS NULL",
+                        (now, current["endpoint_id"]),
+                    )
+                updated = self._conn.execute(
+                    "SELECT * FROM preview_endpoints WHERE endpoint_id = ?",
+                    (current["endpoint_id"],),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                assert updated is not None
+                return self._preview_endpoint_dict(updated), access_changed
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def update_sandbox_preview_guest_ip(
+        self, sandbox_id: str, guest_ip: str
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE preview_endpoints SET guest_ip = ?"
+                " WHERE sandbox_id = ? AND status = 'active'",
+                (guest_ip, sandbox_id),
+            )
+
+    def revoke_preview_endpoint(
+        self,
+        sandbox_id: str,
+        incarnation_id: str,
+        endpoint_ref: str | int,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self.resolve_preview_endpoint(
+                    sandbox_id, incarnation_id, endpoint_ref
+                )
+                if existing is None:
+                    self._conn.execute("COMMIT")
+                    return None
+                now = _utc_now()
+                eid = existing["endpoint_id"]
+                self._conn.execute(
+                    "UPDATE preview_endpoints SET status = 'revoked', revoked_at = ?"
+                    " WHERE endpoint_id = ?",
+                    (now, eid),
+                )
+                self._conn.execute(
+                    "UPDATE preview_grants SET revoked_at = ?"
+                    " WHERE endpoint_id = ? AND revoked_at IS NULL",
+                    (now, eid),
+                )
+                self._conn.execute(
+                    "UPDATE preview_sessions SET revoked_at = ?"
+                    " WHERE endpoint_id = ? AND revoked_at IS NULL",
+                    (now, eid),
+                )
+                self._conn.execute("COMMIT")
+                existing["status"] = "revoked"
+                existing["revoked_at"] = now
+                return existing
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def revoke_sandbox_preview_endpoints(self, sandbox_id: str) -> list[str]:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute(
+                    "SELECT endpoint_id FROM preview_endpoints"
+                    " WHERE sandbox_id = ? AND status = 'active'",
+                    (sandbox_id,),
+                ).fetchall()
+                eids = [str(r["endpoint_id"]) for r in rows]
+                if eids:
+                    now = _utc_now()
+                    placeholders = ",".join("?" for _ in eids)
+                    self._conn.execute(
+                        f"UPDATE preview_endpoints SET status = 'revoked', revoked_at = ?"
+                        f" WHERE endpoint_id IN ({placeholders})",
+                        (now, *eids),
+                    )
+                    self._conn.execute(
+                        f"UPDATE preview_grants SET revoked_at = ?"
+                        f" WHERE endpoint_id IN ({placeholders}) AND revoked_at IS NULL",
+                        (now, *eids),
+                    )
+                    self._conn.execute(
+                        f"UPDATE preview_sessions SET revoked_at = ?"
+                        f" WHERE endpoint_id IN ({placeholders}) AND revoked_at IS NULL",
+                        (now, *eids),
+                    )
+                self._conn.execute("COMMIT")
+                return eids
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def has_preview_endpoints(self, sandbox_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM preview_endpoints"
+                " WHERE sandbox_id = ? AND status = 'active' LIMIT 1",
+                (sandbox_id,),
+            ).fetchone()
+        return row is not None
+
+    def count_tenant_preview_endpoints(self, tenant_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM preview_endpoints"
+                " WHERE tenant_id = ? AND status = 'active'",
+                (tenant_id,),
+            ).fetchone()
+        return int(row[0])
+
+    def has_ingress(self, sandbox_id: str) -> bool:
+        """Fast check whether sandbox_id has any L4 ports or L7 preview endpoints."""
+        return self.has_ports(sandbox_id) or self.has_preview_endpoints(sandbox_id)
+
+    def count_tenant_ingress(self, tenant_id: str) -> int:
+        """Total L4 ports + active L7 preview endpoints for tenant_id."""
+        return self.count_tenant_ports(tenant_id) + self.count_tenant_preview_endpoints(
+            tenant_id
+        )
+
+    def create_preview_grant(
+        self,
+        *,
+        endpoint: dict[str, Any],
+        kind: str,
+        expires_in_seconds: int,
+        name: str | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        if kind not in ("api", "share"):
+            raise ValueError(f"invalid grant kind: {kind!r}")
+        prefix = PREVIEW_API_TOKEN_PREFIX if kind == "api" else PREVIEW_SHARE_TOKEN_PREFIX
+        plaintext = prefix + secrets.token_urlsafe(32)
+        digest = hash_api_key(plaintext)
+        grant_id = "pgr_" + secrets.token_hex(8)
+        now = _utc_now()
+        expires_at = _utc_after(int(expires_in_seconds))
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO preview_grants"
+                " (grant_id, endpoint_id, tenant_id, sandbox_id, incarnation_id,"
+                " kind, name, token_sha256, policy_revision, expires_at, created_at, revoked_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                (
+                    grant_id,
+                    endpoint["endpoint_id"],
+                    endpoint["tenant_id"],
+                    endpoint["sandbox_id"],
+                    endpoint["incarnation_id"],
+                    kind,
+                    name,
+                    digest,
+                    int(endpoint["policy_revision"]),
+                    expires_at,
+                    now,
+                ),
+            )
+        grant = {
+            "grant_id": grant_id,
+            "endpoint_id": endpoint["endpoint_id"],
+            "kind": kind,
+            "name": name,
+            "policy_revision": int(endpoint["policy_revision"]),
+            "expires_at": expires_at,
+            "created_at": now,
+            "revoked_at": None,
+        }
+        return grant, plaintext
+
+    def list_preview_grants(self, endpoint_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT grant_id, endpoint_id, kind, name, policy_revision,"
+                " expires_at, created_at, revoked_at"
+                " FROM preview_grants WHERE endpoint_id = ? ORDER BY created_at DESC",
+                (endpoint_id,),
+            ).fetchall()
+        return [
+            {**dict(row), "policy_revision": int(row["policy_revision"])}
+            for row in rows
+        ]
+
+    def revoke_preview_grant(self, endpoint_id: str, grant_id: str) -> bool:
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = self._conn.execute(
+                    "UPDATE preview_grants SET revoked_at = ?"
+                    " WHERE grant_id = ? AND endpoint_id = ? AND revoked_at IS NULL",
+                    (now, grant_id, endpoint_id),
+                )
+                existed = cursor.rowcount > 0
+                if not existed:
+                    # Also check if it already exists & was previously revoked
+                    found = self._conn.execute(
+                        "SELECT 1 FROM preview_grants WHERE grant_id = ? AND endpoint_id = ?",
+                        (grant_id, endpoint_id),
+                    ).fetchone()
+                    existed = found is not None
+                self._conn.execute(
+                    "UPDATE preview_sessions SET revoked_at = ?"
+                    " WHERE grant_id = ? AND endpoint_id = ? AND revoked_at IS NULL",
+                    (now, grant_id, endpoint_id),
+                )
+                self._conn.execute("COMMIT")
+                return existed
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def verify_preview_api_token(
+        self,
+        *,
+        endpoint_id: str,
+        incarnation_id: str,
+        policy_revision: int,
+        plaintext_token: str,
+    ) -> dict[str, Any] | None:
+        if not plaintext_token or not plaintext_token.startswith(PREVIEW_API_TOKEN_PREFIX):
+            return None
+        digest = hash_api_key(plaintext_token)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT grant_id, endpoint_id, incarnation_id, kind, token_sha256,"
+                " policy_revision, expires_at, revoked_at"
+                " FROM preview_grants WHERE token_sha256 = ? AND endpoint_id = ?",
+                (digest, endpoint_id),
+            ).fetchone()
+        if row is None:
+            return None
+        if not hmac.compare_digest(str(row["token_sha256"]), digest):
+            return None
+        if (
+            row["kind"] != "api"
+            or row["revoked_at"] is not None
+            or row["incarnation_id"] != incarnation_id
+            or int(row["policy_revision"]) != int(policy_revision)
+        ):
+            return None
+        if datetime.fromisoformat(str(row["expires_at"])) <= datetime.now(timezone.utc):
+            return None
+        return {
+            "grant_id": str(row["grant_id"]),
+            "endpoint_id": str(row["endpoint_id"]),
+            "policy_revision": int(row["policy_revision"]),
+            "expires_at": str(row["expires_at"]),
+        }
+
+    def exchange_preview_share_token(
+        self,
+        *,
+        endpoint_id: str,
+        incarnation_id: str,
+        policy_revision: int,
+        plaintext_token: str,
+    ) -> tuple[dict[str, Any], str] | None:
+        if not plaintext_token or not plaintext_token.startswith(PREVIEW_SHARE_TOKEN_PREFIX):
+            return None
+        digest = hash_api_key(plaintext_token)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT grant_id, endpoint_id, incarnation_id, kind, token_sha256,"
+                " policy_revision, expires_at, revoked_at"
+                " FROM preview_grants WHERE token_sha256 = ? AND endpoint_id = ?",
+                (digest, endpoint_id),
+            ).fetchone()
+            if row is None or not hmac.compare_digest(str(row["token_sha256"]), digest):
+                return None
+            if (
+                row["kind"] != "share"
+                or row["revoked_at"] is not None
+                or row["incarnation_id"] != incarnation_id
+                or int(row["policy_revision"]) != int(policy_revision)
+            ):
+                return None
+            if datetime.fromisoformat(str(row["expires_at"])) <= datetime.now(timezone.utc):
+                return None
+
+            session_id = "pses_" + secrets.token_hex(8)
+            session_plaintext = PREVIEW_SESSION_PREFIX + secrets.token_urlsafe(32)
+            session_digest = hash_api_key(session_plaintext)
+            now = _utc_now()
+            expires_at = str(row["expires_at"])
+            self._conn.execute(
+                "INSERT INTO preview_sessions"
+                " (session_id, grant_id, endpoint_id, session_sha256,"
+                " policy_revision, expires_at, created_at, revoked_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                (
+                    session_id,
+                    row["grant_id"],
+                    endpoint_id,
+                    session_digest,
+                    int(policy_revision),
+                    expires_at,
+                    now,
+                ),
+            )
+        return (
+            {
+                "session_id": session_id,
+                "grant_id": str(row["grant_id"]),
+                "endpoint_id": endpoint_id,
+                "policy_revision": int(policy_revision),
+                "expires_at": expires_at,
+            },
+            session_plaintext,
+        )
+
+    def verify_preview_session(
+        self,
+        *,
+        endpoint_id: str,
+        incarnation_id: str,
+        policy_revision: int,
+        session_plaintext: str,
+    ) -> dict[str, Any] | None:
+        if not session_plaintext or not session_plaintext.startswith(PREVIEW_SESSION_PREFIX):
+            return None
+        digest = hash_api_key(session_plaintext)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT s.session_id, s.grant_id, s.endpoint_id, s.session_sha256,"
+                " s.policy_revision AS session_rev, s.expires_at AS session_exp,"
+                " s.revoked_at AS session_revoked,"
+                " g.incarnation_id, g.policy_revision AS grant_rev,"
+                " g.expires_at AS grant_exp, g.revoked_at AS grant_revoked"
+                " FROM preview_sessions s"
+                " JOIN preview_grants g ON g.grant_id = s.grant_id"
+                " WHERE s.session_sha256 = ? AND s.endpoint_id = ?",
+                (digest, endpoint_id),
+            ).fetchone()
+        if row is None or not hmac.compare_digest(str(row["session_sha256"]), digest):
+            return None
+        if (
+            row["session_revoked"] is not None
+            or row["grant_revoked"] is not None
+            or row["incarnation_id"] != incarnation_id
+            or int(row["session_rev"]) != int(policy_revision)
+            or int(row["grant_rev"]) != int(policy_revision)
+        ):
+            return None
+        now = datetime.now(timezone.utc)
+        s_exp = datetime.fromisoformat(str(row["session_exp"]))
+        g_exp = datetime.fromisoformat(str(row["grant_exp"]))
+        effective_exp = min(s_exp, g_exp)
+        if effective_exp <= now:
+            return None
+        return {
+            "session_id": str(row["session_id"]),
+            "grant_id": str(row["grant_id"]),
+            "endpoint_id": str(row["endpoint_id"]),
+            "policy_revision": int(policy_revision),
+            "expires_at": effective_exp.isoformat(timespec="seconds"),
+        }
+
+    def revoke_preview_session_by_token(
+        self, endpoint_id: str, session_plaintext: str
+    ) -> str | None:
+        if not session_plaintext or not session_plaintext.startswith(PREVIEW_SESSION_PREFIX):
+            return None
+        digest = hash_api_key(session_plaintext)
+        now = _utc_now()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT session_id FROM preview_sessions"
+                " WHERE session_sha256 = ? AND endpoint_id = ?",
+                (digest, endpoint_id),
+            ).fetchone()
+            if row is None:
+                return None
+            self._conn.execute(
+                "UPDATE preview_sessions SET revoked_at = ?"
+                " WHERE session_id = ? AND revoked_at IS NULL",
+                (now, row["session_id"]),
+            )
+            return str(row["session_id"])
 
     # ----- meta -----------------------------------------------------------
 

@@ -40,9 +40,33 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator
 from urllib.parse import urlsplit
 
-from .errors import ImageCompatibilityError, SandboxCreateCleanupError
+from .errors import (
+    EndpointNotExposedError,
+    ImageCompatibilityError,
+    PreviewNotSupportedError,
+    SandboxCreateCleanupError,
+)
 from .ids import CheckpointId, SandboxId
-from .models import EgressLedger, ExecDone, ExecEvent, JobStatus, MergeReport, ObservationReport, PortAllocation, ProcessMergeReport, SandboxExecResult, SandboxInfo, SandboxSnapshot, SandboxState, sandbox_state_from_status, utc_now
+from .models import (
+    EgressLedger,
+    ExecDone,
+    ExecEvent,
+    JobStatus,
+    MergeReport,
+    ObservationReport,
+    PortAllocation,
+    PreviewAccessGrant,
+    PreviewEndpoint,
+    PreviewGrantInfo,
+    PreviewShareLink,
+    ProcessMergeReport,
+    SandboxExecResult,
+    SandboxInfo,
+    SandboxSnapshot,
+    SandboxState,
+    sandbox_state_from_status,
+    utc_now,
+)
 from .templates import SandboxTemplate
 
 if TYPE_CHECKING:
@@ -781,6 +805,211 @@ class _PortsNamespace:
         )
 
 
+class _EndpointsNamespace:
+    """`sbx.endpoints.*` — authenticated stable HTTPS preview endpoints (#15)."""
+
+    def __init__(self, sandbox: "Sandbox") -> None:
+        self._sandbox = sandbox
+
+    def _require_cloud_client(self):
+        from .cloud_client import CloudClient
+
+        client = getattr(self._sandbox._engine.runtime, "_client", None)
+        if not isinstance(client, CloudClient):
+            raise PreviewNotSupportedError(
+                "authenticated HTTPS preview endpoints require connecting through crab-gateway "
+                "(Engine.connect(url=..., api_key=...)); local and direct-daemon engines "
+                "do not serve preview endpoints"
+            )
+        return client
+
+    @staticmethod
+    def _validate_port(port: int) -> int:
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            raise ValueError(f"port must be an integer between 1 and 65535, got {port!r}")
+        return port
+
+    @staticmethod
+    def _format_ref(port_or_id: int | str) -> str:
+        if isinstance(port_or_id, bool):
+            raise ValueError("endpoint reference cannot be a boolean")
+        if isinstance(port_or_id, int):
+            if not (1 <= port_or_id <= 65535):
+                raise ValueError(f"port must be between 1 and 65535, got {port_or_id!r}")
+            return str(port_or_id)
+        if isinstance(port_or_id, str) and port_or_id.strip():
+            return port_or_id.strip()
+        raise ValueError(f"invalid endpoint reference: {port_or_id!r}")
+
+    def _to_endpoint(self, raw: dict[str, Any]) -> PreviewEndpoint:
+        return PreviewEndpoint(
+            id=str(raw["id"]),
+            port=int(raw["port"]),
+            url=str(raw["url"]),
+            access=str(raw["access"]),
+            status=str(raw["status"]),
+            policy_revision=int(raw["policy_revision"]),
+            preserve_host=bool(raw.get("preserve_host", False)),
+            unavailable_reason=raw.get("unavailable_reason"),
+            created_at=str(raw.get("created_at") or ""),
+            _namespace=self,
+        )
+
+    def expose(
+        self,
+        port: int,
+        *,
+        access: str = "private",
+        preserve_host: bool = False,
+    ) -> PreviewEndpoint:
+        """Explicitly publish a guest HTTP port as an authenticated preview endpoint."""
+        client = self._require_cloud_client()
+        guest_port = self._validate_port(port)
+        result = client.post_json(
+            f"/sandboxes/{self._sandbox.sandbox_id}/endpoints",
+            {
+                "port": guest_port,
+                "upstream_protocol": "http",
+                "access": access,
+                "preserve_host": bool(preserve_host),
+            },
+        )
+        return self._to_endpoint(result["endpoint"])
+
+    def list(self) -> list[PreviewEndpoint]:
+        """List active preview endpoints for this sandbox."""
+        client = self._require_cloud_client()
+        result = client.get_json(f"/sandboxes/{self._sandbox.sandbox_id}/endpoints")
+        return [self._to_endpoint(item) for item in (result.get("endpoints") or [])]
+
+    def get(self, port_or_id: int | str) -> PreviewEndpoint:
+        """Fetch an active preview endpoint by guest port or endpoint id."""
+        client = self._require_cloud_client()
+        ref = self._format_ref(port_or_id)
+        result = client.get_json(
+            f"/sandboxes/{self._sandbox.sandbox_id}/endpoints/{ref}"
+        )
+        return self._to_endpoint(result["endpoint"])
+
+    def update(
+        self,
+        port_or_id: int | str,
+        *,
+        access: str | None = None,
+        preserve_host: bool | None = None,
+        expected_policy_revision: int | None = None,
+    ) -> PreviewEndpoint:
+        """Update endpoint access mode or host header policy."""
+        client = self._require_cloud_client()
+        ref = self._format_ref(port_or_id)
+        payload: dict[str, Any] = {}
+        if access is not None:
+            payload["access"] = access
+        if preserve_host is not None:
+            payload["preserve_host"] = bool(preserve_host)
+        if expected_policy_revision is not None:
+            payload["expected_policy_revision"] = int(expected_policy_revision)
+        result = client.patch_json(
+            f"/sandboxes/{self._sandbox.sandbox_id}/endpoints/{ref}",
+            payload,
+        )
+        return self._to_endpoint(result["endpoint"])
+
+    def release(self, port_or_id: int | str) -> None:
+        """Permanently revoke an endpoint and drain all active connections."""
+        client = self._require_cloud_client()
+        ref = self._format_ref(port_or_id)
+        client.delete(f"/sandboxes/{self._sandbox.sandbox_id}/endpoints/{ref}")
+
+    def create_access_token(
+        self,
+        port_or_id: int | str,
+        *,
+        expires_in: int = 3600,
+        name: str | None = None,
+    ) -> PreviewAccessGrant:
+        """Mint a scoped per-endpoint API access token (secret returned once)."""
+        client = self._require_cloud_client()
+        ref = self._format_ref(port_or_id)
+        payload: dict[str, Any] = {"kind": "api", "expires_in": int(expires_in)}
+        if name is not None:
+            payload["name"] = name
+        result = client.post_json(
+            f"/sandboxes/{self._sandbox.sandbox_id}/endpoints/{ref}/grants",
+            payload,
+        )
+        grant = result["grant"]
+        return PreviewAccessGrant(
+            grant_id=str(grant["grant_id"]),
+            endpoint_id=str(grant["endpoint_id"]),
+            token=str(grant["token"]),
+            expires_at=str(grant["expires_at"]),
+            created_at=str(grant.get("created_at") or ""),
+            name=grant.get("name"),
+        )
+
+    def create_share_url(
+        self,
+        port_or_id: int | str,
+        *,
+        expires_in: int = 3600,
+        path: str = "/",
+        name: str | None = None,
+    ) -> PreviewShareLink:
+        """Mint a scoped per-endpoint browser share URL (secret returned once)."""
+        client = self._require_cloud_client()
+        ref = self._format_ref(port_or_id)
+        payload: dict[str, Any] = {
+            "kind": "share",
+            "expires_in": int(expires_in),
+            "path": path,
+        }
+        if name is not None:
+            payload["name"] = name
+        result = client.post_json(
+            f"/sandboxes/{self._sandbox.sandbox_id}/endpoints/{ref}/grants",
+            payload,
+        )
+        grant = result["grant"]
+        return PreviewShareLink(
+            grant_id=str(grant["grant_id"]),
+            endpoint_id=str(grant["endpoint_id"]),
+            url=str(grant["url"]),
+            expires_at=str(grant["expires_at"]),
+            created_at=str(grant.get("created_at") or ""),
+            name=grant.get("name"),
+        )
+
+    def list_grants(self, port_or_id: int | str) -> list[PreviewGrantInfo]:
+        """List grant metadata for an endpoint (never returns secrets)."""
+        client = self._require_cloud_client()
+        ref = self._format_ref(port_or_id)
+        result = client.get_json(
+            f"/sandboxes/{self._sandbox.sandbox_id}/endpoints/{ref}/grants"
+        )
+        return [
+            PreviewGrantInfo(
+                grant_id=str(g["grant_id"]),
+                endpoint_id=str(g["endpoint_id"]),
+                kind=str(g["kind"]),
+                policy_revision=int(g["policy_revision"]),
+                expires_at=str(g["expires_at"]),
+                created_at=str(g.get("created_at") or ""),
+                revoked_at=g.get("revoked_at"),
+                name=g.get("name"),
+            )
+            for g in (result.get("grants") or [])
+        ]
+
+    def revoke_access(self, port_or_id: int | str, grant_id: str) -> None:
+        """Revoke one grant and synchronously drain its active connections."""
+        client = self._require_cloud_client()
+        ref = self._format_ref(port_or_id)
+        client.delete(
+            f"/sandboxes/{self._sandbox.sandbox_id}/endpoints/{ref}/grants/{grant_id}"
+        )
+
+
 class _FilesNamespace:
     """`sbx.files.*` — small read/write helpers built on top of commands.
 
@@ -970,6 +1199,7 @@ class Sandbox:
         self.files = _FilesNamespace(self)
         self.checkpoints = _CheckpointsNamespace(self)
         self.ports = _PortsNamespace(self)
+        self.endpoints = _EndpointsNamespace(self)
 
         if autostart:
             self._launch()
@@ -2395,6 +2625,26 @@ class Sandbox:
         if ":" in host_ip and not host_ip.startswith("["):
             host_ip = f"[{host_ip}]"
         return f"http://{host_ip}:{guest_port}"
+
+    def get_preview_url(self, port: int) -> str:
+        """Read-only lookup of an already-published HTTPS preview URL for ``port``.
+
+        Never implicitly exposes a port. Raises ``PreviewNotSupportedError``
+        outside Cloud Gateway mode and ``EndpointNotExposedError`` if ``port``
+        has not been published via ``sandbox.endpoints.expose(port)``.
+        """
+        from .cloud_client import SandboxNotFound
+
+        self.endpoints._require_cloud_client()
+        guest_port = self.endpoints._validate_port(port)
+        try:
+            endpoint = self.endpoints.get(guest_port)
+        except SandboxNotFound as exc:
+            raise EndpointNotExposedError(
+                f"port {guest_port} on sandbox {self.sandbox_id} has no published "
+                f"preview endpoint; call sandbox.endpoints.expose({guest_port}) first"
+            ) from exc
+        return endpoint.url
 
     # ------------------------------------------------------------------
     # Internals

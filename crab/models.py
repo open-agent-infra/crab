@@ -182,6 +182,108 @@ class PortAllocation:
 
 
 @dataclass(frozen=True)
+class PreviewAccessGrant:
+    """Scoped per-endpoint API access token returned once at creation time."""
+
+    grant_id: str
+    endpoint_id: str
+    token: str
+    expires_at: str
+    created_at: str = ""
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class PreviewShareLink:
+    """Scoped per-endpoint browser share URL returned once at creation time."""
+
+    grant_id: str
+    endpoint_id: str
+    url: str
+    expires_at: str
+    created_at: str = ""
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class PreviewGrantInfo:
+    """Metadata for a preview grant (never contains the secret token)."""
+
+    grant_id: str
+    endpoint_id: str
+    kind: str
+    policy_revision: int
+    expires_at: str
+    created_at: str = ""
+    revoked_at: str | None = None
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class PreviewEndpoint:
+    """An authenticated stable HTTPS preview endpoint bound to a logical sandbox."""
+
+    id: str
+    port: int
+    url: str
+    access: str
+    status: str
+    policy_revision: int
+    preserve_host: bool = False
+    unavailable_reason: str | None = None
+    created_at: str = ""
+    _namespace: Any = field(default=None, repr=False, compare=False)
+
+    def _require_namespace(self) -> Any:
+        if self._namespace is None:
+            raise RuntimeError(
+                "PreviewEndpoint is detached; call methods via sandbox.endpoints.*"
+            )
+        return self._namespace
+
+    def create_access_token(
+        self, *, expires_in: int = 3600, name: str | None = None
+    ) -> PreviewAccessGrant:
+        return self._require_namespace().create_access_token(
+            self.id, expires_in=expires_in, name=name
+        )
+
+    def create_share_url(
+        self,
+        *,
+        expires_in: int = 3600,
+        path: str = "/",
+        name: str | None = None,
+    ) -> PreviewShareLink:
+        return self._require_namespace().create_share_url(
+            self.id, expires_in=expires_in, path=path, name=name
+        )
+
+    def list_grants(self) -> list[PreviewGrantInfo]:
+        return self._require_namespace().list_grants(self.id)
+
+    def revoke_access(self, grant_id: str) -> None:
+        self._require_namespace().revoke_access(self.id, grant_id)
+
+    def update(
+        self,
+        *,
+        access: str | None = None,
+        preserve_host: bool | None = None,
+        expected_policy_revision: int | None = None,
+    ) -> "PreviewEndpoint":
+        return self._require_namespace().update(
+            self.id,
+            access=access,
+            preserve_host=preserve_host,
+            expected_policy_revision=expected_policy_revision,
+        )
+
+    def release(self) -> None:
+        self._require_namespace().release(self.id)
+
+
+@dataclass(frozen=True)
 class EBPFEvent:
     sandbox_id: SandboxId
     kind: EBPFEventKind

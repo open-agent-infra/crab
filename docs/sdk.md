@@ -656,3 +656,32 @@ that gap needs TLS interception, which is deliberately out of scope.
   `idle_action` selects pause/stop/checkpoint_stop/kill. `labels` remain
   advisory metadata.
 - Only OpenAI-compatible and Anthropic LLM base-URL conventions are built in.
+
+## Authenticated HTTPS Preview Endpoints (`sbx.endpoints`)
+
+When connected through `crab-gateway` with `--preview-domain` configured,
+`sbx.endpoints` publishes isolated HTTP/SSE/WebSocket services inside a sandbox
+under a stable, per-endpoint URL (`https://<port>-<route_id>.<preview_domain>`):
+
+```python
+preview = sbx.endpoints.expose(8080)  # default access="private", preserve_host=False
+print(sbx.get_preview_url(8080))      # read-only lookup; never implicitly exposes
+
+grant = preview.create_access_token(expires_in=3600)
+# Clients pass header: {"X-Crab-Preview-Token": grant.token}
+
+share = preview.create_share_url(expires_in=3600, path="/")
+# Browser visits share.url (fragment #token=... exchanges for an HttpOnly cookie)
+
+preview.revoke_access(grant.grant_id) # synchronously drains active streams for this grant
+preview.release()                     # permanently revokes route_id and drains all streams
+```
+
+- Calling `sbx.endpoints.*` or `sbx.get_preview_url()` outside Cloud Gateway
+  mode raises `PreviewNotSupportedError`; calling on a gateway without
+  `--preview-domain` raises `PreviewNotConfiguredError`.
+- Existing `sbx.ports.*` and `sbx.get_host(port)` APIs remain unchanged.
+- Endpoints preserve their external URL across `pause`/`resume`, `stop`/`start`,
+  `checkpoint`/`restore`, and fork promotion, while fencing active connections
+  on lifecycle/lease transitions. Services inside the sandbox must bind
+  `0.0.0.0:<port>` (not `127.0.0.1`).

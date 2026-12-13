@@ -13,6 +13,7 @@ from .contracts import (
 )
 from .executor import CRExecutor
 from .errors import (
+    EndpointNotExposedError,
     ImageAuthenticationError,
     ImageCompatibilityError,
     ImageInsufficientDiskError,
@@ -24,11 +25,14 @@ from .errors import (
     ImageRateLimitError,
     ImageReferenceError,
     ImageTooLargeError,
+    PreviewError,
+    PreviewNotSupportedError,
     SandboxCreateCleanupError,
     SandboxExecCleanupError,
     SandboxExecTimeout,
     SandboxImageError,
 )
+from .cloud_client import PreviewNotConfiguredError
 from .ids import CheckpointId, JobId, SandboxId
 from .inspector import EBPFSandboxInspector, InMemoryEBPFEventCollector, InMemorySandboxInspector
 from .interceptor import (
@@ -54,6 +58,11 @@ from .models import (
     JobRecord,
     JobStatus,
     JobType,
+    PortAllocation,
+    PreviewAccessGrant,
+    PreviewEndpoint,
+    PreviewGrantInfo,
+    PreviewShareLink,
     RequestContext,
     RequestState,
     RequestStateChange,
@@ -163,6 +172,15 @@ __all__ = [
     "ImageRateLimitError",
     "ImageReferenceError",
     "ImageTooLargeError",
+    "EndpointNotExposedError",
+    "PreviewError",
+    "PreviewNotConfiguredError",
+    "PreviewNotSupportedError",
+    "PortAllocation",
+    "PreviewAccessGrant",
+    "PreviewEndpoint",
+    "PreviewGrantInfo",
+    "PreviewShareLink",
     "Transaction",
     "TxnAbortError",
     "TxnActiveError",

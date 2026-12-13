@@ -18,6 +18,8 @@ TENANT_NAME="default"
 MAX_SANDBOXES=20
 MAX_MEMORY="8G"
 GATEWAY_PORT=8900
+PREVIEW_DOMAIN=""
+PREVIEW_BIND="127.0.0.1:8901"
 CRAB_ROOT=/root/crab
 VENV=/opt/crab/venv
 CONFIG=/etc/crab/config.yaml
@@ -35,6 +37,8 @@ while (($#)); do
     --max-sandboxes) MAX_SANDBOXES=$2; shift 2 ;;
     --max-memory) MAX_MEMORY=$2; shift 2 ;;
     --gateway-port) GATEWAY_PORT=$2; shift 2 ;;
+    --preview-domain) PREVIEW_DOMAIN=$2; shift 2 ;;
+    --preview-bind) PREVIEW_BIND=$2; shift 2 ;;
     -h|--help)
       sed -n '3,11p' "$0"
       exit 0 ;;
@@ -150,6 +154,11 @@ StandardError=append:/var/lib/crab/logs/daemon.log
 WantedBy=multi-user.target
 EOF
 
+GATEWAY_PREVIEW_ARGS=""
+if [[ -n "$PREVIEW_DOMAIN" ]]; then
+  GATEWAY_PREVIEW_ARGS="--preview-domain $PREVIEW_DOMAIN --preview-bind $PREVIEW_BIND"
+fi
+
 cat > /etc/systemd/system/crab-gateway.service <<EOF
 [Unit]
 Description=Crab Gateway
@@ -158,7 +167,7 @@ Requires=crabd.service
 
 [Service]
 Type=simple
-ExecStart=$VENV/bin/crab-gateway serve --bind 0.0.0.0:$GATEWAY_PORT --daemon-socket /run/crab/crab.sock
+ExecStart=$VENV/bin/crab-gateway serve --bind 0.0.0.0:$GATEWAY_PORT --daemon-socket /run/crab/crab.sock $GATEWAY_PREVIEW_ARGS
 Restart=on-failure
 RestartSec=5
 StandardOutput=append:/var/lib/crab/logs/gateway.log

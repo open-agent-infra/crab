@@ -806,6 +806,169 @@ class RemoteSandboxBaselineRealTests(unittest.TestCase):
         # Tenant A's port must NEVER reach Tenant B's secret even when old_a_ip is reused
         self.assertEqual(_fetch_marker(sbx_a.get_host(guest_port)), "tenant-a-promoted-fork")
 
+    def test_authenticated_preview_endpoint_across_checkpoint_restore_and_promotion(
+        self,
+    ) -> None:
+        """Real root/runc/CRIU/ZFS/netns E2E for issue #15:
+        - Explicit-publish private HTTPS/HTTP preview endpoint with scoped API
+          token and browser share URL fragment exchange
+        - Checkpoint state A -> mutate state B -> restore state A -> SAME preview
+          URL serves state A while revoked grants stay revoked
+        - Fork + promote + Tenant B reusing old guest_ip -> Tenant A preview URL
+          retargets cleanly to promoted service and never leaks Tenant B.
+        """
+        import http.client
+        import json
+        from urllib.parse import urlsplit
+        from crab.gateway.preview import PreviewConfig
+
+        root = Path(self._temp.name)
+        gw_prev = GatewayServer(
+            data_dir=root / "gateway-preview",
+            daemon_socket=self.socket_path,
+            host="127.0.0.1",
+            port=0,
+            admin_socket_path=root / "gateway-preview-admin.sock",
+            preview_config=PreviewConfig(
+                public_domain="localhost",
+                bind_host="127.0.0.1",
+                bind_port=0,
+                external_scheme="http",
+                public_port=0,
+            ),
+        )
+        gw_prev.start()
+        self.addCleanup(gw_prev.stop)
+        assert gw_prev.preview_server is not None
+
+        admin = DaemonClient(root / "gateway-preview-admin.sock")
+        ta = admin.post_json("/admin/tenants", {"name": "prev-a", "quotas": {"max_sandboxes": 10}})["tenant"]
+        tb = admin.post_json("/admin/tenants", {"name": "prev-b", "quotas": {"max_sandboxes": 10}})["tenant"]
+        ka = admin.post_json("/admin/keys", {"tenant_id": ta["id"]})["api_key"]
+        kb = admin.post_json("/admin/keys", {"tenant_id": tb["id"]})["api_key"]
+        eng_a = Engine.connect(url=f"http://127.0.0.1:{gw_prev.port}", api_key=ka, timeout_seconds=1200.0)
+        eng_b = Engine.connect(url=f"http://127.0.0.1:{gw_prev.port}", api_key=kb, timeout_seconds=1200.0)
+
+        guest_port = 18234
+
+        def _start_marker_server(sbx: Sandbox, marker: str) -> None:
+            sbx.files.write("/tmp/state.txt", marker)
+            sbx.commands.run(
+                [
+                    "sh",
+                    "-c",
+                    "pkill -f 'http.server' >/dev/null 2>&1 || true; "
+                    f"nohup python3 -m http.server {guest_port} --bind 0.0.0.0 "
+                    "--directory /tmp >/dev/null 2>&1 </dev/null &",
+                ],
+                timeout=15,
+                check=True,
+            )
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                r = sbx.commands.run(
+                    [
+                        "python3",
+                        "-c",
+                        f"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:{guest_port}/state.txt', timeout=2).read().decode())",
+                    ],
+                    timeout=10,
+                    check=False,
+                )
+                if r.returncode == 0 and marker in r.stdout:
+                    return
+                time.sleep(0.1)
+            self.fail(f"server in {sbx.sandbox_id} did not serve {marker!r}")
+
+        def _prev_get(url: str, path: str, headers: dict[str, str] | None = None) -> tuple[int, bytes, dict[str, str]]:
+            parsed = urlsplit(url)
+            conn = http.client.HTTPConnection("127.0.0.1", gw_prev.preview_server.port, timeout=5.0)
+            hdrs = {"Host": parsed.netloc}
+            if headers:
+                hdrs.update(headers)
+            conn.request("GET", path, headers=hdrs)
+            resp = conn.getresponse()
+            body = resp.read()
+            resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            st = resp.status
+            conn.close()
+            return st, body, resp_hdrs
+
+        sbx_a = self._sandbox("python:3.12-slim", network=True, engine=eng_a)
+        _start_marker_server(sbx_a, "state-A")
+
+        ep = sbx_a.endpoints.expose(guest_port, access="private")
+        self.assertEqual(sbx_a.get_preview_url(guest_port), ep.url)
+
+        # Unauthenticated rejected
+        self.assertEqual(_prev_get(ep.url, "/state.txt")[0], 403)
+
+        # Scoped API token works
+        tok_keep = ep.create_access_token(expires_in=3600)
+        tok_revoke = ep.create_access_token(expires_in=3600)
+        st, body, _ = _prev_get(ep.url, "/state.txt", {"X-Crab-Preview-Token": tok_keep.token})
+        self.assertEqual(st, 200)
+        self.assertEqual(body.decode().strip(), "state-A")
+
+        # Browser share URL exchange works
+        share = ep.create_share_url(expires_in=3600)
+        parsed = urlsplit(ep.url)
+        conn = http.client.HTTPConnection("127.0.0.1", gw_prev.preview_server.port, timeout=5.0)
+        conn.request(
+            "POST",
+            "/.crab-preview/auth",
+            body=json.dumps({"token": share.url.split("#token=", 1)[1], "next": "/state.txt"}).encode(),
+            headers={"Host": parsed.netloc, "Origin": ep.url, "Content-Type": "application/json"},
+        )
+        ex_resp = conn.getresponse()
+        ex_resp.read()
+        self.assertEqual(ex_resp.status, 200)
+        cookie_kv = ex_resp.getheader("Set-Cookie").split(";", 1)[0]
+        conn.close()
+        st_c, body_c, _ = _prev_get(ep.url, "/state.txt", {"Cookie": cookie_kv})
+        self.assertEqual(st_c, 200)
+        self.assertEqual(body_c.decode().strip(), "state-A")
+
+        # Checkpoint state A, mutate to state B, revoke tok_revoke, then restore state A
+        ckpt_a = sbx_a.checkpoint()
+        sbx_a.files.write("/tmp/state.txt", "state-B")
+        ep.revoke_access(tok_revoke.grant_id)
+        sbx_a.restore(ckpt_a)
+
+        # Same preview URL serves state-A again; revoked token stays revoked!
+        st_r, body_r, _ = _prev_get(ep.url, "/state.txt", {"X-Crab-Preview-Token": tok_keep.token})
+        self.assertEqual(st_r, 200)
+        self.assertEqual(body_r.decode().strip(), "state-A")
+        self.assertEqual(
+            _prev_get(ep.url, "/state.txt", {"X-Crab-Preview-Token": tok_revoke.token})[0],
+            403,
+        )
+
+        # Fork + promote + Tenant B reusing old IP
+        old_a_ip = sbx_a.describe().metadata["guest_ip"]
+        fork_f = sbx_a.fork(1)[0]
+        self.addCleanup(fork_f.kill)
+        fork_f.files.write("/tmp/state.txt", "promoted-fork-state")
+        ep_f = fork_f.endpoints.expose(guest_port, access="public")
+        self.assertEqual(_prev_get(ep_f.url, "/state.txt")[0], 200)
+
+        sbx_a.merge_processes(fork_f, strategy="promote", force=True)
+
+        # Fork endpoint permanently revoked; source preview URL serves promoted fork
+        self.assertEqual(_prev_get(ep_f.url, "/state.txt")[0], 404)
+        st_p, body_p, _ = _prev_get(ep.url, "/state.txt", {"X-Crab-Preview-Token": tok_keep.token})
+        self.assertEqual(st_p, 200)
+        self.assertEqual(body_p.decode().strip(), "promoted-fork-state")
+
+        # Tenant B creates a new sandbox (reusing old_a_ip) with secret
+        sbx_b = self._sandbox("python:3.12-slim", network=True, engine=eng_b)
+        _start_marker_server(sbx_b, "tenant-b-secret")
+        st_final, body_final, _ = _prev_get(
+            ep.url, "/state.txt", {"X-Crab-Preview-Token": tok_keep.token}
+        )
+        self.assertEqual(st_final, 200)
+        self.assertEqual(body_final.decode().strip(), "promoted-fork-state")
+
 
 if __name__ == "__main__":
     unittest.main()

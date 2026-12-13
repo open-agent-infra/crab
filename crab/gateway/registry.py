@@ -724,6 +724,19 @@ class GatewayRegistry:
                     "ALTER TABLE port_allocations"
                     " ADD COLUMN guest_ip TEXT NOT NULL DEFAULT '127.0.0.1'"
                 )
+            # Deduplicate any pre-existing duplicate (sandbox_id, guest_port)
+            # rows before enforcing the uniqueness invariant.
+            self._conn.execute(
+                "DELETE FROM port_allocations"
+                " WHERE id NOT IN ("
+                "   SELECT MAX(id) FROM port_allocations"
+                "   GROUP BY sandbox_id, guest_port"
+                " )"
+            )
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_port_allocations_sandbox_guest"
+                " ON port_allocations (sandbox_id, guest_port)"
+            )
 
     def allocate_port(
         self,
@@ -762,6 +775,18 @@ class GatewayRegistry:
             )
             return host_port
 
+    def get_port_allocation(
+        self, sandbox_id: str, guest_port: int
+    ) -> dict[str, Any] | None:
+        """Return an existing port allocation for (sandbox_id, guest_port), or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, sandbox_id, tenant_id, guest_port, host_port, guest_ip, created_at"
+                " FROM port_allocations WHERE sandbox_id = ? AND guest_port = ?",
+                (sandbox_id, int(guest_port)),
+            ).fetchone()
+        return None if row is None else dict(row)
+
     def update_port_guest_ip(
         self, sandbox_id: str, guest_port: int, guest_ip: str
     ) -> None:
@@ -772,6 +797,25 @@ class GatewayRegistry:
                 " WHERE sandbox_id = ? AND guest_port = ?",
                 (guest_ip, sandbox_id, int(guest_port)),
             )
+
+    def update_sandbox_ports_guest_ip(
+        self, sandbox_id: str, guest_ip: str
+    ) -> None:
+        """Refresh guest_ip for every port allocation belonging to sandbox_id."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE port_allocations SET guest_ip = ? WHERE sandbox_id = ?",
+                (guest_ip, sandbox_id),
+            )
+
+    def has_ports(self, sandbox_id: str) -> bool:
+        """Fast check whether sandbox_id has any persisted port allocations."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM port_allocations WHERE sandbox_id = ? LIMIT 1",
+                (sandbox_id,),
+            ).fetchone()
+        return row is not None
 
     def release_all_ports(self, sandbox_id: str) -> list[int]:
         """Release all port allocations for a sandbox; returns freed host_ports."""

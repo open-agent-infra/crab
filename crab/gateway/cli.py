@@ -77,6 +77,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         host=host,
         port=int(port_raw),
         admin_socket_path=args.admin_socket,
+        advertise_host=args.advertise_host,
     )
     try:
         gateway.start()
@@ -188,6 +189,13 @@ def main(argv: list[str] | None = None) -> int:
         default=f"{DEFAULT_BIND_HOST}:{DEFAULT_BIND_PORT}",
         help="HOST:PORT for the public HTTP listener (default loopback; "
         "TLS termination belongs to a reverse proxy).",
+    )
+    serve_p.add_argument(
+        "--advertise-host",
+        default=None,
+        help="Host/IP advertised in exposed port URLs (default: "
+        "$CRAB_GATEWAY_ADVERTISE_HOST, then the request Host header, "
+        "then non-wildcard --bind host).",
     )
     serve_p.add_argument(
         "--daemon-socket",

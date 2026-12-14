@@ -22,8 +22,16 @@ class SandboxExecTimeout(subprocess.TimeoutExpired):
         *,
         stdout: str = "",
         stderr: str = "",
+        hint: str | None = None,
     ) -> None:
         super().__init__(cmd=cmd, timeout=timeout, output=stdout, stderr=stderr)
+        self.hint = hint
+
+    def __str__(self) -> str:
+        base = super().__str__()
+        if self.hint:
+            return f"{base} ({self.hint})"
+        return base
 
 
 class SandboxExecCleanupError(RuntimeError):

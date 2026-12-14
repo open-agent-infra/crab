@@ -839,11 +839,11 @@ class RuncRuntime(Runtime):
         return tuple(errors)
 
     # Graceful-stop escalation: `stop` sends SIGTERM, then escalates to SIGKILL
-    # if the container is still running after the grace window. The sandbox init
-    # runs as PID 1 (e.g. `sleep infinity`); in a PID namespace the kernel drops
-    # default-action signals delivered to PID 1 unless the process installed a
-    # handler, so SIGTERM alone never stops these containers (docker-stop uses
-    # the same TERM-then-KILL pattern).
+    # if the container is still running after the grace window. Sandboxes
+    # launched with `/.crab-init` handle SIGTERM explicitly and exit in
+    # milliseconds; legacy bundles using `sleep infinity` as PID 1 ignore
+    # default-action SIGTERM in a PID namespace and fall through to SIGKILL
+    # after `_STOP_GRACE_S` (docker-stop uses the same TERM-then-KILL pattern).
     _STOP_GRACE_S = 2.0
     _STOP_POLL_INTERVAL_S = 0.1
 
@@ -1174,18 +1174,22 @@ class RuncRuntime(Runtime):
         self._update_description(replace(description, metadata=new_metadata))
         if self._host_inspector_client is None:
             return
-        # Layer runtime defaults (e.g. `criu`) on top of the caller's
-        # process rules so restoring through `_register_with_host_inspector`
-        # later wouldn't silently weaken the filter set.
+        # Layer runtime defaults (e.g. `criu`) on top of the updated persisted
+        # metadata (not only the incoming partial argument) so partial updates
+        # (prefixes-only or rules-only) never drop live init rules or prefixes.
         merged_rules: list[dict[str, object]] = [
             dict(rule) for rule in _RUNTIME_DEFAULT_IGNORE_PROCESS_RULES
         ]
-        if rules is not None:
-            merged_rules.extend(rules)
+        effective_rules = new_metadata.get("host_inspector_ignore_process_rules")
+        if isinstance(effective_rules, list):
+            merged_rules.extend(
+                dict(rule) for rule in effective_rules if isinstance(rule, dict)
+            )
         merged_prefixes = self._sandbox_ignored_path_prefixes(sandbox_id)
-        if prefixes is not None:
-            for item in prefixes:
-                if item and item not in merged_prefixes:
+        effective_prefixes = new_metadata.get("host_inspector_ignored_path_prefixes")
+        if isinstance(effective_prefixes, list):
+            for item in effective_prefixes:
+                if isinstance(item, str) and item and item not in merged_prefixes:
                     merged_prefixes.append(item)
         try:
             self._host_inspector_client.update_filters(
@@ -1424,10 +1428,11 @@ class RuncRuntime(Runtime):
     def _wait_pids_gone(cls, pids: set[int], timeout_s: float) -> list[int]:
         """Wait for live non-zombie process-table entries to disappear.
 
-        Once `cgroup.procs` is empty, any descendant reparented to the minimal
-        container PID 1 (`sleep infinity`) remains in `/proc/<pid>` in state `Z`
-        until container teardown because PID 1 does not reap children. Dead `Z`
-        entries hold no execution threads or open descriptors and must not turn a
+        Once `cgroup.procs` is empty, any descendant reparented to a legacy
+        non-reaping container PID 1 (such as `sleep infinity`, when `/.crab-init`
+        is unavailable) can remain in `/proc/<pid>` in state `Z` until container
+        teardown because that PID 1 does not reap children. Dead `Z` entries
+        hold no execution threads or open descriptors and must not turn a
         completed exec timeout into a cleanup failure.
         """
 
@@ -1477,9 +1482,8 @@ class RuncRuntime(Runtime):
 
             # Terminate descendants before the payload root. For the common
             # `sh -c 'child & wait'` shape this lets the waiting shell reap
-            # its child and exit naturally. Killing both at once reparents a
-            # zombie to the sandbox's intentionally minimal PID 1
-            # (`sleep infinity`), which cannot reap it.
+            # its child and exit naturally, avoiding transient zombies even on
+            # legacy `sleep infinity` bundles where PID 1 does not reap.
             child_deadline = time.monotonic() + min(0.25, max(0.0, grace_s))
             while True:
                 current = self._cgroup_pids(scope.cgroup_path)
@@ -1653,6 +1657,64 @@ class RuncRuntime(Runtime):
         # Keep `.crab-exec/` for the lifetime of the bundle so concurrent `runc exec`
         # `--pid-file` opens never race `rmdir()`.
 
+    def _detect_open_stdio_background_descendants(
+        self,
+        scope: _ExecScope,
+        *,
+        sandbox_id: SandboxId,
+        argv: list[str],
+    ) -> str | None:
+        """Detect when an attached exec timed out after the foreground command
+        root exited while background descendants remained alive in the exec
+        cgroup (likely keeping inherited stdout/stderr pipes open).
+
+        Must be called BEFORE `_abort_exec_process` kills the exec cgroup so
+        live surviving descendants are still observable. Strictly best-effort
+        so diagnostic collection can never delay or fail cleanup. Standard
+        POSIX pipe-EOF semantics are preserved."""
+        _ = argv
+        if scope.cgroup_path is None:
+            return None
+        try:
+            payload_pid = self._exec_scope_payload_pid(scope)
+            if payload_pid is None:
+                return None
+            cgroup_pids = self._cgroup_pids(scope.cgroup_path)
+            if not cgroup_pids:
+                return None
+            payload_state = self._pid_proc_state(payload_pid)
+            payload_exited = (
+                payload_state is None
+                or payload_state == "Z"
+                or payload_pid not in cgroup_pids
+            )
+            if not payload_exited:
+                return None
+            surviving_descendants = [
+                pid
+                for pid in cgroup_pids
+                if pid != payload_pid and self._pid_proc_state(pid) not in (None, "Z")
+            ]
+            if not surviving_descendants:
+                return None
+        except Exception:
+            return None
+        hint = (
+            "foreground command exited, but surviving background descendant process(es) "
+            f"(pids={surviving_descendants}) remained in the exec cgroup and are likely "
+            "keeping stdout/stderr pipes open; redirect background daemon stdio "
+            "(e.g. '>/dev/null 2>&1 </dev/null &')"
+        )
+        logger.warning(
+            "Exec timed out after foreground root exited with surviving descendants "
+            "sandbox=%s payload_pid=%s surviving_descendants=%s; %s",
+            sandbox_id,
+            payload_pid,
+            surviving_descendants,
+            hint,
+        )
+        return hint
+
     def _abort_exec_process(
         self,
         proc: subprocess.Popen,
@@ -1813,6 +1875,15 @@ class RuncRuntime(Runtime):
             try:
                 stdout, stderr = proc.communicate(timeout=timeout_s)
             except subprocess.TimeoutExpired:
+                timeout_hint = (
+                    self._detect_open_stdio_background_descendants(
+                        scope,
+                        sandbox_id=sandbox_id,
+                        argv=argv,
+                    )
+                    if capture_output
+                    else None
+                )
                 stdout, stderr, cleanup_error = self._abort_exec_process(
                     proc,
                     scope,
@@ -1852,6 +1923,7 @@ class RuncRuntime(Runtime):
                     float(timeout_s or 0.0),
                     stdout=stdout_text,
                     stderr=stderr_text,
+                    hint=timeout_hint,
                 ) from None
         finally:
             self._unregister_active_exec(sandbox_id, proc)
@@ -2067,6 +2139,11 @@ class RuncRuntime(Runtime):
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
+                        timeout_hint = self._detect_open_stdio_background_descendants(
+                            scope,
+                            sandbox_id=sandbox_id,
+                            argv=argv,
+                        )
                         stdout_tail, stderr_tail, cleanup_error = self._abort_exec_process(
                             proc,
                             scope,
@@ -2088,12 +2165,18 @@ class RuncRuntime(Runtime):
                             float(timeout_s or 0.0),
                             stdout="".join(captured["stdout"]),
                             stderr="".join(captured["stderr"]),
+                            hint=timeout_hint,
                         ) from None
                 else:
                     remaining = None
                 events = sel.select(timeout=remaining)
                 if not events:
                     # select timed out
+                    timeout_hint = self._detect_open_stdio_background_descendants(
+                        scope,
+                        sandbox_id=sandbox_id,
+                        argv=argv,
+                    )
                     stdout_tail, stderr_tail, cleanup_error = self._abort_exec_process(
                         proc,
                         scope,
@@ -2115,6 +2198,7 @@ class RuncRuntime(Runtime):
                         float(timeout_s or 0.0),
                         stdout="".join(captured["stdout"]),
                         stderr="".join(captured["stderr"]),
+                        hint=timeout_hint,
                     ) from None
                 for key, _ in events:
                     data = key.fileobj.read(65536)  # type: ignore[union-attr]

@@ -766,6 +766,11 @@ class RuntimeProxy(Runtime):
                             float(event.get("timeout_s") or timeout_s or 0.0),
                             stdout=str(event.get("stdout") or ""),
                             stderr=str(event.get("stderr") or ""),
+                            hint=(
+                                str(event["hint"])
+                                if event.get("hint")
+                                else None
+                            ),
                         )
                     if error_type == SandboxExecCleanupError.error_type:
                         raise SandboxExecCleanupError(
@@ -1215,6 +1220,7 @@ def _map_exec_error(
             float(payload.get("timeout_s") or timeout_s or 0.0),
             stdout=str(payload.get("stdout") or ""),
             stderr=str(payload.get("stderr") or ""),
+            hint=str(payload["hint"]) if payload.get("hint") else None,
         )
     if error_type == SandboxExecCleanupError.error_type:
         return SandboxExecCleanupError(

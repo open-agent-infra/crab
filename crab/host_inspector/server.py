@@ -210,7 +210,9 @@ class HostInspectorDaemon:
             with self._records_lock:
                 previous = self._records.get(sandbox_id)
         all_current_pids = list_cgroup_pids(resolved.cgroup_path)
-        tracked_pids, ignored_pids, fs_ignored_pids = self._split_pids(all_current_pids, parsed_ignore_rules)
+        tracked_pids, ignored_pids, fs_ignored_pids = self._split_pids(
+            all_current_pids, parsed_ignore_rules, init_pid=resolved.init_pid
+        )
         record = SandboxRecord(
             sandbox_id=sandbox_id,
             runtime=runtime,
@@ -329,7 +331,7 @@ class HostInspectorDaemon:
             resolved = self._resolver.resolve(record.runtime, record.object_id)
             all_current_pids = list_cgroup_pids(resolved.cgroup_path)
             tracked_pids, ignored_pids, fs_ignored_pids = self._split_pids(
-                all_current_pids, parsed_ignore_rules
+                all_current_pids, parsed_ignore_rules, init_pid=resolved.init_pid
             )
             # Drop any baseline entries that are now ignored under the new
             # rules; otherwise `tracked_pids != baseline_pids` would latch
@@ -486,7 +488,9 @@ class HostInspectorDaemon:
             resolved = self._resolver.resolve(record.runtime, record.object_id)
             resolve_ms = (time.monotonic() - resolve_start) * 1000.0
             all_current_pids = list_cgroup_pids(resolved.cgroup_path)
-            tracked_pids, ignored_pids, fs_ignored_pids = self._split_pids(all_current_pids, record.ignore_process_rules)
+            tracked_pids, ignored_pids, fs_ignored_pids = self._split_pids(
+                all_current_pids, record.ignore_process_rules, init_pid=resolved.init_pid
+            )
             dirty = dirty_pids(tracked_pids)
             live_dirty_entries = self._reconcile_live_dirty_entries(record.live_dirty_entries, resolved.init_pid)
             filesystem_changed = bool(live_dirty_entries) or any(
@@ -635,7 +639,9 @@ class HostInspectorDaemon:
             resolved = self._resolver.resolve(existing.runtime, existing.object_id)
             resolve_ms = (time.monotonic() - resolve_start) * 1000.0
             all_current_pids = list_cgroup_pids(resolved.cgroup_path)
-            tracked_pids, ignored_pids, fs_ignored_pids = self._split_pids(all_current_pids, existing.ignore_process_rules)
+            tracked_pids, ignored_pids, fs_ignored_pids = self._split_pids(
+                all_current_pids, existing.ignore_process_rules, init_pid=resolved.init_pid
+            )
             soft_dirty_start = time.monotonic()
             # When this reset follows a full process checkpoint, CRIU dumped
             # the tasks with --leave-running; its parasite/resume writes can
@@ -1336,6 +1342,8 @@ class HostInspectorDaemon:
         self,
         pids: set[int],
         ignore_process_rules,
+        *,
+        init_pid: int | None = None,
     ) -> tuple[set[int], set[int], set[int]]:
         """Split `pids` into (tracked, ignored, fs_ignored).
 
@@ -1356,7 +1364,10 @@ class HostInspectorDaemon:
             return tracked, ignored, fs_ignored
         for pid in sorted(pids):
             matched_any, matched_fs = classify_pid_against_rules(
-                pid, ignore_process_rules, cache=self._pid_identity_cache,
+                pid,
+                ignore_process_rules,
+                init_pid=init_pid,
+                cache=self._pid_identity_cache,
             )
             if matched_any:
                 ignored.add(pid)

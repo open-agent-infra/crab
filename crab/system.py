@@ -976,9 +976,19 @@ class CrabSystem:
                     "network_mode",
                     "network_requested",
                     "rootfs_preparation_schema",
+                    "host_inspector_ignore_process_rules",
+                    "host_inspector_ignored_path_prefixes",
+                    "_daemon_init_ignore_process_rules",
                 ):
                     if key in source_description.metadata:
-                        inherited_launch_metadata[key] = source_description.metadata[key]
+                        val = source_description.metadata[key]
+                        if isinstance(val, list):
+                            inherited_launch_metadata[key] = [
+                                dict(item) if isinstance(item, dict) else item
+                                for item in val
+                            ]
+                        else:
+                            inherited_launch_metadata[key] = val
             except Exception:
                 logger.debug(
                     "Unable to read source idle metadata while forking %s",

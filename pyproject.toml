@@ -51,5 +51,5 @@ include = ["crab*", "integrations*", "benchmarks*"]
 exclude = ["integrations.sandboxes.iflow.cache.prepared-runtimes*"]
 
 [tool.setuptools.package-data]
-"crab" = ["host_inspector/bpf/*"]
+"crab" = ["host_inspector/bpf/*", "runtime/init/*"]
 "integrations.sandboxes.iflow" = ["Dockerfile", "cache/*.tar.xz", "cache/*.tgz"]

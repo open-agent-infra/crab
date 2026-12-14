@@ -63,7 +63,8 @@ jobs:
             tests.test_sandbox_network_contract \
             tests.test_port_proxy \
             tests.test_preview_endpoints \
-            tests.test_zfs_async_destroy
+            tests.test_zfs_async_destroy \
+            tests.test_crab_init_subreaper
 
       - name: Run TLS tests
         if: matrix.extras == 'tls'

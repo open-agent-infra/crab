@@ -551,9 +551,48 @@ class _Routes:
         metadata["network_mode"] = "isolated" if effective_network else "host"
         metadata["network_requested"] = network_raw
 
-        # 4. Build launch metadata with rootfs directives
+        # 4. Build launch metadata with rootfs directives & init ignore rules
+        from ..runtime.init_binary import (
+            CRAB_INIT_ARGS,
+            CRAB_INIT_CONTAINER_PATH,
+            crab_init_binary_digest,
+            crab_init_ignore_rules,
+            ensure_crab_init_binary,
+            sleep_infinity_ignore_rules,
+        )
+
+        init_bin = ensure_crab_init_binary()
+        init_digest = crab_init_binary_digest(init_bin) if init_bin is not None else None
+        if init_bin is not None and init_digest is None:
+            init_bin = None
         rootfs_copy_paths = [{"source": str(exported_rootfs), "destination": "/"}]
         shared_rootfs_key = image_id[:32]
+        if init_bin is not None and init_digest is not None:
+            rootfs_copy_paths.append(
+                {
+                    "source": str(init_bin),
+                    "destination": CRAB_INIT_CONTAINER_PATH,
+                    "replace": True,
+                }
+            )
+            shared_rootfs_key = f"{shared_rootfs_key}-init{init_digest}"
+
+        init_ignore_rules = (
+            crab_init_ignore_rules()
+            if init_bin is not None
+            else sleep_infinity_ignore_rules()
+        )
+        merged_ignore_rules: list[dict[str, object]] = [
+            dict(rule) for rule in init_ignore_rules
+        ]
+        client_ignore_rules = metadata.get("host_inspector_ignore_process_rules")
+        if isinstance(client_ignore_rules, list):
+            for rule in client_ignore_rules:
+                if isinstance(rule, dict):
+                    rule_copy = dict(rule)
+                    if rule_copy not in merged_ignore_rules:
+                        merged_ignore_rules.append(rule_copy)
+
         metadata.update({
             "sandbox_id": sandbox_id_str,
             "bundle_path": str(bundle_dir),
@@ -568,6 +607,10 @@ class _Routes:
             "image_digest": resolved_image.digest,
             "sdk_process_cwd": "/work",
             "rootfs_preparation_schema": SANDBOX_ROOTFS_PREPARATION_SCHEMA,
+            "host_inspector_ignore_process_rules": merged_ignore_rules,
+            "_daemon_init_ignore_process_rules": [
+                dict(rule) for rule in init_ignore_rules
+            ],
         })
         add_dns_materialization(
             metadata,
@@ -604,10 +647,13 @@ class _Routes:
                 f"image {requested_image!r} has unsupported runtime metadata: {exc}",
             ) from exc
 
-        # 7. Write process section (sleep infinity idle init)
+        # 7. Write process section (static crab-init subreaper or sleep infinity fallback)
         self._write_daemon_bundle_process(
-            bundle_dir, image_defaults, sandbox_id_str,
+            bundle_dir,
+            image_defaults,
+            sandbox_id_str,
             metadata.get("env"),
+            init_args=list(CRAB_INIT_ARGS) if init_bin is not None else None,
         )
         return metadata
 
@@ -617,6 +663,8 @@ class _Routes:
         image_defaults: Any,
         sandbox_id_str: str,
         user_env: dict[str, str] | None,
+        *,
+        init_args: list[str] | None = None,
     ) -> None:
         """Write process section into config.json for daemon-side creates."""
         import json as _json
@@ -625,7 +673,11 @@ class _Routes:
         process = dict(cfg.get("process") or {})
         process["terminal"] = False
         process["cwd"] = "/work"
-        process["args"] = ["/bin/sh", "-lc", "exec sleep infinity"]
+        process["args"] = (
+            list(init_args)
+            if init_args
+            else ["/bin/sh", "-lc", "exec sleep infinity"]
+        )
         # Merge environment: image defaults + SDK basics + user env
         defaults_env = (
             getattr(image_defaults, "environment", ()) if image_defaults else ()
@@ -1480,6 +1532,27 @@ class _Routes:
             return {"ok": True, "applied": False}
         ignore_process_rules = body.get("ignore_process_rules")
         ignored_path_prefixes = body.get("ignored_path_prefixes")
+        if ignore_process_rules is not None and isinstance(ignore_process_rules, list):
+            try:
+                description = runtime.describe(sid)
+            except KeyError:
+                description = None
+            if description is not None:
+                daemon_init_rules = description.metadata.get(
+                    "_daemon_init_ignore_process_rules"
+                )
+                if isinstance(daemon_init_rules, list) and daemon_init_rules:
+                    merged_rules = [
+                        dict(rule)
+                        for rule in daemon_init_rules
+                        if isinstance(rule, dict)
+                    ]
+                    for rule in ignore_process_rules:
+                        if isinstance(rule, dict):
+                            rule_copy = dict(rule)
+                            if rule_copy not in merged_rules:
+                                merged_rules.append(rule_copy)
+                    ignore_process_rules = merged_rules
         runtime.update_host_inspector_filters(
             sid,
             ignore_process_rules=ignore_process_rules,
@@ -2007,18 +2080,18 @@ def _build_handler(daemon: "DaemonServer"):
             except _BadRequest as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             except SandboxExecTimeout as exc:
-                self._send_json(
-                    HTTPStatus.REQUEST_TIMEOUT,
-                    {
-                        "ok": False,
-                        "error": str(exc),
-                        "error_type": SandboxExecTimeout.error_type,
-                        "timeout_s": float(exc.timeout),
-                        "stdout": exc.stdout or "",
-                        "stderr": exc.stderr or "",
-                        "cleanup_completed": True,
-                    },
-                )
+                payload: dict[str, Any] = {
+                    "ok": False,
+                    "error": str(exc),
+                    "error_type": SandboxExecTimeout.error_type,
+                    "timeout_s": float(exc.timeout),
+                    "stdout": exc.stdout or "",
+                    "stderr": exc.stderr or "",
+                    "cleanup_completed": True,
+                }
+                if exc.hint:
+                    payload["hint"] = exc.hint
+                self._send_json(HTTPStatus.REQUEST_TIMEOUT, payload)
             except SandboxExecCleanupError as exc:
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -2162,18 +2235,19 @@ def _build_handler(daemon: "DaemonServer"):
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
             except SandboxExecTimeout as exc:
-                err_line = json.dumps(
-                    {
-                        "error": str(exc),
-                        "error_type": SandboxExecTimeout.error_type,
-                        "timeout_s": float(exc.timeout),
-                        "stdout": exc.stdout or "",
-                        "stderr": exc.stderr or "",
-                        "cleanup_completed": True,
-                        "done": True,
-                        "rc": None,
-                    }
-                ) + "\n"
+                err_payload: dict[str, Any] = {
+                    "error": str(exc),
+                    "error_type": SandboxExecTimeout.error_type,
+                    "timeout_s": float(exc.timeout),
+                    "stdout": exc.stdout or "",
+                    "stderr": exc.stderr or "",
+                    "cleanup_completed": True,
+                    "done": True,
+                    "rc": None,
+                }
+                if exc.hint:
+                    err_payload["hint"] = exc.hint
+                err_line = json.dumps(err_payload) + "\n"
                 try:
                     _write_chunk(self.wfile, err_line.encode("utf-8"))
                 except (BrokenPipeError, ConnectionResetError, OSError):

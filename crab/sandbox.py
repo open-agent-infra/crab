@@ -47,6 +47,14 @@ from .errors import (
     SandboxCreateCleanupError,
 )
 from .ids import CheckpointId, SandboxId
+from .runtime.init_binary import (
+    CRAB_INIT_ARGS,
+    CRAB_INIT_CONTAINER_PATH,
+    crab_init_binary_digest,
+    crab_init_ignore_rules,
+    ensure_crab_init_binary,
+    sleep_infinity_ignore_rules,
+)
 from .models import (
     EgressLedger,
     ExecDone,
@@ -1317,6 +1325,14 @@ class Sandbox:
             md["env"] = dict(self._user_env)
         if self._network_requested is not None:
             md["network"] = bool(self._network_requested)
+        if self._agent_ignore_process_rules:
+            md["host_inspector_ignore_process_rules"] = [
+                dict(rule) for rule in self._agent_ignore_process_rules
+            ]
+        if self._agent_ignored_path_prefixes:
+            md["host_inspector_ignored_path_prefixes"] = list(
+                self._agent_ignored_path_prefixes
+            )
         return md
 
     def _default_image(self) -> str | None:
@@ -1448,9 +1464,21 @@ class Sandbox:
                 image,
                 f"image {image!r} has unsupported runtime metadata: {exc}",
             ) from exc
-        self._write_sdk_bundle_process(bundle_dir, image_defaults)
-        # TLS trust injection: add CA cert to rootfs copy paths.
+        init_bin = ensure_crab_init_binary()
+        if init_bin is not None and crab_init_binary_digest(init_bin) is None:
+            init_bin = None
+        init_args = list(CRAB_INIT_ARGS) if init_bin is not None else None
+        self._write_sdk_bundle_process(bundle_dir, image_defaults, init_args=init_args)
+        # Materialize rootfs, optional static subreaper init, and TLS CA cert.
         rootfs_copy_paths = [{"source": str(exported_rootfs), "destination": "/"}]
+        if init_bin is not None:
+            rootfs_copy_paths.append(
+                {
+                    "source": str(init_bin),
+                    "destination": CRAB_INIT_CONTAINER_PATH,
+                    "replace": True,
+                }
+            )
         ca_cert_path = getattr(self._engine, "tls_ca_cert_path", None)
         if ca_cert_path is not None:
             from .tls_trust import _SANDBOX_CA_CERT_PATH  # no cryptography dep
@@ -1462,8 +1490,9 @@ class Sandbox:
         plan.work_dir_host = work_dir_host_path
         plan.process_cwd = "/work"
         self._process_cwd = plan.process_cwd
-        # The SDK's bare-image path writes `sh -lc exec sleep infinity` as
-        # the bundle init, so the canonical ignore rules are applicable.
+        # The SDK's bare-image path writes `/.crab-init` (or `sh -lc exec sleep
+        # infinity` fallback) as the bundle init, so the canonical ignore rules
+        # are derived directly from the written bundle config.
         self._default_ignore_process_rules = self._derive_init_ignore_rules(bundle_dir)
         launch_metadata: dict[str, object] = {
             "sandbox_id": str(sandbox_id),
@@ -1471,7 +1500,9 @@ class Sandbox:
             "work_dir_host_path": None if work_dir_host_path is None else str(work_dir_host_path),
             "rootfs_init_dirs": self._rootfs_init_dirs(),
             "rootfs_copy_paths": rootfs_copy_paths,
-            "shared_rootfs_key": self._shared_rootfs_key(image_id, ca_cert_path),
+            "shared_rootfs_key": self._shared_rootfs_key(
+                image_id, ca_cert_path, init_bin_path=init_bin
+            ),
             "shared_rootfs_persist": True,
             "sdk_image": image,
             "image_reference": image_tag,
@@ -1512,22 +1543,31 @@ class Sandbox:
         )
 
     @staticmethod
-    def _shared_rootfs_key(image_id: str, ca_cert_path: Path | None) -> str:
+    def _shared_rootfs_key(
+        image_id: str,
+        ca_cert_path: Path | None,
+        *,
+        init_bin_path: Path | None = None,
+    ) -> str:
         """Compute cache key for the shared-rootfs ZFS snapshot.
 
-        The key incorporates the image identity *and* the TLS CA state so that
-        toggling interception (or rotating the CA) invalidates stale snapshots
-        that lack the injected certificate.
+        The key incorporates the image identity, the static `crab-init` binary
+        hash (when present), *and* the TLS CA state so that toggling
+        interception, rotating the CA, or updating `crab-init` invalidates
+        stale snapshots.
         """
-        base = image_id[:32]
+        key = image_id[:32]
+        init_digest = crab_init_binary_digest(init_bin_path)
+        if init_digest is not None:
+            key = f"{key}-init{init_digest}"
         if ca_cert_path is None:
-            return base
+            return key
         try:
             ca_digest = hashlib.sha256(ca_cert_path.read_bytes()).hexdigest()[:16]
         except OSError:
             # CA path configured but file missing/unreadable — treat as no-CA.
-            return base
-        return f"{base}-ca{ca_digest}"
+            return key
+        return f"{key}-ca{ca_digest}"
 
     def _resolve_work_dir_host_path(self, sandbox_id: SandboxId, *, force: bool = False) -> Path | None:
         if self._work_dir_host is not None:
@@ -1603,6 +1643,7 @@ class Sandbox:
     # restore correctness, so we err on the conservative side and only match
     # exact docker-compose-style idle commands.
     _IDLE_INIT_PATTERNS: tuple[tuple[str, ...], ...] = (
+        CRAB_INIT_ARGS,
         ("/bin/sh", "-lc", "exec sleep infinity"),
         ("sh", "-lc", "exec sleep infinity"),
         ("/bin/sh", "-c", "sleep infinity"),
@@ -1613,34 +1654,15 @@ class Sandbox:
 
     @staticmethod
     def _sleep_infinity_ignore_rules() -> list[dict[str, object]]:
-        """Rules that suppress the canonical `sleep infinity` idle init.
-
-        The shell-wrapped variants (`sh -c sleep infinity` /
-        `sh -lc exec sleep infinity`) have `"sleep infinity"` as one argv
-        element, so the joined-by-null cmdline contains the literal string
-        — the first rule catches both the pre-exec shell pid and any case
-        where the shell does NOT exec into sleep. The second rule catches
-        the sleep child (whether forked by `sh -c CMD` or produced by the
-        shell `exec`ing its only command), whose argv is `("sleep",
-        "infinity")` and therefore does not contain the literal phrase."""
-        return [
-            {
-                "cmdline_contains": ["sleep infinity"],
-                "scope": "process_only",
-            },
-            {
-                "executable_basename": "sleep",
-                "cmdline_contains": ["infinity"],
-                "scope": "process_only",
-            },
-        ]
+        """Rules that suppress the canonical `sleep infinity` idle init."""
+        return sleep_infinity_ignore_rules()
 
     def _derive_init_ignore_rules(self, bundle_dir: Path) -> list[dict[str, object]]:
         """Auto-derive `_default_ignore_process_rules` from the bundle's
-        idle init `process.args`. Only the canonical `sleep infinity`
-        patterns generate rules — any other init command leaves the
-        defaults empty and surfaces a warning, because falsely filtering a
-        real workload would skip its checkpoints and break restore.
+        idle init `process.args`. Only the canonical `/.crab-init` and
+        `sleep infinity` patterns generate rules — any other init command
+        leaves the defaults empty and surfaces a warning, because falsely
+        filtering a real workload would skip its checkpoints and break restore.
         """
         import json
 
@@ -1656,15 +1678,17 @@ class Sandbox:
         if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
             return []
         args_tuple = tuple(args)
+        if args_tuple == CRAB_INIT_ARGS:
+            return crab_init_ignore_rules()
         if args_tuple in self._IDLE_INIT_PATTERNS:
             return self._sleep_infinity_ignore_rules()
         logger.warning(
-            "Sandbox %s init command %r is not the canonical `sleep infinity`; "
-            "the Sandbox will not auto-add host-inspector default ignore rules. "
-            "Tool calls dispatched via `runc exec` will continue to be tracked, "
-            "but the idle init pids may keep `process_changed=True` between "
-            "turns. Use `sleep infinity` as the bundle init command to silence "
-            "this warning.",
+            "Sandbox %s init command %r is not a canonical idle init (`/.crab-init` "
+            "or `sleep infinity`); the Sandbox will not auto-add host-inspector "
+            "default ignore rules. Tool calls dispatched via `runc exec` will "
+            "continue to be tracked, but the idle init pids may keep "
+            "`process_changed=True` between turns. Use `/.crab-init` or "
+            "`sleep infinity` as the bundle init command to silence this warning.",
             self._desired_name,
             args,
         )
@@ -1726,7 +1750,13 @@ class Sandbox:
             return Path(paths.bundle_root)
         return self._engine.runtime_root / "bundles"
 
-    def _write_sdk_bundle_process(self, bundle_dir: Path, image_defaults: object | None) -> None:
+    def _write_sdk_bundle_process(
+        self,
+        bundle_dir: Path,
+        image_defaults: object | None,
+        *,
+        init_args: list[str] | None = None,
+    ) -> None:
         import json
 
         config_path = bundle_dir / "config.json"
@@ -1734,10 +1764,14 @@ class Sandbox:
         process = dict(cfg.get("process") or {})
         process["terminal"] = False
         process["cwd"] = "/work"
-        # `sleep infinity` is the canonical SDK idle init. The Sandbox auto-
-        # derives host-inspector ignore rules from this exact pattern; do not
-        # change it without updating `_default_init_ignore_process_rules`.
-        process["args"] = ["/bin/sh", "-lc", "exec sleep infinity"]
+        # Use static `/.crab-init` subreaper when available; fall back to
+        # `sleep infinity` otherwise. Both patterns are recognized by
+        # `_derive_init_ignore_rules`.
+        process["args"] = (
+            list(init_args)
+            if init_args
+            else ["/bin/sh", "-lc", "exec sleep infinity"]
+        )
         defaults_env = getattr(image_defaults, "environment", ()) if image_defaults is not None else ()
         env = self._merge_env_assignments(
             list(defaults_env),
@@ -1812,6 +1846,10 @@ class Sandbox:
         eng = engine if engine is not None else get_default_engine()
         sbx = cls(engine=eng, autostart=False)
         sbx._sandbox_id = SandboxId(str(sandbox_id))
+        if not cls._is_remote_runtime(eng.runtime):
+            bundle_dir = sbx._runc_bundle_root() / str(sbx._sandbox_id)
+            if (bundle_dir / "config.json").is_file():
+                sbx._default_ignore_process_rules = sbx._derive_init_ignore_rules(bundle_dir)
         eng._register_sandbox(sbx)
         return sbx
 

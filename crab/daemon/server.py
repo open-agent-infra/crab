@@ -31,6 +31,7 @@ import signal
 import sys
 import threading
 import time as _time
+from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -84,31 +85,48 @@ class _JobStore:
         self._lock = threading.Lock()
         # job_id → {"status": "pending"|"completed"|"failed", "result": ..., "ts": float}
         self._jobs: dict[str, dict[str, Any]] = {}
+        # FIFO of (ts, job_id) for terminal entries so expiration is amortized O(1).
+        self._expiry_queue: deque[tuple[float, str]] = deque()
 
     def register(self, job_id: str) -> None:
         with self._lock:
-            self._jobs[job_id] = {"status": "pending", "result": None, "ts": _time.time()}
+            now = _time.time()
+            self._gc(now)
+            self._jobs[job_id] = {"status": "pending", "result": None, "ts": now}
 
     def complete(self, job_id: str, result: dict[str, Any]) -> None:
         with self._lock:
-            self._jobs[job_id] = {"status": "completed", "result": result, "ts": _time.time()}
+            now = _time.time()
+            self._gc(now)
+            self._jobs[job_id] = {"status": "completed", "result": result, "ts": now}
+            self._expiry_queue.append((now, job_id))
 
     def fail(self, job_id: str, error: str) -> None:
         with self._lock:
-            self._jobs[job_id] = {"status": "failed", "error": error, "ts": _time.time()}
+            now = _time.time()
+            self._gc(now)
+            self._jobs[job_id] = {"status": "failed", "error": error, "ts": now}
+            self._expiry_queue.append((now, job_id))
 
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
-            self._gc()
+            self._gc(_time.time())
             return self._jobs.get(job_id)
 
-    def _gc(self) -> None:
-        """Remove expired entries (unlocked; caller holds lock)."""
-        now = _time.time()
-        expired = [k for k, v in self._jobs.items()
-                   if v["status"] != "pending" and (now - v["ts"]) > _JOB_TTL_SECONDS]
-        for k in expired:
-            del self._jobs[k]
+    def _gc(self, now: float | None = None) -> None:
+        """Remove expired terminal entries in amortized O(1) (caller holds lock)."""
+        if now is None:
+            now = _time.time()
+        cutoff = now - _JOB_TTL_SECONDS
+        while self._expiry_queue and self._expiry_queue[0][0] < cutoff:
+            ts, job_id = self._expiry_queue.popleft()
+            entry = self._jobs.get(job_id)
+            if (
+                entry is not None
+                and entry["status"] != "pending"
+                and entry["ts"] == ts
+            ):
+                del self._jobs[job_id]
 
 
 # Module-level singleton (lives for daemon process lifetime).
@@ -1893,18 +1911,13 @@ class _Routes:
             # --- 3. checkpoint + changeset (async background) ---
             if do_checkpoint or do_changeset:
                 # Determine the job_id: use client-supplied checkpoint_id or
-                # generate one.
-                job_id = (
-                    validated_client_ckpt_id
-                    if validated_client_ckpt_id is not None
-                    else f"job-{threading.current_thread().ident}"
-                )
-                if do_checkpoint:
-                    job_id = (
-                        validated_client_ckpt_id
-                        if validated_client_ckpt_id is not None
-                        else f"ckpt-daemon-{id(eng)}-{_time.time_ns()}"
-                    )
+                # generate a fresh unique identifier.
+                if validated_client_ckpt_id is not None:
+                    job_id = validated_client_ckpt_id
+                elif do_checkpoint:
+                    job_id = f"ckpt-daemon-{id(eng)}-{_time.time_ns()}"
+                else:
+                    job_id = str(JobId.new())
 
                 _job_store.register(job_id)
                 response["job_id"] = job_id

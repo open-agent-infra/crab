@@ -726,6 +726,12 @@ class GatewayPortLifecycleFencingTests(unittest.TestCase):
         }
         self.active_txn: dict[str, dict[str, Any] | None] = {"sbx-src": None}
         self.lease_delete_conflict = False
+        self.checkpoint_stop_failed = False
+        self.checkpoint_failed = False
+        self.ckpt_stop_entered: threading.Event | None = None
+        self.ckpt_stop_release: threading.Event | None = None
+        self.stop_entered: threading.Event | None = None
+        self.stop_release: threading.Event | None = None
         self._start_stub_daemon()
         self._start_gateway()
 
@@ -803,11 +809,55 @@ class GatewayPortLifecycleFencingTests(unittest.TestCase):
                         return
                     if action == "pause":
                         row["status"] = "paused"
-                    elif action in ("stop", "checkpoint-stop"):
+                    elif action == "stop":
+                        if outer.stop_entered is not None:
+                            outer.stop_entered.set()
+                        if outer.stop_release is not None:
+                            outer.stop_release.wait(timeout=5.0)
                         row["status"] = "stopped"
+                    elif action == "checkpoint-stop":
+                        if outer.ckpt_stop_entered is not None:
+                            outer.ckpt_stop_entered.set()
+                        if outer.ckpt_stop_release is not None:
+                            outer.ckpt_stop_release.wait(timeout=5.0)
+                        if outer.checkpoint_stop_failed:
+                            self._json(
+                                200,
+                                {
+                                    "ok": False,
+                                    "sandbox_id": sid,
+                                    "checkpoint_id": "ckpt-failed",
+                                    "status": "failed",
+                                    "stopped": False,
+                                },
+                            )
+                            return
+                        row["status"] = "stopped"
+                        self._json(
+                            200,
+                            {
+                                "ok": True,
+                                "sandbox_id": sid,
+                                "checkpoint_id": "ckpt-ok",
+                                "status": "succeeded",
+                                "stopped": True,
+                            },
+                        )
+                        return
                     elif action in ("resume", "start", "restart"):
                         row["status"] = "running"
                     elif action == "checkpoints" and len(parts) == 3:
+                        if outer.checkpoint_failed:
+                            self._json(
+                                200,
+                                {
+                                    "ok": False,
+                                    "sandbox_id": sid,
+                                    "checkpoint_id": "ckpt-failed",
+                                    "status": "failed",
+                                },
+                            )
+                            return
                         if body.get("leave_running", True) is False:
                             row["status"] = "stopped"
                     elif action == "checkpoints" and len(parts) == 5 and parts[4] == "restore":
@@ -1044,6 +1094,348 @@ class GatewayPortLifecycleFencingTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(self.gateway.registry.list_ports("sbx-src"), [])
         self.assertIsNone(self.gateway.port_manager.get_forwarder(hp))
+
+    def test_failed_checkpoint_stop_and_stop_checkpoint_restore_l4_ingress(self) -> None:
+        _, alloc = self.request(
+            "POST", "/v1/sandboxes/sbx-src/ports", {"port": self.echo_port}
+        )
+        hp = alloc["host_port"]
+        fwd = self.gateway.port_manager.get_forwarder(hp)
+        self.assertIsNotNone(fwd)
+        assert fwd is not None
+        self.assertFalse(fwd.suspended)
+
+        # Failed /checkpoint-stop returns HTTP 200 with ok=False, stopped=False:
+        # sandbox stayed running so gateway must unsuspend the L4 forwarder.
+        self.checkpoint_stop_failed = True
+        status, body = self.request("POST", "/v1/sandboxes/sbx-src/checkpoint-stop", {})
+        self.assertEqual(status, 200)
+        self.assertFalse(body["ok"])
+        self.assertFalse(body["stopped"])
+        self.assertFalse(fwd.suspended)
+        self._assert_echo_works(hp, b"alive-after-failed-ckpt-stop")
+
+        # Failed /checkpoints with leave_running=False returning HTTP 200 ok=False
+        # must also resync and unsuspend when the sandbox is still running.
+        self.checkpoint_failed = True
+        status, body = self.request(
+            "POST", "/v1/sandboxes/sbx-src/checkpoints", {"leave_running": False}
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(body["ok"])
+        self.assertFalse(fwd.suspended)
+        self._assert_echo_works(hp, b"alive-after-failed-stop-ckpt")
+
+        # Successful /checkpoint-stop keeps the L4 forwarder suspended.
+        self.checkpoint_stop_failed = False
+        status, body = self.request("POST", "/v1/sandboxes/sbx-src/checkpoint-stop", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["stopped"])
+        self.assertTrue(fwd.suspended)
+
+    def test_failed_checkpoint_stop_does_not_undo_concurrent_stop_fence(self) -> None:
+        _, alloc = self.request(
+            "POST", "/v1/sandboxes/sbx-src/ports", {"port": self.echo_port}
+        )
+        hp = alloc["host_port"]
+        fwd = self.gateway.port_manager.get_forwarder(hp)
+        self.assertIsNotNone(fwd)
+        assert fwd is not None
+        self.assertFalse(fwd.suspended)
+
+        self.checkpoint_stop_failed = True
+        self.ckpt_stop_entered = threading.Event()
+        self.ckpt_stop_release = threading.Event()
+        self.stop_entered = threading.Event()
+        self.stop_release = threading.Event()
+
+        ckpt_result: list[tuple[int, dict[str, Any]]] = []
+        stop_result: list[tuple[int, dict[str, Any]]] = []
+
+        t_ckpt = threading.Thread(
+            target=lambda: ckpt_result.append(
+                self.request("POST", "/v1/sandboxes/sbx-src/checkpoint-stop", {})
+            )
+        )
+        t_stop = threading.Thread(
+            target=lambda: stop_result.append(
+                self.request("POST", "/v1/sandboxes/sbx-src/stop", {})
+            )
+        )
+        try:
+            t_ckpt.start()
+            self.assertTrue(self.ckpt_stop_entered.wait(timeout=5.0))
+
+            # Concurrent /stop begins fencing while daemon still reports running.
+            t_stop.start()
+            self.assertTrue(self.stop_entered.wait(timeout=5.0))
+            self.assertTrue(fwd.suspended)
+
+            # Release failed /checkpoint-stop while /stop still owns its fence:
+            # its recovery path must NOT reactivate the suspended forwarder.
+            self.ckpt_stop_release.set()
+            t_ckpt.join(timeout=5.0)
+            self.assertFalse(t_ckpt.is_alive())
+            self.assertEqual(ckpt_result[0][0], 200)
+            self.assertFalse(ckpt_result[0][1]["stopped"])
+            self.assertTrue(fwd.suspended)
+
+            # Complete /stop: forwarder must remain suspended.
+            self.stop_release.set()
+            t_stop.join(timeout=5.0)
+            self.assertFalse(t_stop.is_alive())
+            self.assertEqual(stop_result[0][0], 200)
+            self.assertEqual(self.sandboxes["sbx-src"]["status"], "stopped")
+            self.assertTrue(fwd.suspended)
+        finally:
+            self.ckpt_stop_release.set()
+            self.stop_release.set()
+            t_ckpt.join(timeout=5.0)
+            t_stop.join(timeout=5.0)
+
+    def test_delayed_stop_retains_pending_resync_from_concurrent_start(self) -> None:
+        _, alloc = self.request(
+            "POST", "/v1/sandboxes/sbx-src/ports", {"port": self.echo_port}
+        )
+        hp = alloc["host_port"]
+        fwd = self.gateway.port_manager.get_forwarder(hp)
+        self.assertIsNotNone(fwd)
+        assert fwd is not None
+
+        self.stop_entered = threading.Event()
+        self.stop_release = threading.Event()
+        stop_result: list[tuple[int, dict[str, Any]]] = []
+
+        t_stop = threading.Thread(
+            target=lambda: stop_result.append(
+                self.request("POST", "/v1/sandboxes/sbx-src/stop", {})
+            )
+        )
+        try:
+            t_stop.start()
+            self.assertTrue(self.stop_entered.wait(timeout=5.0))
+            self.assertTrue(fwd.suspended)
+
+            # While /stop is still holding its fence, /start completes and marks
+            # the sandbox running; its sync must queue pending_resync rather than
+            # activating prematurely or getting dropped.
+            self.sandboxes["sbx-src"]["status"] = "stopped"
+            start_status, _ = self.request("POST", "/v1/sandboxes/sbx-src/start", {})
+            self.assertEqual(start_status, 200)
+            self.assertEqual(self.sandboxes["sbx-src"]["status"], "running")
+            self.assertTrue(fwd.suspended)
+
+            # Even if /stop's stub finishes after /start, simulate /stop response
+            # returning while daemon state is running (delayed HTTP reply).
+            orig_stop = self.sandboxes["sbx-src"]
+            self.stop_release.set()
+            t_stop.join(timeout=5.0)
+            self.assertFalse(t_stop.is_alive())
+            self.assertEqual(stop_result[0][0], 200)
+            # Re-test with daemon already running when fence exits (delayed reply):
+            self.gateway._begin_ingress_fence("sbx-src")
+            orig_stop["status"] = "running"
+            self.gateway._best_effort_sync_sandbox_ingress("sbx-src")
+            self.assertTrue(fwd.suspended)
+            self.gateway._end_ingress_fence("sbx-src", resync=False)
+            self.assertFalse(fwd.suspended)
+            self._assert_echo_works(hp, b"resynced-after-fence")
+        finally:
+            self.stop_release.set()
+            t_stop.join(timeout=5.0)
+
+    def test_periodic_reconcile_and_expose_respect_active_fence(self) -> None:
+        _, alloc = self.request(
+            "POST", "/v1/sandboxes/sbx-src/ports", {"port": self.echo_port}
+        )
+        hp = alloc["host_port"]
+        fwd = self.gateway.port_manager.get_forwarder(hp)
+        self.assertIsNotNone(fwd)
+        assert fwd is not None
+
+        self.gateway._begin_ingress_fence("sbx-src")
+        try:
+            self.assertTrue(fwd.suspended)
+            # Periodic reconcile seeing daemon status='running' must not undo fence.
+            self.gateway._periodic_reconcile()
+            self.assertTrue(fwd.suspended)
+
+            # Re-exposing the port during an active fence must keep it suspended.
+            status, _ = self.request(
+                "POST", "/v1/sandboxes/sbx-src/ports", {"port": self.echo_port}
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(fwd.suspended)
+        finally:
+            self.gateway._end_ingress_fence("sbx-src", resync=False)
+
+    def test_stale_sync_after_release_does_not_clobber_or_delete_new_port(self) -> None:
+        _, alloc = self.request(
+            "POST", "/v1/sandboxes/sbx-src/ports", {"port": self.echo_port}
+        )
+        old_hp = alloc["host_port"]
+        self.assertIsNotNone(self.gateway.port_manager.get_forwarder(old_hp))
+
+        get_entered = threading.Event()
+        get_release = threading.Event()
+        orig_proxy = self.gateway.proxy
+
+        def _delayed_get(method: str, path: str, body: Any, timeout: float):
+            if method == "GET" and path == "/sandboxes/sbx-src" and not get_entered.is_set():
+                get_entered.set()
+                get_release.wait(timeout=5.0)
+                return {
+                    "ok": True,
+                    "description": {
+                        "sandbox_id": "sbx-src",
+                        "runtime_name": "fake",
+                        "status": "running",
+                        "metadata": {"network_mode": "host"},
+                    },
+                    "runtime_state": {
+                        "sandbox_id": "sbx-src",
+                        "runtime_name": "fake",
+                        "status": "running",
+                        "metadata": {"network_mode": "host"},
+                    },
+                }
+            return orig_proxy(method, path, body, timeout)
+
+        self.gateway.proxy = _delayed_get  # type: ignore[assignment]
+        t_sync = threading.Thread(
+            target=lambda: self.gateway.sync_sandbox_ingress("sbx-src")
+        )
+        try:
+            t_sync.start()
+            self.assertTrue(get_entered.wait(timeout=5.0))
+
+            # Release old ingress, change guest_ip, and allocate a brand-new port.
+            self.gateway.release_sandbox_ingress("sbx-src")
+            self.sandboxes["sbx-src"]["metadata"]["guest_ip"] = "127.0.0.2"
+            status, new_alloc = self.request(
+                "POST", "/v1/sandboxes/sbx-src/ports", {"port": self.echo_port}
+            )
+            self.assertEqual(status, 200)
+            new_hp = new_alloc["host_port"]
+
+            # Release the stale sync returning invalid host-network metadata:
+            # it must NOT delete the newly exposed port.
+            get_release.set()
+            t_sync.join(timeout=5.0)
+            self.assertFalse(t_sync.is_alive())
+            ports = self.gateway.registry.list_ports("sbx-src")
+            self.assertEqual(len(ports), 1)
+            self.assertEqual(ports[0]["host_port"], new_hp)
+            alloc_row = self.gateway.registry.get_port_allocation("sbx-src", self.echo_port)
+            self.assertIsNotNone(alloc_row)
+            assert alloc_row is not None
+            self.assertEqual(alloc_row["guest_ip"], "127.0.0.2")
+            fwd = self.gateway.port_manager.get_forwarder(new_hp)
+            self.assertIsNotNone(fwd)
+            assert fwd is not None
+            self.assertEqual(fwd.guest_ip, "127.0.0.2")
+        finally:
+            self.gateway.proxy = orig_proxy  # type: ignore[assignment]
+            get_release.set()
+            t_sync.join(timeout=5.0)
+
+    def test_first_port_expose_during_stop_fence_stays_suspended(self) -> None:
+        self.stop_entered = threading.Event()
+        self.stop_release = threading.Event()
+        stop_result: list[tuple[int, dict[str, Any]]] = []
+
+        t_stop = threading.Thread(
+            target=lambda: stop_result.append(
+                self.request("POST", "/v1/sandboxes/sbx-src/stop", {})
+            )
+        )
+        try:
+            t_stop.start()
+            self.assertTrue(self.stop_entered.wait(timeout=5.0))
+
+            # First port ever exposed on sbx-src arrives while /stop is in flight.
+            status, alloc = self.request(
+                "POST", "/v1/sandboxes/sbx-src/ports", {"port": self.echo_port}
+            )
+            self.assertEqual(status, 200)
+            fwd = self.gateway.port_manager.get_forwarder(alloc["host_port"])
+            self.assertIsNotNone(fwd)
+            assert fwd is not None
+            self.assertTrue(fwd.suspended)
+
+            self.stop_release.set()
+            t_stop.join(timeout=5.0)
+            self.assertFalse(t_stop.is_alive())
+            self.assertEqual(stop_result[0][0], 200)
+            self.assertEqual(self.sandboxes["sbx-src"]["status"], "stopped")
+            self.assertTrue(fwd.suspended)
+        finally:
+            self.stop_release.set()
+            t_stop.join(timeout=5.0)
+
+    def test_releasing_other_port_during_resume_does_not_suppress_recovery(self) -> None:
+        _, alloc1 = self.request(
+            "POST", "/v1/sandboxes/sbx-src/ports", {"port": self.echo_port}
+        )
+        other_port = self.echo_port + 1 if self.echo_port < 65535 else self.echo_port - 1
+        _, _alloc2 = self.request(
+            "POST", "/v1/sandboxes/sbx-src/ports", {"port": other_port}
+        )
+        hp1 = alloc1["host_port"]
+        fwd1 = self.gateway.port_manager.get_forwarder(hp1)
+        self.assertIsNotNone(fwd1)
+        assert fwd1 is not None
+
+        self.assertEqual(
+            self.request("POST", "/v1/sandboxes/sbx-src/pause", {})[0], 200
+        )
+        self.assertTrue(fwd1.suspended)
+
+        get_entered = threading.Event()
+        get_release = threading.Event()
+        orig_proxy = self.gateway.proxy
+
+        def _delayed_resume_get(method: str, path: str, body: Any, timeout: float):
+            data = orig_proxy(method, path, body, timeout)
+            if (
+                method == "GET"
+                and path == "/sandboxes/sbx-src"
+                and not get_entered.is_set()
+            ):
+                get_entered.set()
+                get_release.wait(timeout=5.0)
+            return data
+
+        self.gateway.proxy = _delayed_resume_get  # type: ignore[assignment]
+        resume_res: list[tuple[int, dict[str, Any]]] = []
+        t_resume = threading.Thread(
+            target=lambda: resume_res.append(
+                self.request("POST", "/v1/sandboxes/sbx-src/resume", {})
+            )
+        )
+        try:
+            t_resume.start()
+            self.assertTrue(get_entered.wait(timeout=5.0))
+            self.gateway.proxy = orig_proxy  # type: ignore[assignment]
+
+            # Deleting an unrelated port mid-resume bumps the epoch; resume's
+            # sync must retry cleanly and still activate the remaining port.
+            del_status, _ = self.request(
+                "DELETE", f"/v1/sandboxes/sbx-src/ports/{other_port}"
+            )
+            self.assertEqual(del_status, 200)
+
+            get_release.set()
+            t_resume.join(timeout=5.0)
+            self.assertFalse(t_resume.is_alive())
+            self.assertEqual(resume_res[0][0], 200)
+            self.assertFalse(fwd1.suspended)
+            self._assert_echo_works(hp1, b"recovered-after-other-port-delete")
+        finally:
+            self.gateway.proxy = orig_proxy  # type: ignore[assignment]
+            get_release.set()
+            t_resume.join(timeout=5.0)
 
 
 # ---------------------------------------------------------------------------

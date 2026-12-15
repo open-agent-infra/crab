@@ -326,10 +326,11 @@ class ExecStream:
 
     Usage::
 
-        stream = sandbox.commands.stream("make test", checkpoint=True)
-        for event in stream:
-            print(event.text)
-        result = stream.result  # ActionResult
+        with sandbox.commands.stream("make test", checkpoint=True) as stream:
+            for event in stream:
+                if isinstance(event, ExecEvent):
+                    print(event.text)
+            result = stream.result  # ActionResult
     """
 
     def __init__(self, gen: Iterator[ExecEvent | ExecDone], sandbox: "Sandbox", *,
@@ -344,23 +345,51 @@ class ExecStream:
         self._result: ActionResult | None = None
         self._returncode: int = -1
         self._consumed = False
+        self._closed = False
+
+    def close(self) -> None:
+        """Close the underlying stream_exec generator (idempotent)."""
+        if self._closed:
+            return
+        self._closed = True
+        close = getattr(self._gen, "close", None)
+        if callable(close):
+            close()
+
+    def __enter__(self) -> "ExecStream":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def __iter__(self) -> Iterator[ExecEvent | ExecDone]:
-        for event in self._gen:
-            if isinstance(event, ExecDone):
-                self._returncode = event.returncode
-            yield event
-        self._consumed = True
-        self._result = self._sandbox._build_action_result(
-            returncode=self._returncode,
-            stdout="",
-            stderr="",
-            args=(),
-            do_checkpoint=self._do_checkpoint and self._returncode == 0,
-            do_changeset=self._do_changeset,
-            changeset_sync=self._changeset_sync,
-            do_observe=self._do_observe,
-        )
+        if self._closed:
+            return
+        completed = False
+        try:
+            for event in self._gen:
+                if self._closed:
+                    break
+                if isinstance(event, ExecDone):
+                    self._returncode = event.returncode
+                yield event
+                if self._closed:
+                    break
+            completed = not self._closed
+        finally:
+            self.close()
+        if completed:
+            self._consumed = True
+            self._result = self._sandbox._build_action_result(
+                returncode=self._returncode,
+                stdout="",
+                stderr="",
+                args=(),
+                do_checkpoint=self._do_checkpoint and self._returncode == 0,
+                do_changeset=self._do_changeset,
+                changeset_sync=self._changeset_sync,
+                do_observe=self._do_observe,
+            )
 
     @property
     def result(self) -> ActionResult:

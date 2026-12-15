@@ -744,14 +744,28 @@ class GatewayRegistry:
             )
             return cursor.rowcount
 
-    def mark_missing_lost(self, present_ids: set[str]) -> list[str]:
+    def mark_missing_lost(
+        self,
+        present_ids: set[str],
+        *,
+        candidate_ids: set[str] | None = None,
+    ) -> list[str]:
         """Flip active rows whose sandbox the daemon no longer lists to
-        `lost`; returns the affected ids."""
+        `lost`; returns the affected ids.
+
+        When ``candidate_ids`` is provided, only sandboxes that were already
+        tracked before the daemon listing was fetched can be marked lost,
+        preventing a concurrent create from racing with a stale listing."""
         with self._lock:
             rows = self._conn.execute(
                 "SELECT sandbox_id FROM sandboxes WHERE status = 'active'"
             ).fetchall()
-            missing = [str(row["sandbox_id"]) for row in rows if row["sandbox_id"] not in present_ids]
+            missing = [
+                str(row["sandbox_id"])
+                for row in rows
+                if row["sandbox_id"] not in present_ids
+                and (candidate_ids is None or str(row["sandbox_id"]) in candidate_ids)
+            ]
             for sandbox_id in missing:
                 self._conn.execute(
                     "UPDATE sandboxes SET status = 'lost' WHERE sandbox_id = ?",

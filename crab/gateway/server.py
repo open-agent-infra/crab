@@ -40,6 +40,7 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -668,82 +669,117 @@ class _GatewayRoutes:
         # allocating any host resource. Host-network sandboxes share the
         # gateway host's address space and therefore have no safe per-sandbox
         # forwarding target.
-        raw = self._gateway.proxy(
-            "GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S
-        )
-        status, metadata = _extract_daemon_sandbox_view(raw)
-        guest_ip = _port_forward_guest_ip(sandbox_id, metadata)
-        suspended = status != "running"
-
-        # Idempotent contract: repeating expose(port) for an already exposed
-        # (sandbox_id, guest_port) refreshes its target & running/suspended
-        # state and returns the existing host_port without consuming quota or
-        # spawning a duplicate forwarder.
-        existing = self._gateway.registry.get_port_allocation(sandbox_id, guest_port)
-        if existing is not None:
-            existing_host_port = int(existing["host_port"])
-            if existing.get("guest_ip") != guest_ip:
-                self._gateway.registry.update_port_guest_ip(
-                    sandbox_id, guest_port, guest_ip
-                )
-            fwd = self._gateway.port_manager.get_forwarder(existing_host_port)
-            if fwd is None:
-                self._gateway.port_manager.rehydrate(
-                    existing_host_port,
-                    guest_ip,
-                    guest_port,
-                    sandbox_id=sandbox_id,
-                    suspended=suspended,
-                )
-            elif suspended:
-                fwd.suspend()
-            else:
-                fwd.activate(guest_ip)
-            return {
-                "ok": True,
-                "host_port": existing_host_port,
-                "guest_port": guest_port,
-                "url": self._gateway.public_port_url(existing_host_port, request_host),
-            }
-
-        # Quota check
-        count = self._gateway.registry.count_tenant_ports(tenant_id)
-        if count >= self._MAX_PORTS_PER_TENANT:
-            raise QuotaExceeded(
-                f"port quota exceeded for tenant {tenant_id}",
-                {"max_ports": self._MAX_PORTS_PER_TENANT, "current_ports": count},
-            )
-        # Allocate host port and start forwarder
-        host_port = self._gateway.port_manager.allocate(
-            sandbox_id, guest_ip, guest_port, suspended=suspended
-        )
+        state, snap_epoch, _ = self._gateway._begin_ingress_observer(sandbox_id)
+        need_resync = False
+        result: dict[str, Any] | None = None
         try:
-            self._gateway.registry.allocate_port(
-                sandbox_id, tenant_id, guest_port, host_port, guest_ip=guest_ip
+            raw = self._gateway.proxy(
+                "GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S
             )
-        except sqlite3.IntegrityError:
-            # Concurrent expose_port raced and won the UNIQUE constraint:
-            # stop our duplicate forwarder and return the winner idempotently.
-            self._gateway.port_manager.release(host_port)
-            winner = self._gateway.registry.get_port_allocation(sandbox_id, guest_port)
-            if winner is None:
-                raise
-            winner_host_port = int(winner["host_port"])
-            return {
-                "ok": True,
-                "host_port": winner_host_port,
-                "guest_port": guest_port,
-                "url": self._gateway.public_port_url(winner_host_port, request_host),
-            }
-        except Exception:
-            self._gateway.port_manager.release(host_port)
-            raise
-        return {
-            "ok": True,
-            "host_port": host_port,
-            "guest_port": guest_port,
-            "url": self._gateway.public_port_url(host_port, request_host),
-        }
+            status, metadata = _extract_daemon_sandbox_view(raw)
+            guest_ip = _port_forward_guest_ip(sandbox_id, metadata)
+
+            with state.lock:
+                actively_fenced, stale = self._gateway._check_ingress_observer(
+                    state, snap_epoch, mark_pending_if_fenced=True
+                )
+                suspended = (status != "running") or actively_fenced
+
+                # Idempotent contract: repeating expose(port) for an already exposed
+                # (sandbox_id, guest_port) refreshes its target & running/suspended
+                # state and returns the existing host_port without consuming quota or
+                # spawning a duplicate forwarder.
+                existing = self._gateway.registry.get_port_allocation(sandbox_id, guest_port)
+                if existing is not None:
+                    existing_host_port = int(existing["host_port"])
+                    fwd = self._gateway.port_manager.get_forwarder(existing_host_port)
+                    if not stale:
+                        if existing.get("guest_ip") != guest_ip:
+                            self._gateway.registry.update_port_guest_ip(
+                                sandbox_id, guest_port, guest_ip
+                            )
+                        if fwd is None:
+                            self._gateway.port_manager.rehydrate(
+                                existing_host_port,
+                                guest_ip,
+                                guest_port,
+                                sandbox_id=sandbox_id,
+                                suspended=suspended,
+                            )
+                        elif suspended:
+                            fwd.suspend()
+                        else:
+                            fwd.activate(guest_ip)
+                    else:
+                        if fwd is None:
+                            self._gateway.port_manager.rehydrate(
+                                existing_host_port,
+                                str(existing.get("guest_ip") or guest_ip),
+                                guest_port,
+                                sandbox_id=sandbox_id,
+                                suspended=True,
+                            )
+                        elif actively_fenced:
+                            fwd.suspend()
+                        if not actively_fenced:
+                            need_resync = True
+                    result = {
+                        "ok": True,
+                        "host_port": existing_host_port,
+                        "guest_port": guest_port,
+                        "url": self._gateway.public_port_url(existing_host_port, request_host),
+                    }
+                else:
+                    # Quota check
+                    count = self._gateway.registry.count_tenant_ports(tenant_id)
+                    if count >= self._MAX_PORTS_PER_TENANT:
+                        raise QuotaExceeded(
+                            f"port quota exceeded for tenant {tenant_id}",
+                            {"max_ports": self._MAX_PORTS_PER_TENANT, "current_ports": count},
+                        )
+                    # Allocate host port and start forwarder. If our daemon
+                    # snapshot went stale while a transition occurred, start
+                    # suspended and immediately resync once unlocked.
+                    alloc_suspended = suspended or stale
+                    if stale and not actively_fenced:
+                        need_resync = True
+                    host_port = self._gateway.port_manager.allocate(
+                        sandbox_id, guest_ip, guest_port, suspended=alloc_suspended
+                    )
+                    try:
+                        self._gateway.registry.allocate_port(
+                            sandbox_id, tenant_id, guest_port, host_port, guest_ip=guest_ip
+                        )
+                    except sqlite3.IntegrityError:
+                        # Concurrent expose_port raced and won the UNIQUE constraint:
+                        # stop our duplicate forwarder and return the winner idempotently.
+                        self._gateway.port_manager.release(host_port)
+                        winner = self._gateway.registry.get_port_allocation(sandbox_id, guest_port)
+                        if winner is None:
+                            raise
+                        winner_host_port = int(winner["host_port"])
+                        result = {
+                            "ok": True,
+                            "host_port": winner_host_port,
+                            "guest_port": guest_port,
+                            "url": self._gateway.public_port_url(winner_host_port, request_host),
+                        }
+                    except Exception:
+                        self._gateway.port_manager.release(host_port)
+                        raise
+                    else:
+                        result = {
+                            "ok": True,
+                            "host_port": host_port,
+                            "guest_port": guest_port,
+                            "url": self._gateway.public_port_url(host_port, request_host),
+                        }
+        finally:
+            self._gateway._end_ingress_observer(sandbox_id, state)
+        if need_resync:
+            self._gateway._best_effort_sync_sandbox_ingress(sandbox_id)
+        assert result is not None
+        return result
 
     def list_ports(
         self,
@@ -775,11 +811,16 @@ class _GatewayRoutes:
             gp = int(guest_port)
         except (TypeError, ValueError):
             raise _BadRequest("invalid guest_port")
-        host_port = self._gateway.registry.release_port(sandbox_id, gp)
-        if host_port is None:
-            raise _NotFound(f"no allocation for port {gp}")
-        self._gateway.port_manager.release(host_port)
-        return {"ok": True, "released_host_port": host_port}
+        state, _, _ = self._gateway._begin_ingress_observer(sandbox_id)
+        try:
+            with state.lock:
+                host_port = self._gateway.registry.release_port(sandbox_id, gp)
+                if host_port is None:
+                    raise _NotFound(f"no allocation for port {gp}")
+                self._gateway.port_manager.release(host_port)
+            return {"ok": True, "released_host_port": host_port}
+        finally:
+            self._gateway._end_ingress_observer(sandbox_id, state)
 
     # ----- authenticated HTTPS preview endpoints (issue #15) ---------------
 
@@ -866,26 +907,50 @@ class _GatewayRoutes:
         access = self._parse_access(body.get("access"), preview=preview)
         preserve_host = self._parse_preserve_host(body.get("preserve_host"), default=False)
 
-        raw = self._gateway.proxy(
-            "GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S
-        )
-        daemon_status, metadata = _extract_daemon_sandbox_view(raw)
-        guest_ip = _port_forward_guest_ip(sandbox_id, metadata)
+        state, snap_epoch, _ = self._gateway._begin_ingress_observer(sandbox_id)
+        need_resync = False
+        try:
+            raw = self._gateway.proxy(
+                "GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S
+            )
+            daemon_status, metadata = _extract_daemon_sandbox_view(raw)
+            guest_ip = _port_forward_guest_ip(sandbox_id, metadata)
 
-        row, _created = self._gateway.registry.create_or_get_preview_endpoint(
-            tenant_id=tenant_id,
-            sandbox_id=sandbox_id,
-            incarnation_id=incarnation_id,
-            guest_port=guest_port,
-            access=access,
-            preserve_host=preserve_host,
-            guest_ip=guest_ip,
-            max_per_tenant=preview.config.endpoint_quota_per_tenant,
-            max_per_sandbox=preview.config.endpoint_quota_per_sandbox,
-        )
-        preview.register_or_update_sandbox(
-            sandbox_id, guest_ip, running=(daemon_status == "running")
-        )
+            with state.lock:
+                actively_fenced, stale = self._gateway._check_ingress_observer(
+                    state, snap_epoch, mark_pending_if_fenced=True
+                )
+                row, created = self._gateway.registry.create_or_get_preview_endpoint(
+                    tenant_id=tenant_id,
+                    sandbox_id=sandbox_id,
+                    incarnation_id=incarnation_id,
+                    guest_port=guest_port,
+                    access=access,
+                    preserve_host=preserve_host,
+                    guest_ip=guest_ip,
+                    max_per_tenant=preview.config.endpoint_quota_per_tenant,
+                    max_per_sandbox=preview.config.endpoint_quota_per_sandbox,
+                )
+                if not stale:
+                    preview.register_or_update_sandbox(
+                        sandbox_id,
+                        guest_ip,
+                        running=(daemon_status == "running") and not actively_fenced,
+                    )
+                elif actively_fenced:
+                    preview.register_or_update_sandbox(
+                        sandbox_id, guest_ip, running=False
+                    )
+                    daemon_status = "transitioning"
+                else:
+                    # Stale snapshot after a concurrent transition completed:
+                    # do not downgrade recovered live ingress; resync below.
+                    need_resync = True
+        finally:
+            self._gateway._end_ingress_observer(sandbox_id, state)
+        if need_resync:
+            synced_status, _ = self._gateway._best_effort_sync_sandbox_ingress(sandbox_id)
+            daemon_status = synced_status if synced_status is not None else "transitioning"
         return {
             "ok": True,
             "endpoint": self._format_endpoint(row, preview, daemon_status=daemon_status),
@@ -1171,38 +1236,42 @@ def _make_passthrough(gateway: "GatewayServer", method: str, timeout: float, sub
             and isinstance(payload, dict)
             and payload.get("leave_running", True) is False
         ):
-            had_ingress = gateway.registry.has_ingress(sandbox_id)
-            if had_ingress:
-                gateway.suspend_sandbox_ingress(sandbox_id)
-            try:
-                return gateway.proxy(method, daemon_path, payload, timeout)
-            except Exception:
-                if had_ingress:
-                    gateway._best_effort_sync_sandbox_ingress(sandbox_id)
-                raise
-
-        if restore_fence:
-            had_ingress = gateway.registry.has_ingress(sandbox_id)
-            if had_ingress:
-                gateway.suspend_sandbox_ingress(sandbox_id)
-            try:
-                return gateway.proxy(method, daemon_path, payload, timeout)
-            finally:
-                if had_ingress:
-                    gateway._best_effort_sync_sandbox_ingress(sandbox_id)
-
-        if release_lease_fence:
-            had_ingress = gateway.registry.has_ingress(sandbox_id)
-            if had_ingress:
-                gateway.suspend_sandbox_ingress(sandbox_id)
+            gateway._begin_ingress_fence(sandbox_id)
+            resync = False
             try:
                 result = gateway.proxy(method, daemon_path, payload, timeout)
             except Exception:
-                if had_ingress:
-                    gateway._best_effort_sync_sandbox_ingress(sandbox_id)
+                resync = True
                 raise
-            if had_ingress:
-                gateway.release_sandbox_ingress(sandbox_id)
+            else:
+                resync = (
+                    not isinstance(result, dict)
+                    or not bool(result.get("ok", True))
+                    or result.get("stopped") is False
+                )
+                return result
+            finally:
+                gateway._end_ingress_fence(sandbox_id, resync=resync)
+
+        if restore_fence:
+            gateway._begin_ingress_fence(sandbox_id)
+            try:
+                return gateway.proxy(method, daemon_path, payload, timeout)
+            finally:
+                gateway._end_ingress_fence(sandbox_id, resync=True)
+
+        if release_lease_fence:
+            gateway._begin_ingress_fence(sandbox_id)
+            try:
+                result = gateway.proxy(method, daemon_path, payload, timeout)
+            except Exception:
+                gateway._end_ingress_fence(sandbox_id, resync=True)
+                raise
+            try:
+                if gateway.registry.has_ingress(sandbox_id):
+                    gateway.release_sandbox_ingress(sandbox_id)
+            finally:
+                gateway._end_ingress_fence(sandbox_id, resync=False)
             return result
 
         if promotion_fence:
@@ -1217,6 +1286,7 @@ def _make_passthrough(gateway: "GatewayServer", method: str, timeout: float, sub
 
         result = gateway.proxy(method, daemon_path, payload, timeout)
         if post_sync:
+            gateway._bump_ingress_epoch(sandbox_id)
             gateway._best_effort_sync_sandbox_ingress(sandbox_id)
         return result
 
@@ -1781,6 +1851,17 @@ def _preview_config_from_env() -> PreviewConfig | None:
     )
 
 
+@dataclass
+class _IngressFenceState:
+    """Per-sandbox synchronization state for ingress fencing and reconciliation."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    active_fences: int = 0
+    active_observers: int = 0
+    epoch: int = 0
+    pending_resync: bool = False
+
+
 class GatewayServer:
     """The crab-gateway process."""
 
@@ -1822,6 +1903,9 @@ class GatewayServer:
         self._stop_event = threading.Event()
         self._activity_gate = _GatewayActivityGate()
         self._port_manager = PortManager(bind_host=self._host)
+        self._ingress_fence_lock = threading.Lock()
+        self._ingress_fence_seq = 0
+        self._ingress_states: dict[str, _IngressFenceState] = {}
         self._reconcile_interval: float = float(
             os.environ.get("CRAB_GATEWAY_RECONCILE_S", self._RECONCILE_INTERVAL_S)
         )
@@ -1858,6 +1942,161 @@ class GatewayServer:
             host = f"[{host}]"
         return f"tcp://{host}:{int(host_port)}"
 
+    def _get_or_create_ingress_state_locked(
+        self, sandbox_id: str
+    ) -> _IngressFenceState:
+        """Return per-sandbox ingress fence state (caller holds _ingress_fence_lock)."""
+        state = self._ingress_states.get(sandbox_id)
+        if state is None:
+            self._ingress_fence_seq += 1
+            state = _IngressFenceState(epoch=self._ingress_fence_seq)
+            self._ingress_states[sandbox_id] = state
+        return state
+
+    def _begin_ingress_observer(
+        self, sandbox_id: str
+    ) -> tuple[_IngressFenceState, int, bool]:
+        """Pin ``sandbox_id``'s fence state for the duration of a daemon snapshot
+        and return ``(state, snapshot_epoch, currently_fenced)``."""
+        with self._ingress_fence_lock:
+            state = self._get_or_create_ingress_state_locked(sandbox_id)
+            state.active_observers += 1
+            return state, state.epoch, state.active_fences > 0
+
+    def _end_ingress_observer(
+        self, sandbox_id: str, state: _IngressFenceState
+    ) -> None:
+        """Release an observer pin and prune state once unused and unexposed."""
+        has_ingress = False
+        with self._ingress_fence_lock:
+            state.active_observers = max(0, state.active_observers - 1)
+            can_check_prune = (
+                state.active_fences == 0
+                and state.active_observers == 0
+                and not state.pending_resync
+                and self._ingress_states.get(sandbox_id) is state
+            )
+        if can_check_prune:
+            try:
+                has_ingress = self.registry.has_ingress(sandbox_id)
+            except RuntimeError:
+                has_ingress = False
+            if not has_ingress:
+                with self._ingress_fence_lock:
+                    if (
+                        self._ingress_states.get(sandbox_id) is state
+                        and state.active_fences == 0
+                        and state.active_observers == 0
+                        and not state.pending_resync
+                    ):
+                        self._ingress_states.pop(sandbox_id, None)
+
+    def _bump_ingress_epoch_locked(self, state: _IngressFenceState) -> None:
+        """Advance ``state``'s epoch (caller already holds ``state.lock``)."""
+        with self._ingress_fence_lock:
+            self._ingress_fence_seq += 1
+            state.epoch = self._ingress_fence_seq
+
+    def _bump_ingress_epoch(self, sandbox_id: str) -> None:
+        """Advance ``sandbox_id``'s ingress epoch serialized with ``state.lock``
+        so any earlier in-flight daemon snapshot is recognized as stale."""
+        with self._ingress_fence_lock:
+            state = self._ingress_states.get(sandbox_id)
+            if state is None:
+                return
+            state.active_observers += 1
+        try:
+            with state.lock:
+                self._bump_ingress_epoch_locked(state)
+        finally:
+            self._end_ingress_observer(sandbox_id, state)
+
+    def _check_ingress_observer(
+        self,
+        state: _IngressFenceState,
+        snapshot_epoch: int,
+        *,
+        mark_pending_if_fenced: bool = False,
+    ) -> tuple[bool, bool]:
+        """Return ``(actively_fenced, stale)`` for an observer holding ``snapshot_epoch``."""
+        with self._ingress_fence_lock:
+            actively_fenced = state.active_fences > 0
+            if actively_fenced and mark_pending_if_fenced:
+                state.pending_resync = True
+            stale = actively_fenced or (state.epoch != snapshot_epoch)
+            return actively_fenced, stale
+
+    def _is_ingress_observer_stale(
+        self,
+        state: _IngressFenceState,
+        snapshot_epoch: int,
+        *,
+        mark_pending_if_fenced: bool = False,
+    ) -> bool:
+        """Check whether a fence or state transition invalidated ``snapshot_epoch``."""
+        _, stale = self._check_ingress_observer(
+            state, snapshot_epoch, mark_pending_if_fenced=mark_pending_if_fenced
+        )
+        return stale
+
+    def _begin_ingress_fence(self, sandbox_id: str) -> None:
+        """Increment the active ingress fence count and suspend sandbox ingress.
+
+        Always tracks the fence even if ``sandbox_id`` currently has no exposed
+        ingress so concurrent first-time exposure observes the active fence and
+        starts suspended. Performs zero daemon RPCs.
+        """
+        state, _, _ = self._begin_ingress_observer(sandbox_id)
+        try:
+            with state.lock:
+                with self._ingress_fence_lock:
+                    state.active_fences += 1
+                    self._ingress_fence_seq += 1
+                    state.epoch = self._ingress_fence_seq
+                try:
+                    if self.registry.has_ingress(sandbox_id):
+                        self.suspend_sandbox_ingress(sandbox_id)
+                except BaseException:
+                    with self._ingress_fence_lock:
+                        state.active_fences = max(0, state.active_fences - 1)
+                        self._ingress_fence_seq += 1
+                        state.epoch = self._ingress_fence_seq
+                    raise
+        finally:
+            self._end_ingress_observer(sandbox_id, state)
+
+    def _end_ingress_fence(
+        self, sandbox_id: str, *, resync: bool
+    ) -> tuple[str | None, str | None]:
+        """Release one active ingress fence, advance epoch (invalidating any
+        snapshot captured during the fence), and reconcile against live daemon
+        state once the final fence exits if any overlapping caller requested
+        resynchronization."""
+        with self._ingress_fence_lock:
+            state = self._ingress_states.get(sandbox_id)
+            if state is None:
+                return None, None
+            state.active_observers += 1
+        should_sync = False
+        try:
+            with state.lock:
+                with self._ingress_fence_lock:
+                    if resync:
+                        state.pending_resync = True
+                    self._ingress_fence_seq += 1
+                    state.epoch = self._ingress_fence_seq
+                    state.active_fences = max(0, state.active_fences - 1)
+                    if state.active_fences == 0:
+                        should_sync = state.pending_resync
+                        state.pending_resync = False
+                if should_sync:
+                    should_sync = self.registry.has_ingress(sandbox_id)
+        finally:
+            self._end_ingress_observer(sandbox_id, state)
+        if should_sync:
+            return self._best_effort_sync_sandbox_ingress(sandbox_id)
+        return None, None
+
     def suspend_sandbox_ingress(self, sandbox_id: str) -> None:
         """Fence both L4 PortForwarders and L7 preview streams for sandbox_id."""
         self._port_manager.suspend_sandbox(sandbox_id)
@@ -1870,14 +2109,27 @@ class GatewayServer:
         self._port_manager.release_all(sandbox_id, host_ports)
         return host_ports
 
-    def release_sandbox_ingress(self, sandbox_id: str) -> None:
-        """Revoke all L4 ports and L7 preview endpoints/grants for sandbox_id."""
+    def _release_sandbox_ingress_locked(self, sandbox_id: str) -> None:
+        """Revoke all L4 ports and L7 preview endpoints/grants (caller holds state.lock)."""
         self.release_sandbox_ports(sandbox_id)
         revoked_eids = self.registry.revoke_sandbox_preview_endpoints(sandbox_id)
         if self._preview_server is not None:
             for eid in revoked_eids:
                 self._preview_server.drain_endpoint(eid)
             self._preview_server.remove_sandbox(sandbox_id)
+
+    def release_sandbox_ingress(self, sandbox_id: str) -> None:
+        """Revoke all L4 ports and L7 preview endpoints/grants for sandbox_id."""
+        state, _, _ = self._begin_ingress_observer(sandbox_id)
+        try:
+            with state.lock:
+                with self._ingress_fence_lock:
+                    self._ingress_fence_seq += 1
+                    state.epoch = self._ingress_fence_seq
+                    state.pending_resync = False
+                self._release_sandbox_ingress_locked(sandbox_id)
+        finally:
+            self._end_ingress_observer(sandbox_id, state)
 
     def sync_sandbox_ingress(
         self, sandbox_id: str
@@ -1886,35 +2138,98 @@ class GatewayServer:
         live daemon state. Performs zero daemon RPCs when no ingress is exposed."""
         if not self.registry.has_ingress(sandbox_id):
             return None, None
+        state, _, _ = self._begin_ingress_observer(sandbox_id)
         try:
-            raw = self.proxy("GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S)
-        except _NotFound:
-            self.release_sandbox_ingress(sandbox_id)
+            for _ in range(8):
+                if not self.registry.has_ingress(sandbox_id):
+                    return None, None
+                with self._ingress_fence_lock:
+                    if state.active_fences > 0:
+                        state.pending_resync = True
+                        return None, None
+                    sync_epoch = state.epoch
+                try:
+                    raw = self.proxy("GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S)
+                except _NotFound:
+                    with state.lock:
+                        actively_fenced, stale = self._check_ingress_observer(
+                            state, sync_epoch, mark_pending_if_fenced=True
+                        )
+                        if actively_fenced:
+                            return None, None
+                        if stale:
+                            continue
+                        self._release_sandbox_ingress_locked(sandbox_id)
+                        self._bump_ingress_epoch_locked(state)
+                    return None, None
+                except _DaemonError as exc:
+                    if exc.status_code == 404:
+                        with state.lock:
+                            actively_fenced, stale = self._check_ingress_observer(
+                                state, sync_epoch, mark_pending_if_fenced=True
+                            )
+                            if actively_fenced:
+                                return None, None
+                            if stale:
+                                continue
+                            self._release_sandbox_ingress_locked(sandbox_id)
+                            self._bump_ingress_epoch_locked(state)
+                        return None, None
+                    raise
+                status, metadata = _extract_daemon_sandbox_view(raw)
+                try:
+                    guest_ip = _port_forward_guest_ip(sandbox_id, metadata)
+                except _BadRequest:
+                    with state.lock:
+                        actively_fenced, stale = self._check_ingress_observer(
+                            state, sync_epoch, mark_pending_if_fenced=True
+                        )
+                        if actively_fenced:
+                            return None, None
+                        if stale:
+                            continue
+                        self._release_sandbox_ingress_locked(sandbox_id)
+                        self._bump_ingress_epoch_locked(state)
+                    return status, None
+                with state.lock:
+                    actively_fenced, stale = self._check_ingress_observer(
+                        state, sync_epoch, mark_pending_if_fenced=True
+                    )
+                    if actively_fenced:
+                        return None, None
+                    if stale:
+                        continue
+                    if self.registry.has_ports(sandbox_id):
+                        self.registry.update_sandbox_ports_guest_ip(sandbox_id, guest_ip)
+                        if status == "running":
+                            self._port_manager.activate_sandbox(sandbox_id, guest_ip)
+                        else:
+                            self._port_manager.suspend_sandbox(sandbox_id)
+                    if self.registry.has_preview_endpoints(sandbox_id):
+                        self.registry.update_sandbox_preview_guest_ip(sandbox_id, guest_ip)
+                        if self._preview_server is not None:
+                            self._preview_server.register_or_update_sandbox(
+                                sandbox_id, guest_ip, running=(status == "running")
+                            )
+                    self._bump_ingress_epoch_locked(state)
+                return status, guest_ip
+            # Bounded retry loop exhausted under sustained concurrent state
+            # churn: mark pending if fenced, otherwise schedule a single
+            # deferred reconciliation so recovery is never silently dropped.
+            with self._ingress_fence_lock:
+                if state.active_fences > 0:
+                    state.pending_resync = True
+                    return None, None
+            if not self._stop_event.is_set():
+                threading.Thread(
+                    target=self._best_effort_sync_sandbox_ingress,
+                    args=(sandbox_id,),
+                    daemon=True,
+                    name=f"ingress-resync-{sandbox_id}",
+                ).start()
             return None, None
-        except _DaemonError as exc:
-            if exc.status_code == 404:
-                self.release_sandbox_ingress(sandbox_id)
-                return None, None
-            raise
-        status, metadata = _extract_daemon_sandbox_view(raw)
-        try:
-            guest_ip = _port_forward_guest_ip(sandbox_id, metadata)
-        except _BadRequest:
-            self.release_sandbox_ingress(sandbox_id)
-            return status, None
-        if self.registry.has_ports(sandbox_id):
-            self.registry.update_sandbox_ports_guest_ip(sandbox_id, guest_ip)
-            if status == "running":
-                self._port_manager.activate_sandbox(sandbox_id, guest_ip)
-            else:
-                self._port_manager.suspend_sandbox(sandbox_id)
-        if self.registry.has_preview_endpoints(sandbox_id):
-            self.registry.update_sandbox_preview_guest_ip(sandbox_id, guest_ip)
-            if self._preview_server is not None:
-                self._preview_server.register_or_update_sandbox(
-                    sandbox_id, guest_ip, running=(status == "running")
-                )
-        return status, guest_ip
+        finally:
+            self._end_ingress_observer(sandbox_id, state)
 
     def sync_sandbox_ports(
         self, sandbox_id: str
@@ -1988,18 +2303,22 @@ class GatewayServer:
             fork_owned and fork_id is not None and self.registry.has_ingress(fork_id)
         )
 
-        if source_had_ingress:
-            self.suspend_sandbox_ingress(sandbox_id)
-        if fork_had_ingress and fork_id is not None:
-            self.suspend_sandbox_ingress(fork_id)
-
+        source_fenced = False
+        fork_fenced = False
         try:
+            if source_had_ingress:
+                self._begin_ingress_fence(sandbox_id)
+                source_fenced = True
+            if fork_had_ingress and fork_id is not None:
+                self._begin_ingress_fence(fork_id)
+                fork_fenced = True
             return self.proxy("POST", daemon_path, payload, timeout)
         finally:
             source_guest_ip: str | None = None
-            if source_had_ingress:
-                _, source_guest_ip = self._best_effort_sync_sandbox_ingress(sandbox_id)
-            if fork_had_ingress and fork_id is not None:
+            if source_fenced:
+                _, source_guest_ip = self._end_ingress_fence(sandbox_id, resync=True)
+            if fork_fenced and fork_id is not None:
+                self._end_ingress_fence(fork_id, resync=False)
                 self._reconcile_promoted_fork_ports(
                     sandbox_id=sandbox_id,
                     fork_id=fork_id,
@@ -2015,63 +2334,113 @@ class GatewayServer:
     ) -> None:
         """After promotion, revoke fork ingress if the fork lost its lease to
         the source sandbox; otherwise reconcile normally."""
+        state, _, _ = self._begin_ingress_observer(fork_id)
         try:
-            raw_fork = self.proxy("GET", f"/sandboxes/{fork_id}", None, _FAST_TIMEOUT_S)
-        except _NotFound:
-            self.release_sandbox_ingress(fork_id)
-            return
-        except _DaemonError as exc:
-            if exc.status_code == 404:
-                self.release_sandbox_ingress(fork_id)
+            for _ in range(8):
+                if not self.registry.has_ingress(fork_id):
+                    return
+                with self._ingress_fence_lock:
+                    if state.active_fences > 0:
+                        state.pending_resync = True
+                        return
+                    snap_epoch = state.epoch
+                try:
+                    raw_fork = self.proxy("GET", f"/sandboxes/{fork_id}", None, _FAST_TIMEOUT_S)
+                except _NotFound:
+                    with state.lock:
+                        actively_fenced, stale = self._check_ingress_observer(
+                            state, snap_epoch, mark_pending_if_fenced=True
+                        )
+                        if actively_fenced:
+                            return
+                        if stale:
+                            continue
+                        self._release_sandbox_ingress_locked(fork_id)
+                        self._bump_ingress_epoch_locked(state)
+                    return
+                except _DaemonError as exc:
+                    if exc.status_code == 404:
+                        with state.lock:
+                            actively_fenced, stale = self._check_ingress_observer(
+                                state, snap_epoch, mark_pending_if_fenced=True
+                            )
+                            if actively_fenced:
+                                return
+                            if stale:
+                                continue
+                            self._release_sandbox_ingress_locked(fork_id)
+                            self._bump_ingress_epoch_locked(state)
+                        return
+                    logger.warning(
+                        "promotion ingress reconcile failed for fork %s (keeping fenced): %s",
+                        fork_id,
+                        exc,
+                    )
+                    return
+                except Exception as exc:
+                    logger.warning(
+                        "promotion ingress reconcile failed for fork %s (keeping fenced): %s",
+                        fork_id,
+                        exc,
+                    )
+                    return
+
+                fork_status, fork_meta = _extract_daemon_sandbox_view(raw_fork)
+                try:
+                    fork_guest_ip = _port_forward_guest_ip(fork_id, fork_meta)
+                except _BadRequest:
+                    with state.lock:
+                        actively_fenced, stale = self._check_ingress_observer(
+                            state, snap_epoch, mark_pending_if_fenced=True
+                        )
+                        if actively_fenced:
+                            return
+                        if stale:
+                            continue
+                        self._release_sandbox_ingress_locked(fork_id)
+                        self._bump_ingress_epoch_locked(state)
+                    return
+
+                if source_guest_ip is None:
+                    try:
+                        raw_source = self.proxy(
+                            "GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S
+                        )
+                        _, src_meta = _extract_daemon_sandbox_view(raw_source)
+                        source_guest_ip = _port_forward_guest_ip(sandbox_id, src_meta)
+                    except Exception:
+                        source_guest_ip = None
+
+                with state.lock:
+                    actively_fenced, stale = self._check_ingress_observer(
+                        state, snap_epoch, mark_pending_if_fenced=True
+                    )
+                    if actively_fenced:
+                        return
+                    if stale:
+                        continue
+                    if source_guest_ip is not None and fork_guest_ip == source_guest_ip:
+                        # The fork's IP lease was transferred to the promoted source.
+                        self._release_sandbox_ingress_locked(fork_id)
+                        self._bump_ingress_epoch_locked(state)
+                        return
+
+                    if self.registry.has_ports(fork_id):
+                        self.registry.update_sandbox_ports_guest_ip(fork_id, fork_guest_ip)
+                        if fork_status == "running":
+                            self._port_manager.activate_sandbox(fork_id, fork_guest_ip)
+                        else:
+                            self._port_manager.suspend_sandbox(fork_id)
+                    if self.registry.has_preview_endpoints(fork_id):
+                        self.registry.update_sandbox_preview_guest_ip(fork_id, fork_guest_ip)
+                        if self._preview_server is not None:
+                            self._preview_server.register_or_update_sandbox(
+                                fork_id, fork_guest_ip, running=(fork_status == "running")
+                            )
+                    self._bump_ingress_epoch_locked(state)
                 return
-            logger.warning(
-                "promotion ingress reconcile failed for fork %s (keeping fenced): %s",
-                fork_id,
-                exc,
-            )
-            return
-        except Exception as exc:
-            logger.warning(
-                "promotion ingress reconcile failed for fork %s (keeping fenced): %s",
-                fork_id,
-                exc,
-            )
-            return
-
-        fork_status, fork_meta = _extract_daemon_sandbox_view(raw_fork)
-        try:
-            fork_guest_ip = _port_forward_guest_ip(fork_id, fork_meta)
-        except _BadRequest:
-            self.release_sandbox_ingress(fork_id)
-            return
-
-        if source_guest_ip is None:
-            try:
-                raw_source = self.proxy(
-                    "GET", f"/sandboxes/{sandbox_id}", None, _FAST_TIMEOUT_S
-                )
-                _, src_meta = _extract_daemon_sandbox_view(raw_source)
-                source_guest_ip = _port_forward_guest_ip(sandbox_id, src_meta)
-            except Exception:
-                source_guest_ip = None
-
-        if source_guest_ip is not None and fork_guest_ip == source_guest_ip:
-            # The fork's IP lease was transferred to the promoted source.
-            self.release_sandbox_ingress(fork_id)
-            return
-
-        if self.registry.has_ports(fork_id):
-            self.registry.update_sandbox_ports_guest_ip(fork_id, fork_guest_ip)
-            if fork_status == "running":
-                self._port_manager.activate_sandbox(fork_id, fork_guest_ip)
-            else:
-                self._port_manager.suspend_sandbox(fork_id)
-        if self.registry.has_preview_endpoints(fork_id):
-            self.registry.update_sandbox_preview_guest_ip(fork_id, fork_guest_ip)
-            if self._preview_server is not None:
-                self._preview_server.register_or_update_sandbox(
-                    fork_id, fork_guest_ip, running=(fork_status == "running")
-                )
+        finally:
+            self._end_ingress_observer(fork_id, state)
 
     @property
     def registry(self) -> GatewayRegistry:
@@ -2211,39 +2580,63 @@ class GatewayServer:
         """Lightweight periodic reconciliation: compare daemon listing against
         the registry and mark vanished sandboxes as lost. Runs every
         `_reconcile_interval` seconds inside `serve_forever`."""
+        known_before = self.registry.all_tracked_ids()
+        tracked_sids: set[str] = {
+            str(a["sandbox_id"]) for a in self.registry.list_all_port_allocations()
+        }
+        tracked_sids.update(
+            str(e["sandbox_id"])
+            for e in self.registry.list_all_active_preview_endpoints()
+        )
+        observers: dict[str, tuple[_IngressFenceState, int]] = {}
         try:
-            listing = self.proxy("GET", "/sandboxes", None, _FAST_TIMEOUT_S)
-        except (_DaemonUnreachable, _GatewayTimeout, FileNotFoundError):
-            logger.debug("periodic reconcile skipped: daemon unreachable")
-            return
-        except Exception as exc:
-            logger.warning("periodic reconcile failed: %s", exc)
-            return
-        present: set[str] = set()
-        daemon_status: dict[str, str] = {}
-        daemon_rows: dict[str, dict[str, Any]] = {}
-        for row in listing.get("sandboxes") or []:
-            sid = str(row.get("sandbox_id") or "")
-            if sid:
-                present.add(sid)
-                daemon_status[sid] = str(row.get("status") or "")
-                daemon_rows[sid] = row
-        lost_ids = self.registry.mark_missing_lost(present)
-        if lost_ids:
-            for sid in lost_ids:
-                self.release_sandbox_ingress(sid)
-            logger.warning("periodic reconcile: marked %d sandboxes lost", len(lost_ids))
-        self._reconcile_ports(daemon_rows)
-        self._reconcile_preview_endpoints(daemon_rows)
-        orphans = present - self.registry.all_tracked_ids()
-        if orphans:
-            logger.info(
-                "periodic reconcile: %d daemon orphans (not in registry)", len(orphans)
+            for sid in tracked_sids:
+                state, snap_epoch, _ = self._begin_ingress_observer(sid)
+                observers[sid] = (state, snap_epoch)
+            try:
+                listing = self.proxy("GET", "/sandboxes", None, _FAST_TIMEOUT_S)
+            except (_DaemonUnreachable, _GatewayTimeout, FileNotFoundError):
+                logger.debug("periodic reconcile skipped: daemon unreachable")
+                return
+            except Exception as exc:
+                logger.warning("periodic reconcile failed: %s", exc)
+                return
+            present: set[str] = set()
+            daemon_status: dict[str, str] = {}
+            daemon_rows: dict[str, dict[str, Any]] = {}
+            for row in listing.get("sandboxes") or []:
+                sid = str(row.get("sandbox_id") or "")
+                if sid:
+                    present.add(sid)
+                    daemon_status[sid] = str(row.get("status") or "")
+                    daemon_rows[sid] = row
+            lost_ids = self.registry.mark_missing_lost(
+                present, candidate_ids=known_before
             )
-        self._reap_idle_sandboxes(daemon_status)
+            if lost_ids:
+                for sid in lost_ids:
+                    self.release_sandbox_ingress(sid)
+                logger.warning(
+                    "periodic reconcile: marked %d sandboxes lost", len(lost_ids)
+                )
+            self._reconcile_ports(daemon_rows, observers=observers)
+            self._reconcile_preview_endpoints(daemon_rows, observers=observers)
+            orphans = present - self.registry.all_tracked_ids()
+            if orphans:
+                logger.info(
+                    "periodic reconcile: %d daemon orphans (not in registry)",
+                    len(orphans),
+                )
+            self._reap_idle_sandboxes(daemon_status)
+        finally:
+            for sid, (state, _) in observers.items():
+                self._end_ingress_observer(sid, state)
 
     def _reconcile_preview_endpoints(
-        self, daemon_rows: dict[str, dict[str, Any]]
+        self,
+        daemon_rows: dict[str, dict[str, Any]],
+        *,
+        observers: dict[str, tuple[_IngressFenceState, int]] | None = None,
     ) -> None:
         if self._preview_server is None:
             return
@@ -2254,23 +2647,42 @@ class GatewayServer:
         for ep in endpoints:
             by_sandbox.setdefault(str(ep["sandbox_id"]), []).append(ep)
         for sid, eps in by_sandbox.items():
+            obs = observers.get(sid) if observers is not None else None
+            if observers is not None and obs is None:
+                continue
             row = daemon_rows.get(sid)
-            if row is None:
-                self.release_sandbox_ingress(sid)
-                continue
-            status, metadata = _extract_daemon_sandbox_view(row)
+            if obs is not None:
+                state, snap_epoch = obs
+            else:
+                state, snap_epoch, _ = self._begin_ingress_observer(sid)
             try:
-                guest_ip = _port_forward_guest_ip(sid, metadata)
-            except _BadRequest:
-                self.release_sandbox_ingress(sid)
-                continue
-            if any(e.get("guest_ip") != guest_ip for e in eps):
-                self.registry.update_sandbox_preview_guest_ip(sid, guest_ip)
-            self._preview_server.register_or_update_sandbox(
-                sid, guest_ip, running=(status == "running")
-            )
+                with state.lock:
+                    if self._is_ingress_observer_stale(state, snap_epoch):
+                        continue
+                    if row is None:
+                        self._release_sandbox_ingress_locked(sid)
+                        continue
+                    status, metadata = _extract_daemon_sandbox_view(row)
+                    try:
+                        guest_ip = _port_forward_guest_ip(sid, metadata)
+                    except _BadRequest:
+                        self._release_sandbox_ingress_locked(sid)
+                        continue
+                    if any(e.get("guest_ip") != guest_ip for e in eps):
+                        self.registry.update_sandbox_preview_guest_ip(sid, guest_ip)
+                    self._preview_server.register_or_update_sandbox(
+                        sid, guest_ip, running=(status == "running")
+                    )
+            finally:
+                if obs is None:
+                    self._end_ingress_observer(sid, state)
 
-    def _reconcile_ports(self, daemon_rows: dict[str, dict[str, Any]]) -> None:
+    def _reconcile_ports(
+        self,
+        daemon_rows: dict[str, dict[str, Any]],
+        *,
+        observers: dict[str, tuple[_IngressFenceState, int]] | None = None,
+    ) -> None:
         """Ensure persisted port forwarders match live daemon status & guest_ip."""
         allocations = self.registry.list_all_port_allocations()
         if not allocations:
@@ -2279,22 +2691,36 @@ class GatewayServer:
         for alloc in allocations:
             by_sandbox.setdefault(str(alloc["sandbox_id"]), []).append(alloc)
         for sid, allocs in by_sandbox.items():
+            obs = observers.get(sid) if observers is not None else None
+            if observers is not None and obs is None:
+                continue
             row = daemon_rows.get(sid)
-            if row is None:
-                self.release_sandbox_ports(sid)
-                continue
-            status, metadata = _extract_daemon_sandbox_view(row)
-            try:
-                guest_ip = _port_forward_guest_ip(sid, metadata)
-            except _BadRequest:
-                self.release_sandbox_ports(sid)
-                continue
-            if any(a.get("guest_ip") != guest_ip for a in allocs):
-                self.registry.update_sandbox_ports_guest_ip(sid, guest_ip)
-            if status == "running":
-                self._port_manager.activate_sandbox(sid, guest_ip)
+            if obs is not None:
+                state, snap_epoch = obs
             else:
-                self._port_manager.suspend_sandbox(sid)
+                state, snap_epoch, _ = self._begin_ingress_observer(sid)
+            try:
+                with state.lock:
+                    if self._is_ingress_observer_stale(state, snap_epoch):
+                        continue
+                    if row is None:
+                        self.release_sandbox_ports(sid)
+                        continue
+                    status, metadata = _extract_daemon_sandbox_view(row)
+                    try:
+                        guest_ip = _port_forward_guest_ip(sid, metadata)
+                    except _BadRequest:
+                        self.release_sandbox_ports(sid)
+                        continue
+                    if any(a.get("guest_ip") != guest_ip for a in allocs):
+                        self.registry.update_sandbox_ports_guest_ip(sid, guest_ip)
+                    if status == "running":
+                        self._port_manager.activate_sandbox(sid, guest_ip)
+                    else:
+                        self._port_manager.suspend_sandbox(sid)
+            finally:
+                if obs is None:
+                    self._end_ingress_observer(sid, state)
 
     def _reap_idle_sandboxes(self, daemon_status: dict[str, str]) -> None:
         """Apply ``idle_action`` to active sandboxes past their ``idle_timeout``.
@@ -2396,9 +2822,8 @@ class GatewayServer:
     ) -> dict[str, Any]:
         result: dict[str, Any]
         if action == "pause":
-            had_ingress = self.registry.has_ingress(sandbox_id)
-            if had_ingress:
-                self.suspend_sandbox_ingress(sandbox_id)
+            self._begin_ingress_fence(sandbox_id)
+            resync = False
             try:
                 result = self.proxy(
                     "POST",
@@ -2407,14 +2832,14 @@ class GatewayServer:
                     _RECLAIM_TIMEOUT_S,
                 )
             except Exception:
-                if had_ingress:
-                    self._best_effort_sync_sandbox_ingress(sandbox_id)
+                resync = True
                 raise
+            finally:
+                self._end_ingress_fence(sandbox_id, resync=resync)
             logger.info("idle reclaim: paused %s", sandbox_id)
         elif action == "stop":
-            had_ingress = self.registry.has_ingress(sandbox_id)
-            if had_ingress:
-                self.suspend_sandbox_ingress(sandbox_id)
+            self._begin_ingress_fence(sandbox_id)
+            resync = False
             try:
                 result = self.proxy(
                     "POST",
@@ -2423,16 +2848,17 @@ class GatewayServer:
                     _RECLAIM_TIMEOUT_S,
                 )
             except Exception:
-                if had_ingress:
-                    self._best_effort_sync_sandbox_ingress(sandbox_id)
+                resync = True
                 raise
+            finally:
+                self._end_ingress_fence(sandbox_id, resync=resync)
             logger.info("idle reclaim: stopped %s", sandbox_id)
         elif action == "checkpoint_stop":
             if checkpoint_id is None:
                 raise ValueError("checkpoint_stop requires a preallocated checkpoint id")
-            had_ingress = self.registry.has_ingress(sandbox_id)
-            if had_ingress:
-                self.suspend_sandbox_ingress(sandbox_id)
+            self._begin_ingress_fence(sandbox_id)
+            resync = False
+            failed = False
             try:
                 result = self.proxy(
                     "POST",
@@ -2441,18 +2867,20 @@ class GatewayServer:
                     _RECLAIM_TIMEOUT_S,
                 )
             except Exception:
-                if had_ingress:
-                    self._best_effort_sync_sandbox_ingress(sandbox_id)
+                resync = True
                 raise
-            if (
-                not result.get("ok")
-                or result.get("status") != "succeeded"
-                or not result.get("checkpoint_id")
-                or str(result.get("checkpoint_id")) != checkpoint_id
-                or not result.get("stopped")
-            ):
-                if had_ingress:
-                    self._best_effort_sync_sandbox_ingress(sandbox_id)
+            else:
+                failed = (
+                    not result.get("ok")
+                    or result.get("status") != "succeeded"
+                    or not result.get("checkpoint_id")
+                    or str(result.get("checkpoint_id")) != checkpoint_id
+                    or not result.get("stopped")
+                )
+                resync = failed
+            finally:
+                self._end_ingress_fence(sandbox_id, resync=resync)
+            if failed:
                 return {**result, "ok": False}
             logger.info(
                 "idle reclaim: checkpoint=%s + stopped %s",

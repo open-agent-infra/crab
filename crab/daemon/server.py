@@ -54,13 +54,14 @@ from ..errors import (
     SandboxExecTimeout,
     SandboxImageError,
 )
-from ..ids import CheckpointId, SandboxId
+from ..ids import CheckpointId, JobId, SandboxId
 from ..merging import MergeError
 from ..process_merge import ProcessMergeConflict
 from ..models import SandboxSnapshot, utc_now
 from ..txn import TxnAbortError, TxnActiveError, TxnCommitConflict, TxnError, TxnMismatchError, TxnNotAbortable
 from .transport import (
     DEFAULT_SOCKET_PERMS,
+    FORBIDDEN_CLIENT_LAUNCH_METADATA_KEYS,
     default_socket_path,
     serve_unix_socket,
 )
@@ -275,6 +276,44 @@ _sandbox_activity = _SandboxActivityGate()
 # ---------------------------------------------------------------------------
 
 
+def _parse_sandbox_id(value: object, *, field: str = "sandbox_id") -> SandboxId:
+    if not isinstance(value, str):
+        raise _BadRequest(f"{field} must be a string")
+    try:
+        return SandboxId(value)
+    except ValueError as exc:
+        raise _BadRequest(str(exc)) from exc
+
+
+def _parse_checkpoint_id(value: object, *, field: str = "checkpoint_id") -> CheckpointId:
+    if not isinstance(value, str):
+        raise _BadRequest(f"{field} must be a string")
+    try:
+        return CheckpointId(value)
+    except ValueError as exc:
+        raise _BadRequest(str(exc)) from exc
+
+
+def _parse_job_id(value: object, *, field: str = "job_id") -> JobId:
+    if not isinstance(value, str):
+        raise _BadRequest(f"{field} must be a string")
+    try:
+        return JobId(value)
+    except ValueError as exc:
+        raise _BadRequest(str(exc)) from exc
+
+
+def _validate_path_ids(variables: dict[str, str] | None) -> None:
+    if not variables:
+        return
+    if "sandbox_id" in variables:
+        _parse_sandbox_id(variables["sandbox_id"])
+    if "checkpoint_id" in variables:
+        _parse_checkpoint_id(variables["checkpoint_id"])
+    if "job_id" in variables:
+        _parse_job_id(variables["job_id"])
+
+
 class _Routes:
     """Routes the daemon serves. The handlers close over a `DaemonServer`
     instance and dispatch into the wrapped Engine."""
@@ -371,7 +410,7 @@ class _Routes:
 
     def describe_sandbox(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         try:
             description = eng.runtime.describe(sid)
         except KeyError as exc:
@@ -392,17 +431,39 @@ class _Routes:
     def launch_sandbox(self, body: dict[str, Any], **_: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
         runtime_name = str(body.get("runtime_name") or eng.runtime.name)
-        metadata = dict(body.get("metadata") or {})
-        sandbox_id = SandboxId(str(metadata.get("sandbox_id") or SandboxId.new()))
+        raw_metadata = body.get("metadata")
+        if raw_metadata is not None and not isinstance(raw_metadata, dict):
+            raise _BadRequest("metadata must be a JSON object")
+        metadata = dict(raw_metadata or {})
+        forbidden = sorted(FORBIDDEN_CLIENT_LAUNCH_METADATA_KEYS.intersection(metadata))
+        if forbidden:
+            raise _BadRequest(
+                "client launch metadata must not specify internal runtime keys: "
+                + ", ".join(forbidden)
+            )
+        raw_sandbox_id = metadata.get("sandbox_id")
+        if raw_sandbox_id is None:
+            sandbox_id = SandboxId.new()
+        else:
+            sandbox_id = _parse_sandbox_id(raw_sandbox_id, field="metadata.sandbox_id")
         metadata["sandbox_id"] = str(sandbox_id)
-        # S5 full-access: if metadata carries 'image' without 'bundle_path',
-        # the client is in remote mode and the daemon must do server-side
-        # bundle preparation (docker export + runc spec + config).
+        if runtime_name == "runc":
+            raw_image = metadata.get("image")
+            if not isinstance(raw_image, str) or not raw_image.strip():
+                raise _BadRequest("runc launch requires a non-empty string 'image'")
+            metadata["image"] = raw_image.strip()
+        # Server-derived launch resources only; never forward client-supplied
+        # paths or dataset names into cleanup_failed_launch.
+        prepared_state: dict[str, Any] = {}
         try:
-            if "image" in metadata and "bundle_path" not in metadata:
-                metadata = self._prepare_image_launch(eng, metadata)
+            if runtime_name == "runc" or "image" in metadata:
+                metadata = self._prepare_image_launch(
+                    eng, metadata, prepared_state=prepared_state
+                )
             sandbox_id = eng.runtime.launch(runtime_name, metadata)
         except Exception as exc:
+            prepared_bundle_path: Path | None = prepared_state.get("bundle_path")
+            prepared_dataset: str | None = prepared_state.get("dataset")
             cleanup_errors: list[str] = []
             cleanup = getattr(eng.runtime, "cleanup_failed_launch", None)
             if callable(cleanup):
@@ -410,16 +471,8 @@ class _Routes:
                     cleanup_errors.extend(
                         cleanup(
                             sandbox_id,
-                            bundle_path=(
-                                None
-                                if metadata.get("bundle_path") is None
-                                else Path(str(metadata["bundle_path"]))
-                            ),
-                            dataset=(
-                                None
-                                if metadata.get("zfs_dataset") is None
-                                else str(metadata["zfs_dataset"])
-                            ),
+                            bundle_path=prepared_bundle_path,
+                            dataset=prepared_dataset,
                         )
                     )
                 except Exception as cleanup_exc:
@@ -431,8 +484,8 @@ class _Routes:
             self._daemon.unregister_sandbox(sandbox_id)
             if cleanup_errors:
                 resources = (
-                    str(metadata.get("bundle_path") or "bundle"),
-                    str(metadata.get("zfs_dataset") or "dataset"),
+                    str(prepared_bundle_path or "bundle"),
+                    str(prepared_dataset or "dataset"),
                     "network lease",
                 )
                 if isinstance(exc, SandboxCreateCleanupError):
@@ -457,7 +510,11 @@ class _Routes:
         return {"ok": True, "sandbox_id": str(sandbox_id)}
 
     def _prepare_image_launch(
-        self, eng: Any, metadata: dict[str, Any]
+        self,
+        eng: Any,
+        metadata: dict[str, Any],
+        *,
+        prepared_state: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Server-side bundle prep for remote creates (S5 full-access).
 
@@ -476,16 +533,36 @@ class _Routes:
             add_dns_materialization,
         )
 
-        requested_image = str(metadata["image"])
-        sandbox_id_str = str(metadata.get("sandbox_id") or str(SandboxId.new()))
+        raw_image = metadata.get("image")
+        if not isinstance(raw_image, str) or not raw_image.strip():
+            raise _BadRequest("runc launch requires a non-empty string 'image'")
+        requested_image = raw_image.strip()
+        raw_sid = metadata.get("sandbox_id")
+        if raw_sid is None:
+            sandbox_id = SandboxId.new()
+        else:
+            sandbox_id = _parse_sandbox_id(raw_sid, field="metadata.sandbox_id")
+        sandbox_id_str = str(sandbox_id)
 
-        # Resolve paths from engine's runtime
+        # Resolve paths strictly as a direct child of the canonical bundle root.
         rt = eng.runtime
-        bundle_dir = rt._paths.bundle_root / sandbox_id_str
-        if bundle_dir.exists():
+        bundle_root = rt._paths.bundle_root.resolve()
+        bundle_dir = bundle_root / sandbox_id_str
+        if bundle_dir.parent != bundle_root or bundle_dir == bundle_root:
+            raise _BadRequest(
+                f"sandbox bundle path escapes bundle root: {sandbox_id_str!r}"
+            )
+        if bundle_dir.is_symlink():
+            bundle_dir.unlink()
+        elif bundle_dir.is_dir():
             import shutil
+
             shutil.rmtree(bundle_dir, ignore_errors=True)
+        elif bundle_dir.exists():
+            bundle_dir.unlink()
         bundle_dir.mkdir(parents=True, exist_ok=True)
+        if prepared_state is not None:
+            prepared_state["bundle_path"] = bundle_dir
 
         # 1. Image export (creates cached rootfs tarball → directory)
         resolved_image = sandbox_image.resolve_image(
@@ -621,7 +698,15 @@ class _Routes:
         # 5. Let the runtime handle ZFS dataset creation + rootfs
         #    materialization (shared-clone or fresh copy).  This runs
         #    prepare_launch which may mount a ZFS dataset at bundle/rootfs.
-        rt.prepare_launch(rt.name, metadata)
+        try:
+            rt.prepare_launch(rt.name, metadata)
+        except ValueError as exc:
+            raise ImageCompatibilityError(
+                requested_image,
+                f"image {requested_image!r} failed rootfs preparation: {exc}",
+            ) from exc
+        if prepared_state is not None and metadata.get("zfs_dataset") is not None:
+            prepared_state["dataset"] = str(metadata["zfs_dataset"])
 
         # 6. Write config.json AFTER ZFS work is done (prepare_launch marks
         #    _crab_runtime_prepared=True, so the second call inside
@@ -703,7 +788,7 @@ class _Routes:
 
     def exec_sandbox(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         argv = list(body.get("argv") or [])
         if not argv:
             raise _BadRequest("exec requires non-empty argv")
@@ -781,7 +866,7 @@ class _Routes:
     def exec_sandbox_stream(self, body: dict[str, Any], *, sandbox_id: str, wfile: Any) -> None:
         """Streaming exec: writes chunked NDJSON to wfile."""
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         argv = list(body.get("argv") or [])
         if not argv:
             raise _BadRequest("exec requires non-empty argv")
@@ -816,6 +901,7 @@ class _Routes:
             _sandbox_activity.end_command(sandbox_id)
 
     def kill_sandbox(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
+        _parse_sandbox_id(sandbox_id)
         self._begin_lifecycle(sandbox_id, "kill")
         try:
             return self._kill_sandbox_unlocked(body, sandbox_id=sandbox_id)
@@ -826,7 +912,7 @@ class _Routes:
         self, body: dict[str, Any], *, sandbox_id: str
     ) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         # Fork/txn bookkeeping mirrors Sandbox.kill(): release an open txn
         # (discard staged observations, no restore), materialize chain-shared
         # bytes for live forks of this sandbox, and release its own chain
@@ -872,20 +958,21 @@ class _Routes:
 
     def register_upstream(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
+        sid = _parse_sandbox_id(sandbox_id)
         url = body.get("url")
         if not isinstance(url, str) or not url:
             raise _BadRequest("register_upstream requires url")
-        eng.register_upstream(SandboxId(sandbox_id), url)
+        eng.register_upstream(sid, url)
         return {"ok": True}
 
     def unregister_upstream(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        eng.unregister_upstream(SandboxId(sandbox_id))
+        eng.unregister_upstream(_parse_sandbox_id(sandbox_id))
         return {"ok": True}
 
     def allocate_network_lease(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         lease = eng.allocate_network_lease(sid)
         update_metadata = getattr(eng.runtime, "update_network_metadata", None)
         if callable(update_metadata):
@@ -912,7 +999,7 @@ class _Routes:
 
     def release_network_lease(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         state = None
         inspect_runtime = getattr(eng.runtime, "inspect_runtime", None)
         if callable(inspect_runtime):
@@ -948,44 +1035,46 @@ class _Routes:
         bundle/ZFS state in place so the sandbox can be restarted via
         restore or destroyed later with DELETE /sandboxes/{id}."""
         eng = self._daemon.require_engine()
+        sid = _parse_sandbox_id(sandbox_id)
         self._begin_lifecycle(sandbox_id, "stop")
         try:
-            eng.runtime.stop(SandboxId(sandbox_id))
+            eng.runtime.stop(sid)
             return {"ok": True, "sandbox_id": sandbox_id}
         finally:
             _sandbox_activity.end_lifecycle(sandbox_id)
 
     def pause_sandbox(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
+        sid = _parse_sandbox_id(sandbox_id)
         self._begin_lifecycle(sandbox_id, "pause")
         try:
-            eng.runtime.pause(SandboxId(sandbox_id))
+            eng.runtime.pause(sid)
             return {"ok": True, "sandbox_id": sandbox_id}
         finally:
             _sandbox_activity.end_lifecycle(sandbox_id)
 
     def resume_sandbox(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        eng.runtime.resume(SandboxId(sandbox_id))
+        eng.runtime.resume(_parse_sandbox_id(sandbox_id))
         return {"ok": True, "sandbox_id": sandbox_id}
 
     def start_sandbox(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
         """Re-launch a stopped sandbox from its existing bundle/filesystem
         (fresh process tree, same rootfs)."""
         eng = self._daemon.require_engine()
-        eng.runtime.start(SandboxId(sandbox_id))
+        eng.runtime.start(_parse_sandbox_id(sandbox_id))
         return {"ok": True, "sandbox_id": sandbox_id}
 
     def restart_sandbox(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        eng.runtime.restart(SandboxId(sandbox_id))
+        eng.runtime.restart(_parse_sandbox_id(sandbox_id))
         return {"ok": True, "sandbox_id": sandbox_id}
 
     # ----- checkpoints ----------------------------------------------------
 
     def list_checkpoints(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         try:
             checkpoint_ids = eng.system.storage.list_checkpoints(sid)
         except Exception as exc:
@@ -1044,9 +1133,14 @@ class _Routes:
         self, body: dict[str, Any], *, sandbox_id: str
     ) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         leave_running = bool(body.get("leave_running", True))
-        client_checkpoint_id = body.get("checkpoint_id")  # client pre-allocated id
+        client_checkpoint_id_raw = body.get("checkpoint_id")  # client pre-allocated id
+        client_checkpoint_id = (
+            None
+            if client_checkpoint_id_raw is None
+            else str(_parse_checkpoint_id(client_checkpoint_id_raw))
+        )
         mode_raw = body.get("mode")
         if mode_raw is not None and not isinstance(mode_raw, str):
             raise _BadRequest("checkpoint mode must be a string")
@@ -1083,6 +1177,18 @@ class _Routes:
         }
 
     def create_checkpoint(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
+        _parse_sandbox_id(sandbox_id)
+        if body.get("checkpoint_id") is not None:
+            _parse_checkpoint_id(body.get("checkpoint_id"))
+        mode_raw = body.get("mode")
+        if mode_raw is not None and not isinstance(mode_raw, str):
+            raise _BadRequest("checkpoint mode must be a string")
+        label_raw = body.get("label")
+        if label_raw is not None and not isinstance(label_raw, str):
+            raise _BadRequest("checkpoint label must be a string")
+        metadata_raw = body.get("metadata")
+        if metadata_raw is not None and not isinstance(metadata_raw, dict):
+            raise _BadRequest("checkpoint metadata must be an object")
         self._begin_lifecycle(sandbox_id, "checkpoint")
         try:
             return self._create_checkpoint_unlocked(body, sandbox_id=sandbox_id)
@@ -1099,21 +1205,22 @@ class _Routes:
         id, but the runtime is left running.
         """
         eng = self._daemon.require_engine()
+        sid = _parse_sandbox_id(sandbox_id)
+        requested_id_raw = body.get("checkpoint_id")
+        requested_id = (
+            None
+            if requested_id_raw is None
+            else _parse_checkpoint_id(requested_id_raw)
+        )
         self._begin_lifecycle(sandbox_id, "checkpoint_stop")
         try:
             checkpoint_body = dict(body)
             checkpoint_body["leave_running"] = True
-            requested_id_raw = checkpoint_body.get("checkpoint_id")
-            requested_id = (
-                None
-                if requested_id_raw is None
-                else CheckpointId(str(requested_id_raw))
-            )
             result = None
             storage = getattr(eng.system, "storage", None)
             if requested_id is not None and storage is not None:
                 try:
-                    storage.get_manifest(SandboxId(sandbox_id), requested_id)
+                    storage.get_manifest(sid, requested_id)
                 except (FileNotFoundError, KeyError):
                     pass
                 else:
@@ -1138,7 +1245,7 @@ class _Routes:
                 or not result.get("checkpoint_id")
             ):
                 return {**result, "stopped": False}
-            eng.runtime.stop(SandboxId(sandbox_id))
+            eng.runtime.stop(sid)
             return {**result, "ok": True, "stopped": True}
         finally:
             _sandbox_activity.end_lifecycle(sandbox_id)
@@ -1147,13 +1254,12 @@ class _Routes:
         self, body: dict[str, Any], *, sandbox_id: str, checkpoint_id: str
     ) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
+        cid = _parse_checkpoint_id(checkpoint_id)
         cascade = bool(body.get("cascade", False))
         try:
-            from ..ids import CheckpointId
-
             eng.system.storage.delete_checkpoint(
-                sid, CheckpointId(checkpoint_id), cascade=cascade
+                sid, cid, cascade=cascade
             )
         except KeyError as exc:
             raise _NotFound(f"checkpoint not found: {checkpoint_id}") from exc
@@ -1163,8 +1269,8 @@ class _Routes:
         self, body: dict[str, Any], *, sandbox_id: str, checkpoint_id: str
     ) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
-        from ..ids import CheckpointId
+        sid = _parse_sandbox_id(sandbox_id)
+        cid = _parse_checkpoint_id(checkpoint_id)
 
         mode_raw = body.get("mode")
         if mode_raw is not None and not isinstance(mode_raw, str):
@@ -1174,7 +1280,7 @@ class _Routes:
             restore_kwargs["mode"] = mode_raw
         try:
             result = eng.system.restore_once(
-                sid, CheckpointId(checkpoint_id), **restore_kwargs
+                sid, cid, **restore_kwargs
             )
         except Exception as exc:
             raise _BadRequest(f"restore failed: {exc}") from exc
@@ -1195,6 +1301,22 @@ class _Routes:
         }
 
     def fork_sandbox(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
+        _parse_sandbox_id(sandbox_id)
+        try:
+            count = int(body.get("count", 1))
+        except (TypeError, ValueError):
+            raise _BadRequest("fork count must be an integer") from None
+        if count < 1:
+            raise _BadRequest("fork count must be >= 1")
+        effects = body.get("effects")
+        if effects is not None and not isinstance(effects, str):
+            raise _BadRequest("fork effects must be a string")
+        checkpoint_raw = body.get("checkpoint_id")
+        if checkpoint_raw is not None:
+            _parse_checkpoint_id(checkpoint_raw)
+        mode_raw = body.get("mode")
+        if mode_raw is not None and not isinstance(mode_raw, str):
+            raise _BadRequest("fork mode must be a string")
         self._begin_lifecycle(sandbox_id, "fork")
         try:
             return self._fork_sandbox_unlocked(body, sandbox_id=sandbox_id)
@@ -1210,7 +1332,7 @@ class _Routes:
         registered in the daemon registry so /sandboxes lists them and
         shutdown tears them down."""
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         try:
             count = int(body.get("count", 1))
         except (TypeError, ValueError):
@@ -1224,7 +1346,11 @@ class _Routes:
         checkpoint_raw = body.get("checkpoint_id")
         if checkpoint_raw is not None and not isinstance(checkpoint_raw, str):
             raise _BadRequest("fork checkpoint_id must be a string")
-        checkpoint_id = None if checkpoint_raw is None else CheckpointId(checkpoint_raw)
+        checkpoint_id = (
+            None
+            if checkpoint_raw is None
+            else _parse_checkpoint_id(checkpoint_raw)
+        )
         mode_raw = body.get("mode")
         if mode_raw is not None and not isinstance(mode_raw, str):
             raise _BadRequest("fork mode must be a string")
@@ -1253,7 +1379,7 @@ class _Routes:
 
     def begin_txn(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         label_raw = body.get("label")
         label = None if label_raw is None else str(label_raw)
         isolation = str(body.get("isolation") or "snapshot")
@@ -1272,7 +1398,7 @@ class _Routes:
         self, body: dict[str, Any], *, sandbox_id: str, txn_id: str
     ) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         force = bool(body.get("force", False))
         commit_kwargs: dict[str, Any] = {"force": force}
         observations_raw = body.get("observations")
@@ -1307,7 +1433,7 @@ class _Routes:
         self, body: dict[str, Any], *, sandbox_id: str, txn_id: str
     ) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         try:
             abort_kwargs: dict[str, Any] = {}
             if body.get("force"):
@@ -1339,7 +1465,7 @@ class _Routes:
 
     def current_txn(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        description = eng.system.current_txn(SandboxId(sandbox_id))
+        description = eng.system.current_txn(_parse_sandbox_id(sandbox_id))
         return {
             "ok": True,
             "txn": None if description is None else _serialize_txn(description),
@@ -1353,10 +1479,11 @@ class _Routes:
         ``merge_error`` and the serialized report when one exists, so
         the SDK shim can rehydrate an identical ``MergeError``."""
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         fork_raw = body.get("fork_sandbox_id")
         if not fork_raw:
             raise _BadRequest("merge requires fork_sandbox_id")
+        fork_sid = _parse_sandbox_id(fork_raw, field="fork_sandbox_id")
         kwargs: dict[str, Any] = {"policy": str(body.get("policy") or "fail_fast")}
         observations_raw = body.get("observations")
         if observations_raw is not None:
@@ -1369,7 +1496,7 @@ class _Routes:
                 raise _BadRequest("ignore_prefixes must be a list of strings")
             kwargs["ignore_prefixes"] = tuple(prefixes_raw)
         try:
-            report = eng.system.merge_from_fork(sid, SandboxId(str(fork_raw)), **kwargs)
+            report = eng.system.merge_from_fork(sid, fork_sid, **kwargs)
         except MergeError as exc:
             raise _MergeConflict(
                 str(exc),
@@ -1384,16 +1511,20 @@ class _Routes:
         ``since`` the sandbox's fork point is resolved (C1 semantics).
         ``force=true`` skips the inspector gate optimization."""
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
-        from ..ids import CheckpointId
+        sid = _parse_sandbox_id(sandbox_id)
 
         since_raw = body.get("since")
+        since_id = (
+            None
+            if since_raw is None
+            else _parse_checkpoint_id(since_raw, field="since")
+        )
         force = bool(body.get("force", False))
         try:
-            if since_raw:
+            if since_id is not None:
                 result = eng.system.changeset_since(
                     sid,
-                    CheckpointId(str(since_raw)),
+                    since_id,
                     use_inspector_gate=not force,
                 )
             else:
@@ -1408,14 +1539,16 @@ class _Routes:
         """Adopt a fork's journal history into this sandbox's journal
         (C3). Summarizer hooks never cross the RPC boundary."""
         eng = self._daemon.require_engine()
+        sid = _parse_sandbox_id(sandbox_id)
         fork_raw = body.get("fork_sandbox_id")
         if not fork_raw:
             raise _BadRequest("consolidate requires fork_sandbox_id")
+        fork_sid = _parse_sandbox_id(fork_raw, field="fork_sandbox_id")
         policy = str(body.get("policy") or "append")
         try:
             report = eng.system.consolidate_observations(
-                SandboxId(sandbox_id),
-                SandboxId(str(fork_raw)),
+                sid,
+                fork_sid,
                 policy=policy,
                 reason=str(body.get("reason") or "manual"),
             )
@@ -1428,13 +1561,14 @@ class _Routes:
         records). env values ride verbatim — same trust domain as the
         daemon socket."""
         eng = self._daemon.require_engine()
+        sid = _parse_sandbox_id(sandbox_id)
         journal = getattr(eng.system, "journal", None)
         if journal is None:
             raise _BadRequest("action journal is not enabled on this daemon")
         kind_raw = body.get("kind")
         since_raw = body.get("since_seq")
         records = journal.entries(
-            SandboxId(sandbox_id),
+            sid,
             kind=None if not kind_raw else str(kind_raw),
             since_seq=None if since_raw is None else int(since_raw),
         )
@@ -1447,11 +1581,12 @@ class _Routes:
         """Effect ledger view (D1): recorded egress flows, optionally
         scoped to one transaction."""
         eng = self._daemon.require_engine()
+        sid = _parse_sandbox_id(sandbox_id)
         txn_raw = body.get("txn_id")
         since_raw = body.get("since_seq")
         try:
             ledger = eng.system.egress_ledger(
-                SandboxId(sandbox_id),
+                sid,
                 txn_id=None if not txn_raw else str(txn_raw),
                 since_seq=None if since_raw is None else int(since_raw),
             )
@@ -1467,7 +1602,7 @@ class _Routes:
         fork whose reads are being re-run)."""
         eng = self._daemon.require_engine()
         mode = str(body.get("mode") or "begin")
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         if mode == "end":
             report = eng.system.end_egress_replay(sid)
             return {
@@ -1494,9 +1629,11 @@ class _Routes:
         on the source, or (PR-C4.2) promote the fork wholesale.
         Refusals surface as 409 error_type=process_merge_conflict."""
         eng = self._daemon.require_engine()
+        sid = _parse_sandbox_id(sandbox_id)
         fork_raw = body.get("fork_sandbox_id")
         if not fork_raw:
             raise _BadRequest("merge-processes requires fork_sandbox_id")
+        fork_sid = _parse_sandbox_id(fork_raw, field="fork_sandbox_id")
         kwargs: dict[str, Any] = {
             "strategy": str(body.get("strategy") or "auto"),
             "stop_on_deviation": bool(body.get("stop_on_deviation", False)),
@@ -1514,7 +1651,7 @@ class _Routes:
             kwargs["replay_effects"] = str(body["replay_effects"])
         try:
             report = eng.system.merge_processes(
-                SandboxId(sandbox_id), SandboxId(str(fork_raw)), **kwargs
+                sid, fork_sid, **kwargs
             )
         except ProcessMergeConflict as exc:
             raise _TxnConflict("process_merge_conflict", str(exc)) from exc
@@ -1526,7 +1663,7 @@ class _Routes:
         self, body: dict[str, Any], *, sandbox_id: str
     ) -> dict[str, Any]:
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         runtime = eng.runtime
         if not hasattr(runtime, "update_host_inspector_filters"):
             return {"ok": True, "applied": False}
@@ -1569,7 +1706,7 @@ class _Routes:
         retry once. Only if the runtime itself doesn't know the sandbox
         do we return 404."""
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
         try:
             snapshot = eng.system.inspector.inspect(sid)
         except KeyError:
@@ -1604,7 +1741,19 @@ class _Routes:
         GET /sandboxes/{id}/jobs/{job_id} for completion.
         """
         eng = self._daemon.require_engine()
-        sid = SandboxId(sandbox_id)
+        sid = _parse_sandbox_id(sandbox_id)
+        client_ckpt_id_raw = body.get("checkpoint_id")
+        validated_client_ckpt_id = (
+            None
+            if client_ckpt_id_raw is None
+            else str(_parse_checkpoint_id(client_ckpt_id_raw))
+        )
+        changeset_since_raw = body.get("changeset_since")
+        validated_changeset_since = (
+            None
+            if changeset_since_raw is None
+            else _parse_checkpoint_id(changeset_since_raw, field="changeset_since")
+        )
 
         # --- 0. checkpoint backpressure ---
         # If a previous background checkpoint for this sandbox is still
@@ -1694,16 +1843,15 @@ class _Routes:
             if do_checkpoint or do_changeset:
                 # Determine the job_id: use client-supplied checkpoint_id or
                 # generate one.
-                client_ckpt_id = body.get("checkpoint_id")
                 job_id = (
-                    str(client_ckpt_id)
-                    if client_ckpt_id
+                    validated_client_ckpt_id
+                    if validated_client_ckpt_id is not None
                     else f"job-{threading.current_thread().ident}"
                 )
                 if do_checkpoint:
                     job_id = (
-                        str(client_ckpt_id)
-                        if client_ckpt_id
+                        validated_client_ckpt_id
+                        if validated_client_ckpt_id is not None
                         else f"ckpt-daemon-{id(eng)}-{_time.time_ns()}"
                     )
 
@@ -1715,9 +1863,6 @@ class _Routes:
                     response["checkpoint_id"] = job_id  # provisional
                 if do_changeset:
                     response["changeset_status"] = "pending"
-
-                # Capture closure vars for the background thread.
-                changeset_since_raw = body.get("changeset_since")
 
                 # Reserve both gates before releasing the active command slot.
                 ckpt_event = _ckpt_backpressure.begin(sandbox_id)
@@ -1776,13 +1921,11 @@ class _Routes:
 
                         # 3b. changeset
                         if do_changeset:
-                            from ..ids import CheckpointId
-
                             try:
-                                if changeset_since_raw:
+                                if validated_changeset_since is not None:
                                     cs_result = eng.system.changeset_since(
                                         sid,
-                                        CheckpointId(str(changeset_since_raw)),
+                                        validated_changeset_since,
                                         use_inspector_gate=False,
                                     )
                                 else:
@@ -1820,6 +1963,8 @@ class _Routes:
 
     def get_job(self, body: dict[str, Any], *, sandbox_id: str, job_id: str) -> dict[str, Any]:
         """Poll a background job's status (checkpoint + changeset)."""
+        _parse_sandbox_id(sandbox_id)
+        _parse_job_id(job_id)
         entry = _job_store.get(job_id)
         if entry is None:
             raise _BadRequest(f"unknown job_id: {job_id}")
@@ -2070,6 +2215,7 @@ def _build_handler(daemon: "DaemonServer"):
                 if fn is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
                     return
+                _validate_path_ids(variables)
                 body = self._read_body()
                 # Stream fork: if this is exec + stream=1, use streaming handler
                 if getattr(fn, "__func__", None) is _Routes.exec_sandbox and "stream=1" in query_string:

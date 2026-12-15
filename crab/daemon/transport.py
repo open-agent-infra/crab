@@ -35,6 +35,28 @@ DEFAULT_SOCKET_PERMS = 0o600
 """Permissions applied to the daemon socket. Matches dockerd's default:
 the local user is sole authority."""
 
+FORBIDDEN_CLIENT_LAUNCH_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "bundle_path",
+        "rootfs_path",
+        "zfs_dataset",
+        "rootfs_copy_paths",
+        "rootfs_post_clone_copy_paths",
+        "rootfs_init_dirs",
+        "work_dir_host_path",
+        "network_namespace_path",
+        "shared_rootfs_key",
+        "shared_rootfs_persist",
+        "_crab_rootfs_post_clone_copy_paths",
+        "_crab_runtime_prepared",
+        "_crab_runtime_reuse_existing_rootfs",
+        "_daemon_init_ignore_process_rules",
+    }
+)
+"""Host-side path and internal runtime metadata directives that remote clients
+must never supply on launch boundaries (gateway/daemon). Server-side bundle
+preparation derives these exclusively from validated server state."""
+
 
 def default_socket_path() -> Path:
     """Return the conventional daemon socket path for this user.

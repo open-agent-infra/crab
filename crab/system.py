@@ -3362,7 +3362,14 @@ class CrabSystem:
         terminal = {"flushed", "flush_failed", "dropped", "lost"}
         appended = 0
         for raw_id in journal.known_sandbox_ids():
-            sandbox_id = SandboxId(raw_id)
+            try:
+                sandbox_id = SandboxId(raw_id)
+            except ValueError:
+                logger.warning(
+                    "Skipping journal with invalid sandbox_id %r during lost-effect backfill",
+                    raw_id,
+                )
+                continue
             try:
                 rows = journal.entries(sandbox_id, kind="egress")
             except Exception:

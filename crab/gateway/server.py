@@ -49,11 +49,12 @@ from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 
 from ..daemon.transport import (
+    FORBIDDEN_CLIENT_LAUNCH_METADATA_KEYS,
     DaemonClient,
     DaemonRequestError,
     serve_unix_socket,
 )
-from ..ids import CheckpointId
+from ..ids import CheckpointId, JobId, SandboxId
 from ..resources import validate_claim
 from .ports import PortManager
 from .preview import PreviewConfig, PreviewServer, sanitize_next_path
@@ -398,6 +399,44 @@ def _extract_daemon_sandbox_view(
 # ---------------------------------------------------------------------------
 
 
+def _parse_sandbox_id(value: object, *, field: str = "sandbox_id") -> SandboxId:
+    if not isinstance(value, str):
+        raise _BadRequest(f"{field} must be a string")
+    try:
+        return SandboxId(value)
+    except ValueError as exc:
+        raise _BadRequest(str(exc)) from exc
+
+
+def _parse_checkpoint_id(value: object, *, field: str = "checkpoint_id") -> CheckpointId:
+    if not isinstance(value, str):
+        raise _BadRequest(f"{field} must be a string")
+    try:
+        return CheckpointId(value)
+    except ValueError as exc:
+        raise _BadRequest(str(exc)) from exc
+
+
+def _parse_job_id(value: object, *, field: str = "job_id") -> JobId:
+    if not isinstance(value, str):
+        raise _BadRequest(f"{field} must be a string")
+    try:
+        return JobId(value)
+    except ValueError as exc:
+        raise _BadRequest(str(exc)) from exc
+
+
+def _validate_path_ids(variables: dict[str, str] | None) -> None:
+    if not variables:
+        return
+    if "sandbox_id" in variables:
+        _parse_sandbox_id(variables["sandbox_id"])
+    if "checkpoint_id" in variables:
+        _parse_checkpoint_id(variables["checkpoint_id"])
+    if "job_id" in variables:
+        _parse_job_id(variables["job_id"])
+
+
 class _GatewayRoutes:
     """Handlers for the `/v1` facade. Uniform signature
     `fn(tenant_id, body, *, path, **variables)`; open routes receive
@@ -447,7 +486,20 @@ class _GatewayRoutes:
         assert tenant_id is not None
         name_raw = body.get("name")
         name = name_raw if isinstance(name_raw, str) else None
-        metadata = dict(body.get("metadata") or {})
+        raw_metadata = body.get("metadata")
+        if raw_metadata is not None and not isinstance(raw_metadata, dict):
+            raise _BadRequest("metadata must be a JSON object")
+        metadata = dict(raw_metadata or {})
+        forbidden = sorted(FORBIDDEN_CLIENT_LAUNCH_METADATA_KEYS.intersection(metadata))
+        if forbidden:
+            raise _BadRequest(
+                "client launch metadata must not specify internal runtime keys: "
+                + ", ".join(forbidden)
+            )
+        if "sandbox_id" in metadata and metadata["sandbox_id"] is not None:
+            metadata["sandbox_id"] = str(
+                _parse_sandbox_id(metadata["sandbox_id"], field="metadata.sandbox_id")
+            )
         # S3: the SDK ships the normalized resources claim in the launch
         # metadata; re-validate at the trust boundary (malformed -> 400).
         try:
@@ -547,6 +599,9 @@ class _GatewayRoutes:
         self, tenant_id: str | None, body: dict[str, Any], *, sandbox_id: str, **_: Any
     ) -> dict[str, Any]:
         assert tenant_id is not None
+        _parse_sandbox_id(sandbox_id)
+        if body.get("checkpoint_id") is not None:
+            _parse_checkpoint_id(body.get("checkpoint_id"))
         source_row = self._gateway.require_owned(tenant_id, sandbox_id)
         with self._gateway._activity_gate.activity(sandbox_id):
             # Fork is source activity. Touch before the long daemon call so a
@@ -1170,6 +1225,24 @@ def _make_passthrough(gateway: "GatewayServer", method: str, timeout: float, sub
         tenant_id: str | None, body: dict[str, Any], *, path: str, sandbox_id: str, **_: Any
     ) -> dict[str, Any]:
         assert tenant_id is not None
+        _parse_sandbox_id(sandbox_id)
+        if method == "POST" and isinstance(body, dict):
+            if subpath in {"/checkpoints", "/checkpoint-stop", "/action"}:
+                if body.get("checkpoint_id") is not None:
+                    _parse_checkpoint_id(body.get("checkpoint_id"))
+            if subpath == "/action":
+                cs_since = body.get("changeset_since")
+                if cs_since is not None:
+                    _parse_checkpoint_id(cs_since, field="changeset_since")
+            if subpath == "/changeset":
+                since_val = body.get("since")
+                if since_val is not None:
+                    _parse_checkpoint_id(since_val, field="since")
+            if subpath in {"/merge", "/observations/consolidate", "/processes/merge"}:
+                if body.get("fork_sandbox_id") is not None:
+                    _parse_sandbox_id(
+                        body.get("fork_sandbox_id"), field="fork_sandbox_id"
+                    )
         gateway.require_owned(tenant_id, sandbox_id)
         # POST and DELETE both forward their body verbatim (the daemon's
         # checkpoint DELETE accepts a `{"cascade": true}` body).
@@ -1370,6 +1443,7 @@ def _build_handler(gateway: "GatewayServer"):
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
                     return
                 tenant_id = self._authenticate() if requires_auth else None
+                _validate_path_ids(variables)
                 body = self._read_body()
                 # Streaming exec fork: if exec route + stream=1, relay chunked
                 if (
@@ -1607,11 +1681,12 @@ class _AdminRoutes:
             raise _NotFound(f"unknown tenant: {tenant_ref}")
         tenant_id = tenant["id"]
 
+        validated_sids = [
+            str(_parse_sandbox_id(sid, field="sandbox_ids")) for sid in sandbox_ids
+        ]
         adopted = []
         skipped = []
-        for sid in sandbox_ids:
-            if not isinstance(sid, str) or not sid:
-                continue
+        for sid in validated_sids:
             ok = self._gateway.registry.adopt_sandbox(tenant_id, sid, resources)
             if ok:
                 adopted.append(sid)

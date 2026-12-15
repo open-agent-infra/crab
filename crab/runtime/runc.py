@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import logging
@@ -369,10 +370,52 @@ def _copy_tree_confined(
     shutil.copystat(source_dir, dest_dir, follow_symlinks=False)
 
 
-def _lookup_unix_id(path: Path, name: str, *, field_index: int) -> int | None:
+def _read_regular_file_nofollow(path: Path, *, directive: str) -> str | None:
+    """Read a regular UTF-8 file strictly without following symlinks."""
     try:
-        content = path.read_text(encoding="utf-8")
+        st = os.lstat(path)
     except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"{directive} path must not be a symlink: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{directive} path must be a regular file: {path}")
+    flags = (
+        os.O_RDONLY
+        | os.O_NOFOLLOW
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"{directive} path must not be a symlink: {path}") from exc
+        raise
+    try:
+        fd_st = os.fstat(fd)
+        if fd_st.st_ino != st.st_ino or fd_st.st_dev != st.st_dev:
+            raise ValueError(f"{directive} path changed during open: {path}")
+        if not stat.S_ISREG(fd_st.st_mode):
+            raise ValueError(f"{directive} path must be a regular file: {path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        return handle.read()
+
+
+def _lookup_unix_id(
+    path: Path,
+    name: str,
+    *,
+    field_index: int,
+    directive: str = "postfix passwd lookup",
+) -> int | None:
+    content = _read_regular_file_nofollow(path, directive=directive)
+    if content is None:
         return None
     for line in content.splitlines():
         if not line or line.startswith("#"):
@@ -387,47 +430,160 @@ def _lookup_unix_id(path: Path, name: str, *, field_index: int) -> int | None:
     return None
 
 
+def _chown_chmod_nofollow(
+    path: Path,
+    uid: int,
+    gid: int,
+    mode: int,
+    *,
+    require_dir: bool = True,
+) -> None:
+    """Pin ``path`` to an open fd without following symlinks, then fchown/fchmod."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"postfix permission repair path must not be a symlink: {path}")
+    if require_dir:
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"postfix permission repair path must be a directory: {path}")
+    elif not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+        raise ValueError(
+            f"postfix permission repair path must be a regular file or directory: {path}"
+        )
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    if require_dir:
+        flags |= getattr(os, "O_DIRECTORY", 0)
+    else:
+        flags |= getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(
+                f"postfix permission repair path must not be a symlink: {path}"
+            ) from exc
+        if require_dir and exc.errno == errno.ENOTDIR:
+            raise ValueError(
+                f"postfix permission repair path must be a directory: {path}"
+            ) from exc
+        raise
+    try:
+        fd_st = os.fstat(fd)
+        if fd_st.st_ino != st.st_ino or fd_st.st_dev != st.st_dev:
+            raise ValueError(
+                f"postfix permission repair path changed during open: {path}"
+            )
+        if require_dir:
+            if not stat.S_ISDIR(fd_st.st_mode):
+                raise ValueError(
+                    f"postfix permission repair path must be a directory: {path}"
+                )
+        elif not (stat.S_ISREG(fd_st.st_mode) or stat.S_ISDIR(fd_st.st_mode)):
+            raise ValueError(
+                f"postfix permission repair path must be a regular file or directory: {path}"
+            )
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
 def _repair_postfix_rootfs_permissions(rootfs_path: Path) -> None:
-    spool_root = rootfs_path / "var" / "spool" / "postfix"
-    if not spool_root.is_dir():
+    spool_root = _resolve_confined_rootfs_path(
+        rootfs_path,
+        "var/spool/postfix",
+        directive="postfix permission repair",
+    )
+    try:
+        spool_st = os.lstat(spool_root)
+    except FileNotFoundError:
         return
-    postfix_uid = _lookup_unix_id(rootfs_path / "etc" / "passwd", "postfix", field_index=2)
-    postfix_gid = _lookup_unix_id(rootfs_path / "etc" / "group", "postfix", field_index=2)
-    postdrop_gid = _lookup_unix_id(rootfs_path / "etc" / "group", "postdrop", field_index=2)
+    if stat.S_ISLNK(spool_st.st_mode):
+        raise ValueError(
+            f"postfix permission repair path must not be a symlink: {spool_root}"
+        )
+    if not stat.S_ISDIR(spool_st.st_mode):
+        return
+
+    passwd_path = _resolve_confined_rootfs_path(
+        rootfs_path,
+        "etc/passwd",
+        directive="postfix passwd lookup",
+    )
+    group_path = _resolve_confined_rootfs_path(
+        rootfs_path,
+        "etc/group",
+        directive="postfix group lookup",
+    )
+    postfix_uid = _lookup_unix_id(
+        passwd_path,
+        "postfix",
+        field_index=2,
+        directive="postfix passwd lookup",
+    )
+    postfix_gid = _lookup_unix_id(
+        group_path,
+        "postfix",
+        field_index=2,
+        directive="postfix group lookup",
+    )
+    postdrop_gid = _lookup_unix_id(
+        group_path,
+        "postdrop",
+        field_index=2,
+        directive="postfix group lookup",
+    )
     if postfix_uid is None or postfix_gid is None or postdrop_gid is None:
         return
 
-    os.chown(spool_root, 0, 0)
-    os.chmod(spool_root, 0o755)
-
+    # Resolve and confine every target path before mutating any ownership or mode
+    # so an escaping image symlink anywhere in the Postfix tree fails closed.
+    repair_plan: list[tuple[Path, int, int, int, bool, bool]] = [
+        (spool_root, 0, 0, 0o755, True, False),
+    ]
     for name in _POSTFIX_QUEUE_DIRS:
-        path = spool_root / name
-        if not path.exists():
-            continue
-        os.chown(path, postfix_uid, postfix_gid)
-        os.chmod(path, 0o700)
+        target = _resolve_confined_rootfs_path(
+            rootfs_path,
+            f"var/spool/postfix/{name}",
+            directive="postfix permission repair",
+        )
+        repair_plan.append((target, postfix_uid, postfix_gid, 0o700, True, True))
 
     for name, mode in _POSTFIX_POSTDROP_DIRS.items():
-        path = spool_root / name
-        if not path.exists():
-            continue
-        os.chown(path, postfix_uid, postdrop_gid)
-        os.chmod(path, mode)
+        target = _resolve_confined_rootfs_path(
+            rootfs_path,
+            f"var/spool/postfix/{name}",
+            directive="postfix permission repair",
+        )
+        repair_plan.append((target, postfix_uid, postdrop_gid, mode, True, True))
 
-    pid_dir = spool_root / "pid"
-    if pid_dir.exists():
-        os.chown(pid_dir, 0, 0)
-        os.chmod(pid_dir, 0o755)
+    pid_dir = _resolve_confined_rootfs_path(
+        rootfs_path,
+        "var/spool/postfix/pid",
+        directive="postfix permission repair",
+    )
+    repair_plan.append((pid_dir, 0, 0, 0o755, True, True))
 
-    restart_marker = spool_root / "restart"
-    if restart_marker.exists():
-        os.chown(restart_marker, 0, 0)
-        os.chmod(restart_marker, 0o644)
+    restart_marker = _resolve_confined_rootfs_path(
+        rootfs_path,
+        "var/spool/postfix/restart",
+        directive="postfix permission repair",
+    )
+    repair_plan.append((restart_marker, 0, 0, 0o644, False, True))
 
-    var_lib_postfix = rootfs_path / "var" / "lib" / "postfix"
-    if var_lib_postfix.exists():
-        os.chown(var_lib_postfix, postfix_uid, postdrop_gid)
-        os.chmod(var_lib_postfix, 0o755)
+    var_lib_postfix = _resolve_confined_rootfs_path(
+        rootfs_path,
+        "var/lib/postfix",
+        directive="postfix permission repair",
+    )
+    repair_plan.append((var_lib_postfix, postfix_uid, postdrop_gid, 0o755, True, True))
+
+    for target, uid, gid, mode, require_dir, optional in repair_plan:
+        try:
+            _chown_chmod_nofollow(target, uid, gid, mode, require_dir=require_dir)
+        except FileNotFoundError:
+            if not optional:
+                raise
 
 
 @dataclass(frozen=True)
@@ -659,6 +815,43 @@ class RuncRuntime(Runtime):
             supports_lazy_restore=True,
         )
 
+    def _validate_bundle_path(
+        self,
+        bundle_path: Path,
+        *,
+        allow_symlink: bool = False,
+    ) -> Path:
+        """Ensure ``bundle_path`` stays strictly inside ``self._paths.bundle_root``.
+
+        Refuses filesystem roots, ``bundle_root`` itself, paths resolving outside
+        ``bundle_root``, and (unless ``allow_symlink=True``) symlink leaf paths.
+        """
+        bundle_root = self._paths.bundle_root.resolve()
+        if bundle_path.is_symlink():
+            if not allow_symlink:
+                raise ValueError(
+                    f"bundle path must not be a symlink: {bundle_path}"
+                )
+            symlink_parent = bundle_path.parent.resolve()
+            if (
+                symlink_parent != bundle_root
+                and not symlink_parent.is_relative_to(bundle_root)
+            ):
+                raise ValueError(
+                    f"refusing bundle path outside bundle_root {bundle_root}: {bundle_path}"
+                )
+            return bundle_path
+        canonical_bundle = bundle_path.resolve()
+        if (
+            canonical_bundle == Path(canonical_bundle.anchor)
+            or canonical_bundle == bundle_root
+            or not canonical_bundle.is_relative_to(bundle_root)
+        ):
+            raise ValueError(
+                f"refusing bundle path outside bundle_root {bundle_root}: {bundle_path}"
+            )
+        return canonical_bundle
+
     def _resolve_launch_request(
         self,
         runtime_name: str,
@@ -666,9 +859,23 @@ class RuncRuntime(Runtime):
     ) -> tuple[SandboxId, dict[str, object], Path, Path, str]:
         if runtime_name != self.name:
             raise ValueError(f"unsupported runtime for real runtime: {runtime_name}")
-        sandbox_id = SandboxId(str((metadata or {}).get("sandbox_id", SandboxId.new())))
         md = dict(metadata or {})
-        bundle_path = Path(str(md["bundle_path"])) if "bundle_path" in md else self._paths.bundle_root / str(sandbox_id)
+        raw_sid = md.get("sandbox_id")
+        if raw_sid is None:
+            sandbox_id = SandboxId.new()
+        elif isinstance(raw_sid, SandboxId):
+            sandbox_id = SandboxId(raw_sid.value)
+        elif isinstance(raw_sid, str):
+            sandbox_id = SandboxId(raw_sid)
+        else:
+            raise ValueError("sandbox_id must be a string")
+        md["sandbox_id"] = str(sandbox_id)
+        raw_bundle = (
+            Path(str(md["bundle_path"]))
+            if "bundle_path" in md
+            else self._paths.bundle_root / str(sandbox_id)
+        )
+        bundle_path = self._validate_bundle_path(raw_bundle, allow_symlink=False)
         rootfs_path = bundle_path / "rootfs"
         dataset = str(md.get("zfs_dataset", self._fs.default_dataset_name(sandbox_id)))
         return sandbox_id, md, bundle_path, rootfs_path, dataset
@@ -933,6 +1140,8 @@ class RuncRuntime(Runtime):
 
     def prepare_launch(self, runtime_name: str, metadata: dict[str, object] | None = None) -> SandboxId:
         sandbox_id, md, bundle_path, rootfs_path, dataset = self._resolve_launch_request(runtime_name, metadata)
+        if metadata is not None and metadata.get("sandbox_id") is None:
+            metadata["sandbox_id"] = str(sandbox_id)
         shared_rootfs_key = str(md.get(_SHARED_ROOTFS_KEY_METADATA_KEY, "")).strip()
         if shared_rootfs_key:
             from integrations.sandboxes.runtime.baseline import version_shared_rootfs_key
@@ -1050,10 +1259,13 @@ class RuncRuntime(Runtime):
 
     def launch(self, runtime_name: str, metadata: dict[str, object] | None = None) -> SandboxId:
         sandbox_id, md, bundle_path, rootfs_path, dataset = self._resolve_launch_request(runtime_name, metadata)
+        working_metadata: dict[str, object] = metadata if metadata is not None else md
+        if working_metadata.get("sandbox_id") is None:
+            working_metadata["sandbox_id"] = str(sandbox_id)
         try:
-            self.prepare_launch(runtime_name, metadata)
+            self.prepare_launch(runtime_name, working_metadata)
             sandbox_id, md, bundle_path, rootfs_path, dataset = self._resolve_launch_request(
-                runtime_name, metadata
+                runtime_name, working_metadata
             )
             description_metadata = {
                 key: value
@@ -1152,6 +1364,7 @@ class RuncRuntime(Runtime):
     ) -> tuple[str, ...]:
         """Best-effort, complete cleanup for a failed create transaction."""
 
+        sandbox_id = SandboxId(str(sandbox_id))
         errors: list[str] = []
         resolved_bundle = bundle_path or self.bundle_path_for(sandbox_id)
         try:
@@ -1180,8 +1393,15 @@ class RuncRuntime(Runtime):
             except Exception as exc:
                 errors.append(f"host inspector registration: {exc}")
         try:
-            if resolved_bundle.exists():
-                shutil.rmtree(resolved_bundle)
+            validated_bundle = self._validate_bundle_path(
+                resolved_bundle, allow_symlink=True
+            )
+            if validated_bundle.is_symlink():
+                validated_bundle.unlink()
+            elif validated_bundle.is_dir():
+                shutil.rmtree(validated_bundle)
+            elif validated_bundle.exists():
+                validated_bundle.unlink()
         except Exception as exc:
             errors.append(f"bundle {resolved_bundle}: {exc}")
         return tuple(errors)

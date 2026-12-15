@@ -669,7 +669,9 @@ class _GatewayRoutes:
         # allocating any host resource. Host-network sandboxes share the
         # gateway host's address space and therefore have no safe per-sandbox
         # forwarding target.
-        state, snap_epoch, _ = self._gateway._begin_ingress_observer(sandbox_id)
+        state, snap_epoch, _ = self._gateway._begin_ingress_observer(
+            sandbox_id, exposer=True
+        )
         need_resync = False
         result: dict[str, Any] | None = None
         try:
@@ -777,7 +779,7 @@ class _GatewayRoutes:
                             "url": self._gateway.public_port_url(host_port, request_host),
                         }
         finally:
-            self._gateway._end_ingress_observer(sandbox_id, state)
+            self._gateway._end_ingress_observer(sandbox_id, state, exposer=True)
         if need_resync:
             self._gateway._best_effort_sync_sandbox_ingress(sandbox_id)
             assert result is not None
@@ -927,7 +929,9 @@ class _GatewayRoutes:
         access = self._parse_access(body.get("access"), preview=preview)
         preserve_host = self._parse_preserve_host(body.get("preserve_host"), default=False)
 
-        state, snap_epoch, _ = self._gateway._begin_ingress_observer(sandbox_id)
+        state, snap_epoch, _ = self._gateway._begin_ingress_observer(
+            sandbox_id, exposer=True
+        )
         need_resync = False
         try:
             raw = self._gateway.proxy(
@@ -974,7 +978,7 @@ class _GatewayRoutes:
                         )
                     need_resync = True
         finally:
-            self._gateway._end_ingress_observer(sandbox_id, state)
+            self._gateway._end_ingress_observer(sandbox_id, state, exposer=True)
         if need_resync:
             synced_status, _ = self._gateway._best_effort_sync_sandbox_ingress(sandbox_id)
             active_row = self._gateway.registry.resolve_preview_endpoint(
@@ -1900,6 +1904,7 @@ class _IngressFenceState:
     lock: threading.Lock = field(default_factory=threading.Lock)
     active_fences: int = 0
     active_observers: int = 0
+    active_exposers: int = 0
     epoch: int = 0
     pending_resync: bool = False
     pending_promotion_source: str | None = None
@@ -1998,25 +2003,30 @@ class GatewayServer:
         return state
 
     def _begin_ingress_observer(
-        self, sandbox_id: str
+        self, sandbox_id: str, *, exposer: bool = False
     ) -> tuple[_IngressFenceState, int, bool]:
         """Pin ``sandbox_id``'s fence state for the duration of a daemon snapshot
         and return ``(state, snapshot_epoch, currently_fenced)``."""
         with self._ingress_fence_lock:
             state = self._get_or_create_ingress_state_locked(sandbox_id)
             state.active_observers += 1
+            if exposer:
+                state.active_exposers += 1
             return state, state.epoch, state.active_fences > 0
 
     def _end_ingress_observer(
-        self, sandbox_id: str, state: _IngressFenceState
+        self, sandbox_id: str, state: _IngressFenceState, *, exposer: bool = False
     ) -> None:
         """Release an observer pin and prune state once unused and unexposed."""
         has_ingress = False
         with self._ingress_fence_lock:
             state.active_observers = max(0, state.active_observers - 1)
+            if exposer:
+                state.active_exposers = max(0, state.active_exposers - 1)
             can_check_prune = (
                 state.active_fences == 0
                 and state.active_observers == 0
+                and state.active_exposers == 0
                 and not state.pending_resync
                 and not state.deferred_sync_running
                 and self._ingress_states.get(sandbox_id) is state
@@ -2032,6 +2042,7 @@ class GatewayServer:
                         self._ingress_states.get(sandbox_id) is state
                         and state.active_fences == 0
                         and state.active_observers == 0
+                        and state.active_exposers == 0
                         and not state.pending_resync
                         and not state.deferred_sync_running
                     ):
@@ -2143,16 +2154,21 @@ class GatewayServer:
         should_sync = False
         try:
             with state.lock:
+                has_ingress: bool | None
                 try:
                     has_ingress = self.registry.has_ingress(sandbox_id)
                 except (RuntimeError, sqlite3.ProgrammingError):
                     has_ingress = False
+                except sqlite3.Error:
+                    # Transient SQLite error: still decrement active_fences so
+                    # ingress is never wedged permanently.
+                    has_ingress = None
                 with self._ingress_fence_lock:
                     if promotion_source is not None and (
-                        has_ingress or state.active_observers > 1
+                        has_ingress is not False or state.active_exposers > 0
                     ):
                         state.pending_promotion_source = promotion_source
-                        if has_ingress:
+                        if has_ingress is not False:
                             state.pending_resync = True
                     elif resync:
                         state.pending_resync = True
@@ -2160,10 +2176,10 @@ class GatewayServer:
                     state.epoch = self._ingress_fence_seq
                     state.active_fences = max(0, state.active_fences - 1)
                     if state.active_fences == 0:
-                        should_sync = state.pending_resync and has_ingress
-                        if not has_ingress:
+                        should_sync = state.pending_resync and (has_ingress is not False)
+                        if has_ingress is False:
                             state.pending_resync = False
-                            if state.active_observers <= 1:
+                            if state.active_exposers == 0:
                                 state.pending_promotion_source = None
                         elif should_sync:
                             state.pending_resync = False
@@ -2268,7 +2284,7 @@ class GatewayServer:
                 for _ in range(8):
                     if not self.registry.has_ingress(sandbox_id):
                         with self._ingress_fence_lock:
-                            if state.active_observers <= 1:
+                            if state.active_exposers == 0:
                                 state.pending_promotion_source = None
                         return None, None
                     with self._ingress_fence_lock:
@@ -2295,7 +2311,7 @@ class GatewayServer:
                                 continue
                             self._release_sandbox_ingress_locked(sandbox_id)
                             with self._ingress_fence_lock:
-                                if state.active_observers <= 1:
+                                if state.active_exposers == 0:
                                     state.pending_promotion_source = None
                             self._bump_ingress_epoch_locked(state)
                         return None, None
@@ -2314,7 +2330,7 @@ class GatewayServer:
                                     continue
                                 self._release_sandbox_ingress_locked(sandbox_id)
                                 with self._ingress_fence_lock:
-                                    if state.active_observers <= 1:
+                                    if state.active_exposers == 0:
                                         state.pending_promotion_source = None
                                 self._bump_ingress_epoch_locked(state)
                             return None, None
@@ -2336,7 +2352,7 @@ class GatewayServer:
                                 continue
                             self._release_sandbox_ingress_locked(sandbox_id)
                             with self._ingress_fence_lock:
-                                if state.active_observers <= 1:
+                                if state.active_exposers == 0:
                                     state.pending_promotion_source = None
                             self._bump_ingress_epoch_locked(state)
                         return status, None
@@ -2383,7 +2399,7 @@ class GatewayServer:
                             with self._ingress_fence_lock:
                                 if (
                                     state.pending_promotion_source == promo_source
-                                    and state.active_observers <= 1
+                                    and state.active_exposers == 0
                                 ):
                                     state.pending_promotion_source = None
                             self._bump_ingress_epoch_locked(state)
@@ -2413,7 +2429,7 @@ class GatewayServer:
                                 promo_source is not None
                                 and source_ip is not None
                                 and state.pending_promotion_source == promo_source
-                                and state.active_observers <= 1
+                                and state.active_exposers == 0
                             ):
                                 state.pending_promotion_source = None
                         self._bump_ingress_epoch_locked(state)
@@ -2482,15 +2498,11 @@ class GatewayServer:
                     raw_fork = txn_obj.get("fork_sandbox_id")
                     if isinstance(raw_fork, str) and raw_fork:
                         fork_id = raw_fork
-            except (_DaemonUnreachable, _GatewayTimeout):
-                # Do not commit without discovering and fencing the active txn fork.
-                raise
-            except Exception as exc:
-                logger.debug(
-                    "promotion ingress fencing: unable to inspect active txn for %s: %s",
-                    sandbox_id,
-                    exc,
-                )
+            except _NotFound:
+                pass
+            except _DaemonError as exc:
+                if exc.status_code != 404:
+                    raise
 
         if fork_id == sandbox_id:
             fork_id = None
@@ -2688,6 +2700,7 @@ class GatewayServer:
             for e in self.registry.list_all_active_preview_endpoints()
         )
         observers: dict[str, tuple[_IngressFenceState, int]] = {}
+        pending_promos: list[str] = []
         try:
             for sid in tracked_sids:
                 state, snap_epoch, _ = self._begin_ingress_observer(sid)
@@ -2720,6 +2733,15 @@ class GatewayServer:
                 )
             self._reconcile_ports(daemon_rows, observers=observers)
             self._reconcile_preview_endpoints(daemon_rows, observers=observers)
+            # Retry any unresolved promotion reconciliations (e.g. after a
+            # transient source-lookup timeout) outside observer pinning.
+            with self._ingress_fence_lock:
+                for sid, (state, _) in observers.items():
+                    if (
+                        state.pending_promotion_source is not None
+                        and state.active_fences == 0
+                    ):
+                        pending_promos.append(sid)
             orphans = present - self.registry.all_tracked_ids()
             if orphans:
                 logger.info(
@@ -2730,6 +2752,8 @@ class GatewayServer:
         finally:
             for sid, (state, _) in observers.items():
                 self._end_ingress_observer(sid, state)
+        for sid in pending_promos:
+            self._best_effort_sync_sandbox_ingress(sid)
 
     def _reconcile_preview_endpoints(
         self,

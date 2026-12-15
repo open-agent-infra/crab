@@ -1003,6 +1003,7 @@ class DaemonLaunchAndIdBoundaryTests(unittest.TestCase):
         # Runtime errors (ValueError / NotImplementedError) translate to HTTP 400.
         fresh_bundle = self.bundle_root / "sbx-fresh-1"
         fresh_bundle.mkdir()
+        expected_fresh = self.bundle_root.resolve() / "sbx-fresh-1"
         for exc_cls in (ValueError, NotImplementedError):
             self.runtime.write_bundle_spec.reset_mock()
             self.runtime.write_bundle_spec.side_effect = exc_cls("unsupported")
@@ -1012,6 +1013,7 @@ class DaemonLaunchAndIdBoundaryTests(unittest.TestCase):
                     {"bundle_dir": str(fresh_bundle)},
                 )
             self.assertEqual(ctx.exception.status_code, 400)
+            self.runtime.write_bundle_spec.assert_called_once_with(expected_fresh)
 
         # Fresh empty directory directly under bundle_root succeeds with canonical path.
         self.runtime.write_bundle_spec.reset_mock()

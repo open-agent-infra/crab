@@ -350,8 +350,10 @@ Cloud-mode limitations:
   without a `bundle_path`.
 - ~~Host-coupled helpers (upstream, network lease, inspector filters,
   process merge) raised `CloudUnsupportedOperation`.~~ **Resolved in
-  PR-S5.3**: all per-sandbox daemon routes are now proxied through the
-  gateway; only `/shutdown` remains blocked (operator-only).
+  PR-S5.3**: per-sandbox daemon routes are proxied through the gateway;
+  only `/shutdown` (operator-only) and `/runtime/write_bundle_spec`
+  (host-internal bundle preparation, handled server-side during remote
+  sandbox creation) remain blocked with `CloudUnsupportedOperation`.
 - Host paths (`engine.storage_root` and friends) are not resolvable and
   raise `RuntimeError` — the gateway's `/info` deliberately omits them
   (this is by design, not a limitation to resolve).

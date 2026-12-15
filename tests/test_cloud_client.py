@@ -7,8 +7,8 @@ root, no external network (the "cloud" is 127.0.0.1).
 Covers the S2 exit surface: connect dispatch on argument shape, the
 lifecycle verbs (create/exec/checkpoint/restore/fork/kill), the typed
 error taxonomy (401 auth, cross-tenant 404, quota 409, lost 410, daemon
-502, gateway 504 vs client-side timeout), the host-shim guard (only
-/shutdown remains blocked after S5 full-access), and the three-verb
+502, gateway 504 vs client-side timeout), the host-shim guard (`/shutdown`
+and `/runtime/write_bundle_spec` remain blocked), and the three-verb
 signature conformance between `DaemonClient` and `CloudClient` (§8).
 
 The stub daemon reports runtime "docker" here so `Sandbox._launch`
@@ -359,12 +359,18 @@ class HostShimGuardTests(CloudLiveTestBase):
         )
 
     def test_write_bundle_spec_is_guarded(self) -> None:
-        with self.assertRaises(CloudUnsupportedOperation):
-            self.engine.runtime.write_bundle_spec(Path("/tmp/bundle"))
-        with self.assertRaises(CloudUnsupportedOperation):
-            self.cloud_client(self.key).post_json(
-                "/runtime/write_bundle_spec", {"bundle_dir": "/tmp/bundle"}
-            )
+        with (
+            mock.patch("crab.cloud_client.http.client.HTTPConnection") as mock_http,
+            mock.patch("crab.cloud_client.http.client.HTTPSConnection") as mock_https,
+        ):
+            with self.assertRaises(CloudUnsupportedOperation):
+                self.engine.runtime.write_bundle_spec(Path("/tmp/bundle"))
+            with self.assertRaises(CloudUnsupportedOperation):
+                self.cloud_client(self.key).post_json(
+                    "/runtime/write_bundle_spec", {"bundle_dir": "/tmp/bundle"}
+                )
+            mock_http.assert_not_called()
+            mock_https.assert_not_called()
         self.assertEqual(len(self.daemon_requests("/runtime/")), 0)
 
     def test_host_inspector_filters_go_through(self) -> None:

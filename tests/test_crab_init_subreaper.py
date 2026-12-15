@@ -710,6 +710,7 @@ class InitIgnoreRuleSynchronizationTests(unittest.TestCase):
                     },
                 )
 
+            self.assertEqual(md["rootfs_init_dirs"], ["work", "tmp"])
             self.assertIn(
                 {
                     "source": str(fake_init),

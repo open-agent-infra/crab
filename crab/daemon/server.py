@@ -597,7 +597,7 @@ class _Routes:
             "sandbox_id": sandbox_id_str,
             "bundle_path": str(bundle_dir),
             "work_dir_host_path": None,
-            "rootfs_init_dirs": ["/work", "/tmp"],
+            "rootfs_init_dirs": ["work", "tmp"],
             "rootfs_copy_paths": rootfs_copy_paths,
             "shared_rootfs_key": shared_rootfs_key,
             "shared_rootfs_persist": True,

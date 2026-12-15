@@ -2203,7 +2203,10 @@ class Engine:
 
         fork_ids: list[SandboxId] = []
         for _ in range(count):
-            target_sandbox_id = SandboxId(f"{source_sandbox_id}-fork-{uuid.uuid4().hex[:8]}")
+            fork_suffix = f"-fork-{uuid.uuid4().hex[:8]}"
+            max_prefix_len = 128 - len(fork_suffix)
+            fork_prefix = str(source_sandbox_id)[:max_prefix_len].rstrip(".")
+            target_sandbox_id = SandboxId(f"{fork_prefix}{fork_suffix}")
             target_bundle = paths.bundle_root / str(target_sandbox_id)
             try:
                 target_bundle.mkdir(parents=True, exist_ok=True)

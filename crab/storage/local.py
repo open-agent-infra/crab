@@ -306,7 +306,15 @@ class LocalCheckpointManager(CheckpointManager):
                 logger.warning("Skipping manifest missing checkpoint_id while listing checkpoints: %s", path)
                 continue
             created_at = str(raw.get("created_at", ""))
-            ckpt = CheckpointId(str(checkpoint_id))
+            try:
+                ckpt = CheckpointId(str(checkpoint_id))
+            except ValueError:
+                logger.warning(
+                    "Skipping manifest with invalid checkpoint_id %r while listing checkpoints: %s",
+                    checkpoint_id,
+                    path,
+                )
+                continue
             manifests.append((created_at, ckpt))
         manifests.sort(key=lambda x: x[0])
         logger.debug("Listed %d checkpoints for sandbox=%s", len(manifests), sandbox_id)
@@ -385,13 +393,28 @@ class LocalCheckpointManager(CheckpointManager):
             cid_raw = raw.get("checkpoint_id")
             if cid_raw is None:
                 continue
-            cid = CheckpointId(str(cid_raw))
+            try:
+                cid = CheckpointId(str(cid_raw))
+            except ValueError:
+                logger.warning(
+                    "Skipping manifest with invalid checkpoint_id %r while scanning descendants: %s",
+                    cid_raw,
+                    path,
+                )
+                continue
             order[cid] = str(raw.get("created_at", ""))
             parent_raw = raw.get("parent_checkpoint_id")
             if parent_raw is not None:
-                parents_by_child.setdefault(cid, set()).add(
-                    CheckpointId(str(parent_raw))
-                )
+                try:
+                    parents_by_child.setdefault(cid, set()).add(
+                        CheckpointId(str(parent_raw))
+                    )
+                except ValueError:
+                    logger.warning(
+                        "Skipping invalid parent_checkpoint_id %r in manifest %s",
+                        parent_raw,
+                        path,
+                    )
             metadata = raw.get("metadata")
             if isinstance(metadata, dict):
                 for metadata_key in (
@@ -401,7 +424,16 @@ class LocalCheckpointManager(CheckpointManager):
                     dependency_raw = metadata.get(metadata_key)
                     if dependency_raw is None:
                         continue
-                    dependency = CheckpointId(str(dependency_raw))
+                    try:
+                        dependency = CheckpointId(str(dependency_raw))
+                    except ValueError:
+                        logger.warning(
+                            "Skipping invalid %s %r in manifest %s",
+                            metadata_key,
+                            dependency_raw,
+                            path,
+                        )
+                        continue
                     if dependency != cid:
                         parents_by_child.setdefault(cid, set()).add(dependency)
 

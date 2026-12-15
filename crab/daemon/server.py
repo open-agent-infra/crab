@@ -951,9 +951,60 @@ class _Routes:
     def write_bundle_spec(self, body: dict[str, Any], **_: str) -> dict[str, Any]:
         eng = self._daemon.require_engine()
         bundle_dir = body.get("bundle_dir")
-        if not isinstance(bundle_dir, str) or not bundle_dir:
-            raise _BadRequest("write_bundle_spec requires bundle_dir")
-        eng.runtime.write_bundle_spec(Path(bundle_dir))
+        if (
+            not isinstance(bundle_dir, str)
+            or not bundle_dir.strip()
+            or "\x00" in bundle_dir
+        ):
+            raise _BadRequest("write_bundle_spec requires a valid bundle_dir string")
+
+        raw_bundle_root: str | os.PathLike[str] | None = None
+        for attr in ("paths", "_paths"):
+            candidate_paths = getattr(eng.runtime, attr, None)
+            candidate_root = getattr(candidate_paths, "bundle_root", None)
+            if isinstance(candidate_root, (str, os.PathLike)) and str(candidate_root).strip():
+                raw_bundle_root = candidate_root
+                break
+        if raw_bundle_root is None:
+            raise _BadRequest("runtime does not support host bundle spec generation")
+
+        raw_path = Path(bundle_dir)
+        if not raw_path.is_absolute() or ".." in raw_path.parts:
+            raise _BadRequest("bundle_dir must be a canonical path under bundle_root")
+
+        canonical_root = Path(raw_bundle_root).resolve()
+        sid = _parse_sandbox_id(raw_path.name, field="bundle_dir")
+        expected = canonical_root / str(sid)
+        try:
+            if raw_path.is_symlink() or expected.is_symlink():
+                raise _BadRequest(
+                    "bundle_dir must be a non-symlink direct child under bundle_root"
+                )
+            resolved_raw = raw_path.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise _BadRequest(f"invalid bundle_dir: {exc}") from exc
+
+        if resolved_raw != expected or expected.parent != canonical_root:
+            raise _BadRequest(
+                "bundle_dir must be a non-symlink direct child under bundle_root"
+            )
+        if not expected.is_dir():
+            raise _BadRequest("bundle_dir must be an existing directory under bundle_root")
+
+        config_path = expected / "config.json"
+        if (
+            self._daemon.has_sandbox(sid)
+            or config_path.exists()
+            or config_path.is_symlink()
+        ):
+            raise _BadRequest(
+                f"refusing to overwrite bundle spec for active or already-initialized bundle: {sid}"
+            )
+
+        try:
+            eng.runtime.write_bundle_spec(expected)
+        except (ValueError, NotImplementedError) as exc:
+            raise _BadRequest(str(exc)) from exc
         return {"ok": True}
 
     def register_upstream(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
@@ -2484,6 +2535,10 @@ class DaemonServer:
     def sandbox_ids(self) -> list[SandboxId]:
         with self._sandboxes_lock:
             return list(self._sandboxes)
+
+    def has_sandbox(self, sandbox_id: SandboxId) -> bool:
+        with self._sandboxes_lock:
+            return sandbox_id in self._sandboxes
 
     def register_sandbox(self, sandbox_id: SandboxId) -> None:
         with self._sandboxes_lock:

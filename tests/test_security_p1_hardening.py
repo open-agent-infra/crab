@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from crab import CheckpointId, JobId, RuncRuntime, RuncRuntimePaths, SandboxId
 from crab.config import StorageConfig
-from crab.daemon.server import _BadRequest, _Routes, _build_handler
+from crab.daemon.server import DaemonServer, _BadRequest, _Routes, _build_handler
 from crab.daemon.transport import (
     FORBIDDEN_CLIENT_LAUNCH_METADATA_KEYS,
     DaemonClient,
@@ -571,12 +571,70 @@ class RuncCleanupFailedLaunchConfinementTests(unittest.TestCase):
                         create_ds_calls[0].kwargs.get("sandbox_id"), launched_id
                     )
 
+    def test_write_bundle_spec_confines_bundle_dir_before_running_runc(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="crab_runc_spec_") as tmp:
+            root = Path(tmp)
+            bundle_root = root / "bundles"
+            bundle_root.mkdir()
+            outside = root / "victim-host-dir"
+            outside.mkdir()
+            symlink_bundle = bundle_root / "sbx-sym-spec"
+            symlink_bundle.symlink_to(outside)
+            missing_bundle = bundle_root / "sbx-missing-spec"
+            file_bundle = bundle_root / "sbx-file-spec"
+            file_bundle.write_text("not a dir", encoding="utf-8")
+            sym_cfg_bundle = bundle_root / "sbx-sym-cfg"
+            sym_cfg_bundle.mkdir()
+            (sym_cfg_bundle / "config.json").symlink_to(outside / "config.json")
+            valid_bundle = bundle_root / "sbx-valid-spec"
+            valid_bundle.mkdir()
+
+            fs_provider = Mock()
+            fs_provider.default_dataset_name.side_effect = lambda sid: f"pool/crab/{sid}"
+            runtime = RuncRuntime(
+                paths=RuncRuntimePaths(
+                    state_root=root / "state",
+                    bundle_root=bundle_root,
+                    checkpoint_root=root / "checkpoints",
+                    metadata_root=root / "metadata",
+                    zfs_dataset_prefix="pool/crab",
+                ),
+                fs_provider=fs_provider,
+            )
+
+            with patch.object(runtime, "_run_command") as mock_run:
+                for bad_dir in (
+                    Path("/"),
+                    Path("/tmp"),
+                    outside,
+                    bundle_root,
+                    bundle_root / ".." / "victim-host-dir",
+                    symlink_bundle,
+                    missing_bundle,
+                    file_bundle,
+                    sym_cfg_bundle,
+                ):
+                    with self.subTest(bad_dir=str(bad_dir)):
+                        with self.assertRaises(ValueError):
+                            runtime.write_bundle_spec(bad_dir)
+                mock_run.assert_not_called()
+
+                runtime.write_bundle_spec(valid_bundle)
+                expected_resolved = valid_bundle.resolve()
+                mock_run.assert_called_once_with(
+                    [runtime._runtime_bin, "spec"],
+                    operation="sandbox.bundle_spec",
+                    cwd=expected_resolved,
+                    metadata={"bundle_dir": str(expected_resolved)},
+                )
+
 
 class _FakeDaemonForSecurityTests:
     def __init__(self, engine: Any) -> None:
         self.engine = engine
         self.registered: list[SandboxId] = []
         self.unregistered: list[SandboxId] = []
+        self._active: set[SandboxId] = set()
 
     def require_engine(self) -> Any:
         return self.engine
@@ -584,11 +642,16 @@ class _FakeDaemonForSecurityTests:
     def sandbox_ids(self) -> list[SandboxId]:
         return list(self.registered)
 
+    def has_sandbox(self, sandbox_id: SandboxId) -> bool:
+        return sandbox_id in self._active
+
     def register_sandbox(self, sandbox_id: SandboxId) -> None:
         self.registered.append(sandbox_id)
+        self._active.add(sandbox_id)
 
     def unregister_sandbox(self, sandbox_id: SandboxId) -> None:
         self.unregistered.append(sandbox_id)
+        self._active.discard(sandbox_id)
 
 
 class DaemonLaunchAndIdBoundaryTests(unittest.TestCase):
@@ -883,6 +946,108 @@ class DaemonLaunchAndIdBoundaryTests(unittest.TestCase):
                     self.client.post_json(path, payload)
                 self.assertEqual(ctx.exception.status_code, 400)
 
+    def test_write_bundle_spec_enforces_bundle_root_confinement_and_freshness(
+        self,
+    ) -> None:
+        nested_dir = self.bundle_root / "sbx-nested-1" / "sub"
+        nested_dir.mkdir(parents=True)
+        hidden_dir = self.bundle_root / ".hidden"
+        hidden_dir.mkdir()
+        symlink_bundle = self.bundle_root / "sbx-sym"
+        symlink_bundle.symlink_to(self.victim_dir)
+        file_bundle = self.bundle_root / "sbx-not-a-dir"
+        file_bundle.write_text("file", encoding="utf-8")
+
+        active_bundle = self.bundle_root / "sbx-active-1"
+        active_bundle.mkdir()
+        self.daemon.register_sandbox(SandboxId("sbx-active-1"))
+
+        existing_cfg_bundle = self.bundle_root / "sbx-existing-cfg"
+        existing_cfg_bundle.mkdir()
+        (existing_cfg_bundle / "config.json").write_text("{}", encoding="utf-8")
+
+        symlink_cfg_bundle = self.bundle_root / "sbx-sym-cfg"
+        symlink_cfg_bundle.mkdir()
+        (symlink_cfg_bundle / "config.json").symlink_to(self.victim_dir / "missing.json")
+
+        bad_payloads: list[dict[str, Any]] = [
+            {},
+            {"bundle_dir": ""},
+            {"bundle_dir": "   "},
+            {"bundle_dir": None},
+            {"bundle_dir": 123},
+            {"bundle_dir": f"{self.bundle_root}/sbx-nul\x00"},
+            {"bundle_dir": "sbx-relative"},
+            {"bundle_dir": "./sbx-relative"},
+            {"bundle_dir": str(self.victim_dir)},
+            {"bundle_dir": "/tmp"},
+            {"bundle_dir": "/"},
+            {"bundle_dir": str(self.bundle_root)},
+            {"bundle_dir": f"{self.bundle_root}/../victim-host-dir"},
+            {"bundle_dir": str(nested_dir)},
+            {"bundle_dir": str(hidden_dir)},
+            {"bundle_dir": str(symlink_bundle)},
+            {"bundle_dir": str(file_bundle)},
+            {"bundle_dir": str(self.bundle_root / "sbx-missing")},
+            {"bundle_dir": str(active_bundle)},
+            {"bundle_dir": str(existing_cfg_bundle)},
+            {"bundle_dir": str(symlink_cfg_bundle)},
+        ]
+        for payload in bad_payloads:
+            with self.subTest(payload=payload):
+                with self.assertRaises(DaemonRequestError) as ctx:
+                    self.client.post_json("/runtime/write_bundle_spec", payload)
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.runtime.write_bundle_spec.assert_not_called()
+
+        # Runtime errors (ValueError / NotImplementedError) translate to HTTP 400.
+        fresh_bundle = self.bundle_root / "sbx-fresh-1"
+        fresh_bundle.mkdir()
+        expected_fresh = self.bundle_root.resolve() / "sbx-fresh-1"
+        for exc_cls in (ValueError, NotImplementedError):
+            self.runtime.write_bundle_spec.reset_mock()
+            self.runtime.write_bundle_spec.side_effect = exc_cls("unsupported")
+            with self.assertRaises(DaemonRequestError) as ctx:
+                self.client.post_json(
+                    "/runtime/write_bundle_spec",
+                    {"bundle_dir": str(fresh_bundle)},
+                )
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.runtime.write_bundle_spec.assert_called_once_with(expected_fresh)
+
+        # Fresh empty directory directly under bundle_root succeeds with canonical path.
+        self.runtime.write_bundle_spec.reset_mock()
+        self.runtime.write_bundle_spec.side_effect = None
+        resp = self.client.post_json(
+            "/runtime/write_bundle_spec",
+            {"bundle_dir": str(fresh_bundle)},
+        )
+        self.assertEqual(resp, {"ok": True})
+        self.runtime.write_bundle_spec.assert_called_once_with(
+            self.bundle_root.resolve() / "sbx-fresh-1"
+        )
+
+        # DaemonServer.has_sandbox reflects register/unregister state thread-safely.
+        real_daemon = DaemonServer(socket_path=self.root / "real-daemon.sock")
+        sid = SandboxId("sbx-has-check")
+        self.assertFalse(real_daemon.has_sandbox(sid))
+        real_daemon.register_sandbox(sid)
+        self.assertTrue(real_daemon.has_sandbox(sid))
+        real_daemon.unregister_sandbox(sid)
+        self.assertFalse(real_daemon.has_sandbox(sid))
+
+        # Runtime without bundle_root returns HTTP 400.
+        self.runtime.write_bundle_spec.reset_mock()
+        self.runtime._paths = None
+        self.runtime.paths = None
+        with self.assertRaises(DaemonRequestError) as ctx:
+            self.client.post_json(
+                "/runtime/write_bundle_spec",
+                {"bundle_dir": str(fresh_bundle)},
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.runtime.write_bundle_spec.assert_not_called()
+
 
 class _RecordingDaemonClient:
     def __init__(self) -> None:
@@ -1037,6 +1202,15 @@ class GatewayLaunchAndIdBoundaryTests(unittest.TestCase):
                 status, payload = self._request("POST", path, body)
                 self.assertEqual(status, 400, payload)
                 self.assertEqual(self.daemon_client.calls, [])
+
+    def test_gateway_does_not_expose_write_bundle_spec(self) -> None:
+        status, _ = self._request(
+            "POST",
+            "/v1/runtime/write_bundle_spec",
+            {"bundle_dir": "/tmp/arbitrary-host-dir"},
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(self.daemon_client.calls, [])
 
     def test_gateway_admin_adopt_rejects_malformed_batch_atomically(self) -> None:
         admin = DaemonClient(self.gw.admin_socket_path)

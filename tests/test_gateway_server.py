@@ -747,17 +747,35 @@ class FacadeTests(GatewayLiveTestBase):
         self.assertEqual(payload["sandbox_count"], 0)
 
     def test_shutdown_route_is_not_exposed(self) -> None:
-        # Only /shutdown remains blocked (operator-only).
+        # Operator-only /shutdown stays blocked at the gateway.
         status, _ = self.request("POST", "/v1/shutdown", api_key=self.key, body={})
         self.assertEqual(status, 404, "POST /v1/shutdown must not be exposed")
 
+    def test_write_bundle_spec_route_is_not_exposed(self) -> None:
+        status, _ = self.request(
+            "POST",
+            "/v1/runtime/write_bundle_spec",
+            api_key=self.key,
+            body={"bundle_dir": "/tmp/arbitrary-host-dir"},
+        )
+        self.assertEqual(
+            status, 404, "POST /v1/runtime/write_bundle_spec must not be exposed"
+        )
+        with self.state.lock:
+            hits = [
+                (m, p)
+                for m, p, _ in self.state.requests
+                if p == "/runtime/write_bundle_spec"
+            ]
+        self.assertEqual(hits, [])
+
     def test_previously_hidden_routes_are_now_exposed(self) -> None:
-        """S5 full-access: all per-sandbox host-coupled routes + runtime
-        are now proxied through the gateway."""
+        """S5 full-access: per-sandbox host-coupled routes are proxied
+        through the gateway (host-internal /runtime/write_bundle_spec
+        remains excluded)."""
         _, payload = self.request("POST", "/v1/sandboxes", api_key=self.key, body={})
         sandbox_id = payload["sandbox_id"]
         for method, path in (
-            ("POST", "/v1/runtime/write_bundle_spec"),
             ("POST", f"/v1/sandboxes/{sandbox_id}/processes/merge"),
             ("POST", f"/v1/sandboxes/{sandbox_id}/upstream"),
             ("POST", f"/v1/sandboxes/{sandbox_id}/network/lease"),

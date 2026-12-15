@@ -2036,6 +2036,9 @@ class GatewayServer:
                 has_ingress = self.registry.has_ingress(sandbox_id)
             except (RuntimeError, sqlite3.ProgrammingError):
                 has_ingress = False
+            except sqlite3.Error:
+                # Transient SQLite error: skip pruning without failing cleanup.
+                has_ingress = True
             if not has_ingress:
                 with self._ingress_fence_lock:
                     if (
@@ -2522,15 +2525,17 @@ class GatewayServer:
             return self.proxy("POST", daemon_path, payload, timeout)
         finally:
             source_guest_ip: str | None = None
-            if source_fenced:
-                _, source_guest_ip = self._end_ingress_fence(sandbox_id, resync=True)
-            if fork_fenced and fork_id is not None:
-                self._end_ingress_fence(
-                    fork_id,
-                    resync=False,
-                    promotion_source=sandbox_id,
-                    promotion_source_guest_ip=source_guest_ip,
-                )
+            try:
+                if source_fenced:
+                    _, source_guest_ip = self._end_ingress_fence(sandbox_id, resync=True)
+            finally:
+                if fork_fenced and fork_id is not None:
+                    self._end_ingress_fence(
+                        fork_id,
+                        resync=False,
+                        promotion_source=sandbox_id,
+                        promotion_source_guest_ip=source_guest_ip,
+                    )
 
     def _reconcile_promoted_fork_ports(
         self,

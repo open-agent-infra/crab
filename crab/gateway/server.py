@@ -2010,7 +2010,7 @@ class GatewayServer:
         if can_check_prune:
             try:
                 has_ingress = self.registry.has_ingress(sandbox_id)
-            except RuntimeError:
+            except (RuntimeError, sqlite3.ProgrammingError):
                 has_ingress = False
             if not has_ingress:
                 with self._ingress_fence_lock:
@@ -2089,7 +2089,7 @@ class GatewayServer:
                 try:
                     if self.registry.has_ingress(sandbox_id):
                         self.suspend_sandbox_ingress(sandbox_id)
-                except RuntimeError:
+                except (RuntimeError, sqlite3.ProgrammingError):
                     # Gateway shutting down; registry already closed.
                     pass
                 except BaseException:
@@ -2123,7 +2123,7 @@ class GatewayServer:
             with state.lock:
                 try:
                     has_ingress = self.registry.has_ingress(sandbox_id)
-                except RuntimeError:
+                except (RuntimeError, sqlite3.ProgrammingError):
                     has_ingress = False
                 with self._ingress_fence_lock:
                     if promotion_source is not None and has_ingress:
@@ -2200,6 +2200,7 @@ class GatewayServer:
             state.active_observers += 1
 
         def _worker() -> None:
+            cleared = False
             try:
                 while not self._stop_event.is_set():
                     self._best_effort_sync_sandbox_ingress(
@@ -2210,10 +2211,12 @@ class GatewayServer:
                             state.pending_resync = False
                             continue
                         state.deferred_sync_running = False
+                        cleared = True
                         return
             finally:
-                with self._ingress_fence_lock:
-                    state.deferred_sync_running = False
+                if not cleared:
+                    with self._ingress_fence_lock:
+                        state.deferred_sync_running = False
                 self._end_ingress_observer(sandbox_id, state)
 
         threading.Thread(

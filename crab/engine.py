@@ -1591,7 +1591,15 @@ class Engine:
                 host=host,
                 port=cfg.host_inspector_port,
             )
-        self._host_inspector_client = HostInspectorServiceClient(url)
+        local_daemon = (
+            getattr(self._host_inspector_server, "_daemon", None)
+            if self._host_inspector_server is not None
+            else None
+        )
+        self._host_inspector_client = HostInspectorServiceClient(
+            url,
+            local_daemon=local_daemon,
+        )
         logger.info("Host inspector ready at %s (launch_mode=%s)", url, mode)
 
     def _launch_host_inspector_process(

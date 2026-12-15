@@ -5,9 +5,8 @@ component meant to face a network. It authenticates bearer API keys,
 resolves tenancy/ownership against its SQLite registry
 (`crab.gateway.registry`), enforces per-tenant quotas, and translates
 each authorized `/v1/...` request into a `DaemonClient` call — a 1:1
-JSON facade over the daemon dispatch table, minus host-internal routes
-(`/shutdown`, `/runtime/write_bundle_spec`, upstream/network-lease/
-inspector endpoints, and — deferred in v0 — `processes/merge`).
+JSON facade over the daemon dispatch table, minus operator and
+host-internal routes (`/shutdown` and `/runtime/write_bundle_spec`).
 
 Running model:
   - Threaded HTTP server on loopback plaintext HTTP by default; TLS
@@ -1259,18 +1258,6 @@ def _make_passthrough(gateway: "GatewayServer", method: str, timeout: float, sub
     return handler
 
 
-def _make_global_passthrough(gateway: "GatewayServer", method: str, timeout: float):
-    """Non-sandbox passthrough: proxy to daemon with no ownership check."""
-
-    def handler(
-        tenant_id: str | None, body: dict[str, Any], *, path: str, **_: Any
-    ) -> dict[str, Any]:
-        payload = body if method in ("POST", "DELETE") else None
-        return gateway.proxy(method, path[len(API_PREFIX):], payload, timeout)
-
-    return handler
-
-
 # Per-sandbox passthrough routes: (method, subpath, per-call timeout).
 # All per-sandbox daemon routes are proxied (S5 full-access unlock).
 _PASSTHROUGH_SANDBOX_ROUTES: list[tuple[str, str, float]] = [
@@ -1415,9 +1402,6 @@ def _build_handler(gateway: "GatewayServer"):
         ("POST", f"{API_PREFIX}/sandboxes/{{sandbox_id}}/endpoints/{{endpoint_ref}}/grants", True, routes.create_endpoint_grant),
         ("GET", f"{API_PREFIX}/sandboxes/{{sandbox_id}}/endpoints/{{endpoint_ref}}/grants", True, routes.list_endpoint_grants),
         ("DELETE", f"{API_PREFIX}/sandboxes/{{sandbox_id}}/endpoints/{{endpoint_ref}}/grants/{{grant_id}}", True, routes.revoke_endpoint_grant),
-        # S5 full-access: runtime helper route
-        ("POST", f"{API_PREFIX}/runtime/write_bundle_spec", True,
-         _make_global_passthrough(gateway, "POST", _FAST_TIMEOUT_S)),
     ]
     for method, subpath, timeout in _PASSTHROUGH_SANDBOX_ROUTES:
         pattern = f"{API_PREFIX}/sandboxes/{{sandbox_id}}{subpath}"

@@ -339,8 +339,9 @@ class CloudTimeoutTests(CloudTestBase):
 
 
 # ---------------------------------------------------------------------------
-# Host-shim guard — only /shutdown remains blocked; all other routes are
-# now proxied through the gateway (S5 full-access unlock).
+# Host-shim guard — /shutdown (operator-only) and /runtime/write_bundle_spec
+# (host-internal) remain blocked client-side; per-sandbox routes are proxied
+# through the gateway (S5 full-access unlock).
 # ---------------------------------------------------------------------------
 
 
@@ -357,10 +358,14 @@ class HostShimGuardTests(CloudLiveTestBase):
             f"expected daemon request containing '{needle}'",
         )
 
-    def test_write_bundle_spec_goes_through(self) -> None:
-        # No longer guarded; the gateway proxies to daemon.
-        self.engine.runtime.write_bundle_spec(Path("/tmp/bundle"))
-        self._assert_hit_the_wire("/runtime/")
+    def test_write_bundle_spec_is_guarded(self) -> None:
+        with self.assertRaises(CloudUnsupportedOperation):
+            self.engine.runtime.write_bundle_spec(Path("/tmp/bundle"))
+        with self.assertRaises(CloudUnsupportedOperation):
+            self.cloud_client(self.key).post_json(
+                "/runtime/write_bundle_spec", {"bundle_dir": "/tmp/bundle"}
+            )
+        self.assertEqual(len(self.daemon_requests("/runtime/")), 0)
 
     def test_host_inspector_filters_go_through(self) -> None:
         self.engine.runtime.update_host_inspector_filters(

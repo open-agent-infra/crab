@@ -23,11 +23,12 @@ Two deliberate design points:
    changes.
 
 2. **Host-shim guard.** The gateway does not expose the daemon's
-   `/shutdown` route (an operator action, not a tenant API). All other
-   daemon routes (per-sandbox lifecycle, upstream, network lease,
-   inspector filters, process merge, runtime helpers) are now proxied
-   through the gateway for full remote-access parity (S5 full-access
-   unlock). See the design doc's §5.1 tension note.
+   `/shutdown` (an operator action, not a tenant API) or
+   `/runtime/write_bundle_spec` (a host-internal daemon action) routes.
+   Per-sandbox daemon routes (lifecycle, upstream, network lease,
+   inspector filters, process merge) are proxied through the gateway for
+   remote-access parity (S5 full-access unlock). See the design doc's
+   §5.1 tension note.
 
 Standard library only, matching the rest of the SDK.
 """
@@ -123,11 +124,15 @@ def _unexposed_route_reason(path: str) -> str | None:
     """Return a human explanation if `path` is a daemon route the gateway
     does not expose, else None.
 
-    As of S5 full-access, only `/shutdown` is blocked (operator-only).
-    All per-sandbox and runtime routes are now proxied through the gateway."""
-    parts = tuple(p for p in path.split("/") if p)
+    `/shutdown` (operator-only) and `/runtime/write_bundle_spec`
+    (host-internal daemon action) are blocked client-side. Per-sandbox
+    routes are proxied through the gateway."""
+    clean_path = path.split("?", 1)[0]
+    parts = tuple(p for p in clean_path.split("/") if p)
     if parts == ("shutdown",):
         return "daemon shutdown is an operator action, not a tenant API"
+    if parts == ("runtime", "write_bundle_spec"):
+        return "bundle spec generation is a host-internal daemon action, not a tenant API"
     return None
 
 

@@ -1790,11 +1790,19 @@ class RuncRuntime(Runtime):
         return description
 
     def write_bundle_spec(self, bundle_dir: Path) -> None:
+        validated_bundle = self._validate_bundle_path(
+            Path(bundle_dir), allow_symlink=False
+        )
+        if not validated_bundle.is_dir():
+            raise ValueError(f"bundle directory does not exist: {bundle_dir}")
+        config_path = validated_bundle / "config.json"
+        if config_path.is_symlink():
+            raise ValueError(f"bundle config.json must not be a symlink: {config_path}")
         self._run_command(
             [self._runtime_bin, "spec"],
             operation="sandbox.bundle_spec",
-            cwd=bundle_dir,
-            metadata={"bundle_dir": str(bundle_dir)},
+            cwd=validated_bundle,
+            metadata={"bundle_dir": str(validated_bundle)},
         )
 
     def inspect_runtime(self, sandbox_id: SandboxId) -> SandboxRuntimeState:

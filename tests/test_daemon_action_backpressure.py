@@ -544,7 +544,7 @@ class ChangesetActionJobIdTests(unittest.TestCase):
 
         now = [1000.0]
         store = daemon_server._JobStore()
-        with patch.object(daemon_server._time, "time", side_effect=lambda: now[0]):
+        with patch.object(daemon_server._time, "monotonic", side_effect=lambda: now[0]):
             store.register("job-pending")
             store.register("job-old-1")
             store.complete("job-old-1", {"changeset": {"entries": []}})

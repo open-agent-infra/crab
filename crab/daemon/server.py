@@ -85,48 +85,51 @@ class _JobStore:
         self._lock = threading.Lock()
         # job_id → {"status": "pending"|"completed"|"failed", "result": ..., "ts": float}
         self._jobs: dict[str, dict[str, Any]] = {}
-        # FIFO of (ts, job_id) for terminal entries so expiration is amortized O(1).
+        # Monotonic completion timestamps + FIFO queue for O(1) amortized TTL eviction
+        # unaffected by wall-clock adjustments.
+        self._terminal_mono: dict[str, float] = {}
         self._expiry_queue: deque[tuple[float, str]] = deque()
 
     def register(self, job_id: str) -> None:
         with self._lock:
-            now = _time.time()
-            self._gc(now)
-            self._jobs[job_id] = {"status": "pending", "result": None, "ts": now}
+            now_mono = _time.monotonic()
+            self._gc(now_mono)
+            self._terminal_mono.pop(job_id, None)
+            self._jobs[job_id] = {"status": "pending", "result": None, "ts": _time.time()}
 
     def complete(self, job_id: str, result: dict[str, Any]) -> None:
         with self._lock:
-            now = _time.time()
-            self._gc(now)
-            self._jobs[job_id] = {"status": "completed", "result": result, "ts": now}
-            self._expiry_queue.append((now, job_id))
+            now_mono = _time.monotonic()
+            self._gc(now_mono)
+            self._jobs[job_id] = {"status": "completed", "result": result, "ts": _time.time()}
+            self._terminal_mono[job_id] = now_mono
+            self._expiry_queue.append((now_mono, job_id))
 
     def fail(self, job_id: str, error: str) -> None:
         with self._lock:
-            now = _time.time()
-            self._gc(now)
-            self._jobs[job_id] = {"status": "failed", "error": error, "ts": now}
-            self._expiry_queue.append((now, job_id))
+            now_mono = _time.monotonic()
+            self._gc(now_mono)
+            self._jobs[job_id] = {"status": "failed", "error": error, "ts": _time.time()}
+            self._terminal_mono[job_id] = now_mono
+            self._expiry_queue.append((now_mono, job_id))
 
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
-            self._gc(_time.time())
+            self._gc(_time.monotonic())
             return self._jobs.get(job_id)
 
-    def _gc(self, now: float | None = None) -> None:
+    def _gc(self, now_mono: float | None = None) -> None:
         """Remove expired terminal entries in amortized O(1) (caller holds lock)."""
-        if now is None:
-            now = _time.time()
-        cutoff = now - _JOB_TTL_SECONDS
+        if now_mono is None:
+            now_mono = _time.monotonic()
+        cutoff = now_mono - _JOB_TTL_SECONDS
         while self._expiry_queue and self._expiry_queue[0][0] < cutoff:
-            ts, job_id = self._expiry_queue.popleft()
-            entry = self._jobs.get(job_id)
-            if (
-                entry is not None
-                and entry["status"] != "pending"
-                and entry["ts"] == ts
-            ):
-                del self._jobs[job_id]
+            mono_ts, job_id = self._expiry_queue.popleft()
+            if self._terminal_mono.get(job_id) == mono_ts:
+                del self._terminal_mono[job_id]
+                entry = self._jobs.get(job_id)
+                if entry is not None and entry["status"] != "pending":
+                    del self._jobs[job_id]
 
 
 # Module-level singleton (lives for daemon process lifetime).

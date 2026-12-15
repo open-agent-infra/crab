@@ -779,14 +779,19 @@ class _GatewayRoutes:
         if need_resync:
             self._gateway._best_effort_sync_sandbox_ingress(sandbox_id)
             assert result is not None
-            current_alloc = self._gateway.registry.get_port_allocation(
-                sandbox_id, guest_port
-            )
-            if (
-                current_alloc is None
-                or self._gateway.port_manager.get_forwarder(int(result["host_port"]))
-                is None
-            ):
+            expected_hp = int(result["host_port"])
+            with state.lock:
+                current_alloc = self._gateway.registry.get_port_allocation(
+                    sandbox_id, guest_port
+                )
+                fwd = self._gateway.port_manager.get_forwarder(expected_hp)
+                valid = (
+                    current_alloc is not None
+                    and int(current_alloc["host_port"]) == expected_hp
+                    and fwd is not None
+                    and fwd.sandbox_id == sandbox_id
+                )
+            if not valid:
                 raise _BadRequest(
                     f"sandbox {sandbox_id} ingress was revoked during port exposure"
                 )
@@ -2003,7 +2008,6 @@ class GatewayServer:
                 state.active_fences == 0
                 and state.active_observers == 0
                 and not state.pending_resync
-                and state.pending_promotion_source is None
                 and not state.deferred_sync_running
                 and self._ingress_states.get(sandbox_id) is state
             )
@@ -2019,9 +2023,9 @@ class GatewayServer:
                         and state.active_fences == 0
                         and state.active_observers == 0
                         and not state.pending_resync
-                        and state.pending_promotion_source is None
                         and not state.deferred_sync_running
                     ):
+                        state.pending_promotion_source = None
                         self._ingress_states.pop(sandbox_id, None)
 
     def _bump_ingress_epoch_locked(self, state: _IngressFenceState) -> None:
@@ -2087,11 +2091,13 @@ class GatewayServer:
                     self._ingress_fence_seq += 1
                     state.epoch = self._ingress_fence_seq
                 try:
-                    if self.registry.has_ingress(sandbox_id):
-                        self.suspend_sandbox_ingress(sandbox_id)
+                    has_ingress = self.registry.has_ingress(sandbox_id)
                 except (RuntimeError, sqlite3.ProgrammingError):
                     # Gateway shutting down; registry already closed.
-                    pass
+                    has_ingress = False
+                try:
+                    if has_ingress:
+                        self.suspend_sandbox_ingress(sandbox_id)
                 except BaseException:
                     with self._ingress_fence_lock:
                         state.active_fences = max(0, state.active_fences - 1)
@@ -2126,9 +2132,12 @@ class GatewayServer:
                 except (RuntimeError, sqlite3.ProgrammingError):
                     has_ingress = False
                 with self._ingress_fence_lock:
-                    if promotion_source is not None and has_ingress:
+                    if promotion_source is not None and (
+                        has_ingress or state.active_observers > 1
+                    ):
                         state.pending_promotion_source = promotion_source
-                        state.pending_resync = True
+                        if has_ingress:
+                            state.pending_resync = True
                     elif resync:
                         state.pending_resync = True
                     self._ingress_fence_seq += 1
@@ -2138,7 +2147,8 @@ class GatewayServer:
                         should_sync = state.pending_resync and has_ingress
                         if not has_ingress:
                             state.pending_resync = False
-                            state.pending_promotion_source = None
+                            if state.active_observers <= 1:
+                                state.pending_promotion_source = None
                         elif should_sync:
                             state.pending_resync = False
         finally:
@@ -2324,6 +2334,13 @@ class GatewayServer:
                             return None, None
                         if stale:
                             continue
+                        if promo_source is not None and source_ip is None:
+                            # Source lease ownership could not be confirmed (e.g.
+                            # transient timeout); keep ingress suspended and
+                            # preserve pending_promotion_source for retry.
+                            self.suspend_sandbox_ingress(sandbox_id)
+                            self._bump_ingress_epoch_locked(state)
+                            return None, None
                         if (
                             promo_source is not None
                             and source_ip is not None
@@ -2357,7 +2374,11 @@ class GatewayServer:
                                     running=(status == "running"),
                                 )
                         with self._ingress_fence_lock:
-                            if state.pending_promotion_source == promo_source:
+                            if (
+                                promo_source is not None
+                                and source_ip is not None
+                                and state.pending_promotion_source == promo_source
+                            ):
                                 state.pending_promotion_source = None
                         self._bump_ingress_epoch_locked(state)
                     return status, guest_ip
@@ -2415,7 +2436,7 @@ class GatewayServer:
             raw_fork = (payload or {}).get("fork_sandbox_id")
             if isinstance(raw_fork, str) and raw_fork:
                 fork_id = raw_fork
-        elif self.registry.count_tenant_ingress(tenant_id) > 0:
+        else:
             try:
                 txn_resp = self.proxy(
                     "GET", f"/sandboxes/{sandbox_id}/txn", None, _FAST_TIMEOUT_S

@@ -500,6 +500,10 @@ class PortManager:
         with self._lock:
             return self._forwarders.get(int(host_port))
 
+    def get_port_owner(self, host_port: int) -> str | None:
+        with self._lock:
+            return self._port_owner.get(int(host_port))
+
     def suspend_sandbox(self, sandbox_id: str) -> None:
         """Fence all forwarders belonging to sandbox_id (retaining host_ports)."""
         with self._lock:

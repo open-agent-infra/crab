@@ -511,6 +511,249 @@ class StreamIteratorTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# ExecStream early-close and context-manager unit tests (#23)
+# ---------------------------------------------------------------------------
+
+
+class ExecStreamLifecycleTests(unittest.TestCase):
+    def _make_fake_sandbox(self):
+        from crab.sandbox import ActionResult
+
+        build_calls: list[dict[str, Any]] = []
+
+        class _FakeSandbox:
+            def _build_action_result(self, **kwargs: Any) -> ActionResult:
+                build_calls.append(kwargs)
+                return ActionResult(
+                    returncode=kwargs["returncode"],
+                    stdout=kwargs["stdout"],
+                    stderr=kwargs["stderr"],
+                    args=kwargs["args"],
+                )
+
+        return _FakeSandbox(), build_calls
+
+    def test_early_break_closes_underlying_generator_immediately(self) -> None:
+        from crab.sandbox import ExecStream
+
+        closed = threading.Event()
+
+        def _gen():
+            try:
+                yield ExecEvent(channel="stdout", text="line-1\n")
+                yield ExecEvent(channel="stdout", text="line-2\n")
+                yield ExecDone(returncode=0)
+            finally:
+                closed.set()
+
+        sbx, build_calls = self._make_fake_sandbox()
+        stream = ExecStream(
+            _gen(),
+            sbx,
+            do_checkpoint=True,
+            do_changeset=False,
+            changeset_sync=False,
+            do_observe=False,
+        )
+
+        seen: list[ExecEvent | ExecDone] = []
+        for event in stream:
+            seen.append(event)
+            break
+
+        # While `stream` is still strongly referenced, the underlying generator
+        # must already be closed without waiting for GC.
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(closed.is_set())
+        self.assertFalse(stream._consumed)
+        self.assertEqual(build_calls, [])
+        with self.assertRaises(RuntimeError):
+            _ = stream.result
+
+    def test_context_manager_closes_underlying_generator_on_early_or_unconsumed_exit(
+        self,
+    ) -> None:
+        from crab.sandbox import ExecStream
+
+        # Case 1: started via an explicit iterator kept alive past `with`.
+        gen_closed = threading.Event()
+
+        def _gen():
+            try:
+                yield ExecEvent(channel="stdout", text="chunk-1\n")
+                yield ExecEvent(channel="stdout", text="chunk-2\n")
+                yield ExecDone(returncode=0)
+            finally:
+                gen_closed.set()
+
+        sbx, build_calls = self._make_fake_sandbox()
+        with ExecStream(
+            _gen(),
+            sbx,
+            do_checkpoint=True,
+            do_changeset=False,
+            changeset_sync=False,
+            do_observe=False,
+        ) as stream:
+            it = iter(stream)
+            first = next(it)
+            self.assertIsInstance(first, ExecEvent)
+            self.assertFalse(gen_closed.is_set())
+
+        self.assertTrue(gen_closed.is_set())
+        # Draining the stale iterator after close must not fabricate a result.
+        self.assertEqual(list(it), [])
+        self.assertFalse(stream._consumed)
+        self.assertEqual(build_calls, [])
+        with self.assertRaises(RuntimeError):
+            _ = stream.result
+
+        # Case 2: unconsumed stream closes an underlying closeable iterator
+        # idempotently on context-manager exit and subsequent close() calls.
+        class _CloseableIter:
+            def __init__(self) -> None:
+                self.close_calls = 0
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                raise StopIteration
+
+            def close(self) -> None:
+                self.close_calls += 1
+
+        closeable = _CloseableIter()
+        with ExecStream(
+            closeable,
+            sbx,
+            do_checkpoint=False,
+            do_changeset=False,
+            changeset_sync=False,
+            do_observe=False,
+        ) as unconsumed:
+            self.assertEqual(closeable.close_calls, 0)
+        self.assertEqual(closeable.close_calls, 1)
+        unconsumed.close()
+        self.assertEqual(closeable.close_calls, 1)
+        with self.assertRaises(RuntimeError):
+            _ = unconsumed.result
+
+    def test_exception_during_iteration_closes_underlying_generator(self) -> None:
+        from crab.sandbox import ExecStream
+
+        closed = threading.Event()
+
+        def _gen():
+            try:
+                yield ExecEvent(channel="stdout", text="boom\n")
+                yield ExecDone(returncode=0)
+            finally:
+                closed.set()
+
+        sbx, build_calls = self._make_fake_sandbox()
+        stream = ExecStream(
+            _gen(),
+            sbx,
+            do_checkpoint=True,
+            do_changeset=False,
+            changeset_sync=False,
+            do_observe=False,
+        )
+        with self.assertRaises(ValueError):
+            for _ in stream:
+                raise ValueError("caller aborted")
+
+        self.assertTrue(closed.is_set())
+        self.assertFalse(stream._consumed)
+        self.assertEqual(build_calls, [])
+        with self.assertRaises(RuntimeError):
+            _ = stream.result
+
+    def test_full_exhaustion_builds_result_and_closes_idempotently(self) -> None:
+        from crab.sandbox import ExecStream
+
+        class _TrackingIter:
+            def __init__(self) -> None:
+                self._items = [
+                    ExecEvent(channel="stdout", text="ok\n"),
+                    ExecDone(returncode=0),
+                ]
+                self._index = 0
+                self.close_calls = 0
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self._index >= len(self._items):
+                    raise StopIteration
+                item = self._items[self._index]
+                self._index += 1
+                return item
+
+            def close(self) -> None:
+                self.close_calls += 1
+
+        tracker = _TrackingIter()
+        sbx, build_calls = self._make_fake_sandbox()
+        with ExecStream(
+            tracker,
+            sbx,
+            do_checkpoint=True,
+            do_changeset=False,
+            changeset_sync=False,
+            do_observe=False,
+        ) as stream:
+            events = list(stream)
+            self.assertEqual(len(events), 2)
+            self.assertTrue(stream._consumed)
+            self.assertEqual(stream.result.returncode, 0)
+            self.assertEqual(len(build_calls), 1)
+            self.assertTrue(build_calls[0]["do_checkpoint"])
+            self.assertEqual(tracker.close_calls, 1)
+
+        # __exit__ after full exhaustion must be an idempotent no-op.
+        self.assertEqual(tracker.close_calls, 1)
+        # Re-iterating a closed stream yields nothing and does not rebuild.
+        self.assertEqual(list(stream), [])
+        self.assertEqual(len(build_calls), 1)
+
+    def test_retained_iterator_without_close_stops_yielding_after_close(self) -> None:
+        from crab.sandbox import ExecStream
+
+        sbx, build_calls = self._make_fake_sandbox()
+        # Plain list_iterator has no .close() method.
+        raw_iter = iter(
+            [
+                ExecEvent(channel="stdout", text="first\n"),
+                ExecEvent(channel="stdout", text="second\n"),
+                ExecDone(returncode=0),
+            ]
+        )
+        with ExecStream(
+            raw_iter,
+            sbx,
+            do_checkpoint=True,
+            do_changeset=False,
+            changeset_sync=False,
+            do_observe=False,
+        ) as stream:
+            it = iter(stream)
+            first = next(it)
+            self.assertIsInstance(first, ExecEvent)
+            self.assertEqual(first.text, "first\n")
+
+        # After exiting `with`, the retained iterator must stop immediately
+        # without pulling or yielding remaining events from `raw_iter`.
+        self.assertEqual(list(it), [])
+        self.assertFalse(stream._consumed)
+        self.assertEqual(build_calls, [])
+        with self.assertRaises(RuntimeError):
+            _ = stream.result
+
+
+# ---------------------------------------------------------------------------
 # Real daemon E2E test (gate-controlled)
 # ---------------------------------------------------------------------------
 

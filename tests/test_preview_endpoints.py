@@ -279,6 +279,7 @@ class _PreviewHarness(unittest.TestCase):
             },
         }
         self.active_txn: dict[str, dict[str, Any] | None] = {"sbx-src": None}
+        self.checkpoint_stop_failed = False
         self._start_stub_daemon()
         self._start_gateway()
 
@@ -351,8 +352,33 @@ class _PreviewHarness(unittest.TestCase):
                         return
                     if action == "pause":
                         row["status"] = "paused"
-                    elif action in ("stop", "checkpoint-stop"):
+                    elif action == "stop":
                         row["status"] = "stopped"
+                    elif action == "checkpoint-stop":
+                        if outer.checkpoint_stop_failed:
+                            self._json(
+                                200,
+                                {
+                                    "ok": False,
+                                    "sandbox_id": sid,
+                                    "checkpoint_id": "ckpt-failed",
+                                    "status": "failed",
+                                    "stopped": False,
+                                },
+                            )
+                            return
+                        row["status"] = "stopped"
+                        self._json(
+                            200,
+                            {
+                                "ok": True,
+                                "sandbox_id": sid,
+                                "checkpoint_id": "ckpt-ok",
+                                "status": "succeeded",
+                                "stopped": True,
+                            },
+                        )
+                        return
                     elif action in ("resume", "start", "restart"):
                         row["status"] = "running"
                     elif action == "checkpoints" and len(parts) == 3:
@@ -1191,6 +1217,162 @@ class PreviewStreamingAndLifecycleTests(_PreviewHarness):
         self.gateway._reap_idle_sandboxes({"sbx-src": "running"})
         self.assertEqual(self.sandboxes["sbx-src"]["status"], "running")
         self.sse_release.set()
+
+    def test_failed_checkpoint_stop_restores_preview_endpoint_ingress(self) -> None:
+        assert self.gateway.preview_server is not None
+        ep = self.sbx.endpoints.expose(self.app1_port, access="private")
+        grant = ep.create_access_token(expires_in=300)
+
+        self.assertEqual(
+            self.preview_request(
+                "GET", ep.url, "/hello", headers={"X-Crab-Preview-Token": grant.token}
+            )[0],
+            200,
+        )
+
+        # Daemon returns HTTP 200 with ok=False, stopped=False: sandbox stayed
+        # running so preview ingress must be unsuspended instead of stuck at 503.
+        self.checkpoint_stop_failed = True
+        status, body = self.raw_gateway_request(
+            "POST", "/v1/sandboxes/sbx-src/checkpoint-stop", {}
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(body["ok"])
+        self.assertFalse(body["stopped"])
+        self.assertEqual(
+            self.preview_request(
+                "GET", ep.url, "/hello", headers={"X-Crab-Preview-Token": grant.token}
+            )[0],
+            200,
+        )
+
+        # Successful checkpoint-stop keeps preview ingress fenced (503).
+        self.checkpoint_stop_failed = False
+        status, body = self.raw_gateway_request(
+            "POST", "/v1/sandboxes/sbx-src/checkpoint-stop", {}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["stopped"])
+        self.assertEqual(
+            self.preview_request(
+                "GET", ep.url, "/hello", headers={"X-Crab-Preview-Token": grant.token}
+            )[0],
+            503,
+        )
+
+    def test_late_expose_across_pause_resume_does_not_suspend_preview(self) -> None:
+        ep = self.sbx.endpoints.expose(self.app1_port, access="private")
+        grant = ep.create_access_token(expires_in=300)
+
+        get_entered = threading.Event()
+        get_release = threading.Event()
+        orig_proxy = self.gateway.proxy
+
+        def _delayed_get(method: str, path: str, body: Any, timeout: float):
+            if method == "GET" and path == "/sandboxes/sbx-src" and not get_entered.is_set():
+                get_entered.set()
+                get_release.wait(timeout=5.0)
+            return orig_proxy(method, path, body, timeout)
+
+        self.gateway.proxy = _delayed_get  # type: ignore[assignment]
+        exposed: list[Any] = []
+        t_expose = threading.Thread(
+            target=lambda: exposed.append(
+                self.sbx.endpoints.expose(self.app1_port, access="private")
+            )
+        )
+        try:
+            t_expose.start()
+            self.assertTrue(get_entered.wait(timeout=5.0))
+            self.gateway.proxy = orig_proxy  # type: ignore[assignment]
+
+            self.assertEqual(
+                self.raw_gateway_request("POST", "/v1/sandboxes/sbx-src/pause", {})[0],
+                200,
+            )
+            self.assertEqual(
+                self.raw_gateway_request("POST", "/v1/sandboxes/sbx-src/resume", {})[0],
+                200,
+            )
+            self.assertEqual(
+                self.preview_request(
+                    "GET", ep.url, "/hello", headers={"X-Crab-Preview-Token": grant.token}
+                )[0],
+                200,
+            )
+
+            get_release.set()
+            t_expose.join(timeout=5.0)
+            self.assertFalse(t_expose.is_alive())
+            self.assertEqual(exposed[0].status, "ready")
+            self.assertEqual(
+                self.preview_request(
+                    "GET", ep.url, "/hello", headers={"X-Crab-Preview-Token": grant.token}
+                )[0],
+                200,
+            )
+        finally:
+            self.gateway.proxy = orig_proxy  # type: ignore[assignment]
+            get_release.set()
+            t_expose.join(timeout=5.0)
+
+    def test_delayed_post_stop_resync_does_not_overwrite_newer_start(self) -> None:
+        ep = self.sbx.endpoints.expose(self.app1_port, access="private")
+        grant = ep.create_access_token(expires_in=300)
+
+        # Simulate a stop fence with pending resync (e.g., concurrent expose).
+        self.gateway._begin_ingress_fence("sbx-src")
+        self.sandboxes["sbx-src"]["status"] = "stopped"
+        self.gateway._best_effort_sync_sandbox_ingress("sbx-src")
+
+        get_entered = threading.Event()
+        get_release = threading.Event()
+        orig_proxy = self.gateway.proxy
+
+        def _delayed_stop_sync(method: str, path: str, body: Any, timeout: float):
+            data = orig_proxy(method, path, body, timeout)
+            if method == "GET" and path == "/sandboxes/sbx-src" and not get_entered.is_set():
+                get_entered.set()
+                get_release.wait(timeout=5.0)
+            return data
+
+        self.gateway.proxy = _delayed_stop_sync  # type: ignore[assignment]
+        t_end = threading.Thread(
+            target=lambda: self.gateway._end_ingress_fence("sbx-src", resync=False)
+        )
+        try:
+            t_end.start()
+            self.assertTrue(get_entered.wait(timeout=5.0))
+            self.gateway.proxy = orig_proxy  # type: ignore[assignment]
+
+            # Newer /start succeeds and brings preview online.
+            self.assertEqual(
+                self.raw_gateway_request("POST", "/v1/sandboxes/sbx-src/start", {})[0],
+                200,
+            )
+            self.assertEqual(
+                self.preview_request(
+                    "GET", ep.url, "/hello", headers={"X-Crab-Preview-Token": grant.token}
+                )[0],
+                200,
+            )
+
+            # Release delayed post-stop GET returning status='stopped':
+            # must NOT overwrite the newer /start!
+            get_release.set()
+            t_end.join(timeout=5.0)
+            self.assertFalse(t_end.is_alive())
+            self.assertEqual(
+                self.preview_request(
+                    "GET", ep.url, "/hello", headers={"X-Crab-Preview-Token": grant.token}
+                )[0],
+                200,
+            )
+        finally:
+            self.gateway.proxy = orig_proxy  # type: ignore[assignment]
+            get_release.set()
+            t_end.join(timeout=5.0)
 
 
 if __name__ == "__main__":

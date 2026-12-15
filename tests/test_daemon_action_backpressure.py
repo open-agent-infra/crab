@@ -13,8 +13,8 @@ from types import SimpleNamespace
 
 from crab.daemon import server as daemon_server
 from crab.daemon.server import _Routes
-from crab.ids import CheckpointId, SandboxId
-from crab.models import FailureCode, JobStatus
+from crab.ids import CheckpointId, JobId, SandboxId
+from crab.models import ChangesetEntry, ChangesetResult, FailureCode, JobStatus
 
 
 class _FakeRuntime:
@@ -467,6 +467,103 @@ class CheckpointStopTests(unittest.TestCase):
             [(SandboxId("sbx-retry"), CheckpointId("ckpt-durable"))],
         )
         self.assertTrue(any(kind == "stop" for kind, _, _ in self.log))
+
+
+class ChangesetActionJobIdTests(unittest.TestCase):
+    def setUp(self) -> None:
+        daemon_server._ckpt_backpressure = daemon_server._CheckpointBackpressure()
+        daemon_server._sandbox_activity = daemon_server._SandboxActivityGate()
+        daemon_server._job_store = daemon_server._JobStore()
+        self.log: list = []
+
+    def test_consecutive_changeset_only_actions_allocate_distinct_job_ids(self) -> None:
+        call_counter = 0
+
+        class _ChangesetSystem(_FakeSystem):
+            def fork_changeset(self, sid, *, force=False):
+                nonlocal call_counter
+                call_counter += 1
+                return ChangesetResult(
+                    sandbox_id=sid,
+                    base_checkpoint_id=CheckpointId("ckpt-base"),
+                    entries=(
+                        ChangesetEntry(
+                            path=f"/changed-{call_counter}.txt",
+                            change="added",
+                        ),
+                    ),
+                )
+
+        engine = SimpleNamespace(
+            runtime=_FakeRuntime(self.log),
+            system=_ChangesetSystem(self.log, 0.0),
+        )
+        routes = _Routes(_FakeDaemon(engine))
+        sbx = "sbx-changeset-job-ids"
+
+        thread_ident_before = threading.current_thread().ident
+        resp1 = routes.action_sandbox(
+            {"exec": {"argv": ["echo", "1"]}, "changeset": True},
+            sandbox_id=sbx,
+        )
+        ev1 = daemon_server._ckpt_backpressure._event_for(sbx)
+        self.assertTrue(ev1.wait(timeout=5.0))
+
+        thread_ident_second = threading.current_thread().ident
+        self.assertEqual(thread_ident_before, thread_ident_second)
+        resp2 = routes.action_sandbox(
+            {"exec": {"argv": ["echo", "2"]}, "changeset": True},
+            sandbox_id=sbx,
+        )
+        ev2 = daemon_server._ckpt_backpressure._event_for(sbx)
+        self.assertTrue(ev2.wait(timeout=5.0))
+
+        job_id_1 = resp1["job_id"]
+        job_id_2 = resp2["job_id"]
+        self.assertNotEqual(job_id_1, job_id_2)
+        self.assertEqual(str(JobId(job_id_1)), job_id_1)
+        self.assertEqual(str(JobId(job_id_2)), job_id_2)
+        self.assertTrue(job_id_1.startswith("job-"))
+        self.assertTrue(job_id_2.startswith("job-"))
+
+        job1 = routes.get_job({}, sandbox_id=sbx, job_id=job_id_1)
+        job2 = routes.get_job({}, sandbox_id=sbx, job_id=job_id_2)
+        self.assertEqual(job1["status"], "completed")
+        self.assertEqual(job2["status"], "completed")
+        self.assertEqual(
+            job1["result"]["changeset"]["entries"][0]["path"],
+            "/changed-1.txt",
+        )
+        self.assertEqual(
+            job2["result"]["changeset"]["entries"][0]["path"],
+            "/changed-2.txt",
+        )
+
+    def test_unpolled_expired_jobs_are_evicted_on_subsequent_writes(self) -> None:
+        from unittest.mock import patch
+
+        now = [1000.0]
+        store = daemon_server._JobStore()
+        with patch.object(daemon_server._time, "monotonic", side_effect=lambda: now[0]):
+            store.register("job-pending")
+            store.register("job-old-1")
+            store.complete("job-old-1", {"changeset": {"entries": []}})
+
+            now[0] += daemon_server._JOB_TTL_SECONDS + 10.0
+            store.register("job-old-2")
+            store.complete("job-old-2", {"changeset": {"entries": []}})
+
+            # Never called get(); register/complete must have evicted job-old-1
+            # while preserving the still-pending job and the fresh completed job.
+            self.assertNotIn("job-old-1", store._jobs)
+            self.assertIn("job-pending", store._jobs)
+            self.assertIn("job-old-2", store._jobs)
+
+            now[0] += daemon_server._JOB_TTL_SECONDS + 10.0
+            store.fail("job-failed-new", "boom")
+            self.assertNotIn("job-old-2", store._jobs)
+            self.assertIn("job-pending", store._jobs)
+            self.assertIn("job-failed-new", store._jobs)
 
 
 if __name__ == "__main__":

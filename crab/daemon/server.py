@@ -820,22 +820,33 @@ class _Routes:
         timeout_s = body.get("timeout_s")
         capture_output = bool(body.get("capture_output", True))
         track_write_keys = bool(body.get("track_write_keys", False))
+        track_rw_sets = bool(body.get("track_rw_sets", False))
+        verify_writes_with_zfs = bool(body.get("verify_writes_with_zfs", False))
+        force_rw_backend = str(body.get("force_rw_backend") or "auto").strip().lower()
+        if force_rw_backend not in {"auto", "btf_vfs", "tracepoint_fallback"}:
+            raise _BadRequest(
+                "force_rw_backend must be 'auto', 'btf_vfs', or 'tracepoint_fallback'"
+            )
         workspace_dir = str(body.get("workspace_dir") or cwd or "/work")
-        raw_max_wk = body.get("max_write_keys", 1024)
-        if raw_max_wk is None or raw_max_wk == "unlimited":
-            max_write_keys: int | None = None
-        elif isinstance(raw_max_wk, int) and not isinstance(raw_max_wk, bool):
-            max_write_keys = raw_max_wk
+        from ..runtime.rw_sets import parse_max_rw_keys
+
+        try:
+            max_write_keys = parse_max_rw_keys(body.get("max_write_keys", 1024))
+        except ValueError as exc:
+            raise _BadRequest(str(exc).replace("max_rw_keys", "max_write_keys")) from exc
+        if "max_rw_keys" in body:
+            try:
+                max_rw_keys = parse_max_rw_keys(body.get("max_rw_keys"))
+            except ValueError as exc:
+                raise _BadRequest(str(exc)) from exc
         else:
-            raise _BadRequest("max_write_keys must be an integer, null, or 'unlimited'")
+            max_rw_keys = max_write_keys
         self._begin_command(sandbox_id)
         snap_id = None
         write_keys: list[str] = []
         write_keys_truncated = False
         try:
-            if track_write_keys and hasattr(eng.runtime, "begin_exec_write_tracking"):
-                snap_id = eng.runtime.begin_exec_write_tracking(sid)
-            try:
+            if track_rw_sets:
                 result = eng.runtime.exec(
                     sid,
                     list(argv),
@@ -844,26 +855,45 @@ class _Routes:
                     user=user,
                     timeout_s=timeout_s,
                     capture_output=capture_output,
+                    track_rw_sets=True,
+                    track_write_keys=track_write_keys,
+                    workspace_dir=workspace_dir,
+                    max_rw_keys=max_rw_keys,
+                    verify_writes_with_zfs=verify_writes_with_zfs,
+                    force_rw_backend=force_rw_backend,
                 )
-            except BaseException:
-                if snap_id is not None and hasattr(eng.runtime, "finish_exec_write_tracking"):
-                    eng.runtime.finish_exec_write_tracking(
-                        sid, snap_id, workspace_dir=workspace_dir, max_keys=max_write_keys, collect_diff=False
-                    )
-                    snap_id = None
-                raise
-            if track_write_keys:
-                if hasattr(eng.runtime, "finish_exec_write_tracking"):
-                    write_keys, write_keys_truncated = eng.runtime.finish_exec_write_tracking(
+            else:
+                if track_write_keys and hasattr(eng.runtime, "begin_exec_write_tracking"):
+                    snap_id = eng.runtime.begin_exec_write_tracking(sid)
+                try:
+                    result = eng.runtime.exec(
                         sid,
-                        snap_id,
-                        workspace_dir=workspace_dir,
-                        max_keys=max_write_keys,
-                        collect_diff=True,
+                        list(argv),
+                        cwd=cwd,
+                        env=env,
+                        user=user,
+                        timeout_s=timeout_s,
+                        capture_output=capture_output,
                     )
-                    snap_id = None
-                else:
-                    write_keys_truncated = True
+                except BaseException:
+                    if snap_id is not None and hasattr(eng.runtime, "finish_exec_write_tracking"):
+                        eng.runtime.finish_exec_write_tracking(
+                            sid, snap_id, workspace_dir=workspace_dir, max_keys=max_write_keys, collect_diff=False
+                        )
+                        snap_id = None
+                    raise
+                if track_write_keys:
+                    if hasattr(eng.runtime, "finish_exec_write_tracking"):
+                        write_keys, write_keys_truncated = eng.runtime.finish_exec_write_tracking(
+                            sid,
+                            snap_id,
+                            workspace_dir=workspace_dir,
+                            max_keys=max_write_keys,
+                            collect_diff=True,
+                        )
+                        snap_id = None
+                    else:
+                        write_keys_truncated = True
         finally:
             if snap_id is not None and hasattr(eng.runtime, "finish_exec_write_tracking"):
                 eng.runtime.finish_exec_write_tracking(
@@ -876,7 +906,30 @@ class _Routes:
             "stdout": result.stdout,
             "stderr": result.stderr,
         }
-        if track_write_keys:
+        if track_rw_sets:
+            payload["net_read_keys"] = list(result.net_read_keys or ())
+            payload["net_write_keys"] = list(result.net_write_keys or ())
+            payload["dir_scan_keys"] = list(result.dir_scan_keys or ())
+            payload["rw_sets_truncated"] = bool(result.rw_sets_truncated)
+            payload["rw_sets_backend"] = result.rw_sets_backend or "unavailable"
+            payload["rw_sets_exact"] = bool(result.rw_sets_exact)
+            payload["ringbuf_drops"] = int(result.ringbuf_drops)
+            if result.rw_sets_metrics is not None:
+                payload["rw_sets_metrics"] = dict(result.rw_sets_metrics)
+            if verify_writes_with_zfs:
+                payload["zfs_verified_write_keys"] = list(result.zfs_verified_write_keys or ())
+                payload["zfs_write_keys_match"] = result.zfs_write_keys_match
+            if track_write_keys:
+                wk = (
+                    list(result.write_keys)
+                    if result.write_keys is not None
+                    else list(result.net_write_keys or ())
+                )
+                payload["write_keys"] = wk
+                payload["write_keys_truncated"] = bool(
+                    result.write_keys_truncated or result.rw_sets_truncated
+                )
+        elif track_write_keys:
             payload["write_keys"] = write_keys
             payload["write_keys_truncated"] = write_keys_truncated
         return {
@@ -1239,6 +1292,7 @@ class _Routes:
         status = getattr(result.status, "value", str(result.status))
         failure_code_raw = getattr(result, "failure_code", None)
         failure_code = getattr(failure_code_raw, "value", failure_code_raw)
+        manifest_meta = dict(getattr(getattr(result, "manifest", None), "metadata", None) or {})
         return {
             "ok": status == "succeeded",
             "sandbox_id": sandbox_id,
@@ -1246,6 +1300,7 @@ class _Routes:
             "status": status,
             "failure_code": failure_code,
             "message": getattr(result, "message", None) or "",
+            "metadata": manifest_meta,
         }
 
     def create_checkpoint(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
@@ -1854,6 +1909,22 @@ class _Routes:
         user = exec_spec.get("user")
         timeout_s = exec_spec.get("timeout_s")
         capture_output = bool(exec_spec.get("capture_output", True))
+        track_rw_sets = bool(exec_spec.get("track_rw_sets", False))
+        verify_writes_with_zfs = bool(exec_spec.get("verify_writes_with_zfs", False))
+        force_rw_backend = str(exec_spec.get("force_rw_backend") or "auto").strip().lower()
+        if force_rw_backend not in {"auto", "btf_vfs", "tracepoint_fallback"}:
+            raise _BadRequest(
+                "force_rw_backend must be 'auto', 'btf_vfs', or 'tracepoint_fallback'"
+            )
+        workspace_dir = str(exec_spec.get("workspace_dir") or cwd or "/work")
+        max_rw_keys: int | None = 1024
+        if track_rw_sets:
+            from ..runtime.rw_sets import parse_max_rw_keys
+
+            try:
+                max_rw_keys = parse_max_rw_keys(exec_spec.get("max_rw_keys", 1024))
+            except ValueError as exc:
+                raise _BadRequest(str(exc)) from exc
         do_checkpoint = bool(body.get("checkpoint"))
         do_changeset = bool(body.get("changeset"))
 
@@ -1862,22 +1933,47 @@ class _Routes:
         # it cannot slip between exec completion and async checkpoint start.
         self._begin_command(sandbox_id)
         try:
+            exec_kwargs: dict[str, Any] = {
+                "cwd": cwd,
+                "env": env,
+                "user": user,
+                "timeout_s": timeout_s,
+                "capture_output": capture_output,
+            }
+            if track_rw_sets:
+                exec_kwargs.update(
+                    track_rw_sets=True,
+                    workspace_dir=workspace_dir,
+                    max_rw_keys=max_rw_keys,
+                    verify_writes_with_zfs=verify_writes_with_zfs,
+                    force_rw_backend=force_rw_backend,
+                )
             exec_result = eng.runtime.exec(
                 sid,
                 argv,
-                cwd=cwd,
-                env=env,
-                user=user,
-                timeout_s=timeout_s,
-                capture_output=capture_output,
+                **exec_kwargs,
             )
+            exec_payload: dict[str, Any] = {
+                "returncode": int(exec_result.returncode),
+                "stdout": exec_result.stdout,
+                "stderr": exec_result.stderr,
+            }
+            if track_rw_sets:
+                exec_payload["net_read_keys"] = list(exec_result.net_read_keys or ())
+                exec_payload["net_write_keys"] = list(exec_result.net_write_keys or ())
+                exec_payload["dir_scan_keys"] = list(exec_result.dir_scan_keys or ())
+                exec_payload["rw_sets_truncated"] = bool(exec_result.rw_sets_truncated)
+                exec_payload["rw_sets_backend"] = exec_result.rw_sets_backend or "unavailable"
+                exec_payload["rw_sets_exact"] = bool(exec_result.rw_sets_exact)
+                exec_payload["ringbuf_drops"] = int(exec_result.ringbuf_drops)
+                if exec_result.rw_sets_metrics is not None:
+                    exec_payload["rw_sets_metrics"] = dict(exec_result.rw_sets_metrics)
+                if verify_writes_with_zfs:
+                    exec_payload["zfs_verified_write_keys"] = list(exec_result.zfs_verified_write_keys or ())
+                    exec_payload["zfs_write_keys_match"] = exec_result.zfs_write_keys_match
             response: dict[str, Any] = {
                 "ok": True,
-                "exec": {
-                    "returncode": int(exec_result.returncode),
-                    "stdout": exec_result.stdout,
-                    "stderr": exec_result.stderr,
-                },
+                "exec": exec_payload,
             }
             if int(exec_result.returncode) != 0:
                 # A non-zero action is complete as an exec result, but it is

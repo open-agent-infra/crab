@@ -277,13 +277,29 @@ class _SystemShim:
         manifest = (
             None
             if checkpoint_id is None or status != JobStatus.SUCCEEDED
-            else SimpleNamespace(checkpoint_id=checkpoint_id)
+            else SimpleNamespace(
+                checkpoint_id=checkpoint_id,
+                metadata=dict(response.get("metadata") or {}),
+            )
         )
         return SimpleNamespace(
             checkpoint_id=checkpoint_id,
             manifest=manifest,
             status=status,
             message=str(response.get("message") or ""),
+        )
+
+    def checkpoint_requested(
+        self,
+        sandbox_id: SandboxId,
+        *,
+        leave_running: bool = True,
+        checkpoint_id: str | None = None,
+    ):
+        return self.checkpoint_once(
+            sandbox_id,
+            leave_running=leave_running,
+            checkpoint_id=checkpoint_id,
         )
 
     def restore_once(
@@ -682,10 +698,16 @@ class RuntimeProxy(Runtime):
         argv: list[str],
         *,
         cwd: str | None = None,
-        env: dict[str, str] | None = None,
+        env: dict[str, object] | None = None,
         user: str | None = None,
         timeout_s: float | None = None,
         capture_output: bool = True,
+        track_rw_sets: bool = False,
+        track_write_keys: bool = False,
+        workspace_dir: str | None = None,
+        max_rw_keys: int | str | None = None,
+        verify_writes_with_zfs: bool = False,
+        force_rw_backend: str = "auto",
     ) -> SandboxExecResult:
         payload: dict[str, Any] = {
             "argv": list(argv),
@@ -699,6 +721,19 @@ class RuntimeProxy(Runtime):
             payload["user"] = user
         if timeout_s is not None:
             payload["timeout_s"] = float(timeout_s)
+        if track_write_keys:
+            payload["track_write_keys"] = True
+        if track_rw_sets:
+            payload["track_rw_sets"] = True
+            payload["max_rw_keys"] = "unlimited" if max_rw_keys is None else max_rw_keys
+            if verify_writes_with_zfs:
+                payload["verify_writes_with_zfs"] = True
+            if force_rw_backend and force_rw_backend != "auto":
+                payload["force_rw_backend"] = force_rw_backend
+        elif max_rw_keys is not None:
+            payload["max_rw_keys"] = max_rw_keys
+        if workspace_dir is not None:
+            payload["workspace_dir"] = workspace_dir
         # The daemon's `runtime.exec` can block for the full task timeout,
         # so the HTTP timeout must comfortably exceed it — otherwise the
         # client gives up before the daemon returns. 60s of headroom is
@@ -724,6 +759,22 @@ class RuntimeProxy(Runtime):
             returncode=int(raw["returncode"]),
             stdout=str(raw.get("stdout") or ""),
             stderr=str(raw.get("stderr") or ""),
+            write_keys=None if "write_keys" not in raw else tuple(raw.get("write_keys") or ()),
+            write_keys_truncated=bool(raw.get("write_keys_truncated", False)),
+            net_read_keys=None if "net_read_keys" not in raw else tuple(raw.get("net_read_keys") or ()),
+            net_write_keys=None if "net_write_keys" not in raw else tuple(raw.get("net_write_keys") or ()),
+            dir_scan_keys=None if "dir_scan_keys" not in raw else tuple(raw.get("dir_scan_keys") or ()),
+            rw_sets_truncated=bool(raw.get("rw_sets_truncated", False)),
+            rw_sets_backend=raw.get("rw_sets_backend"),
+            rw_sets_exact=bool(raw.get("rw_sets_exact", False)),
+            ringbuf_drops=int(raw.get("ringbuf_drops", 0) or 0),
+            rw_sets_metrics=raw.get("rw_sets_metrics"),
+            zfs_verified_write_keys=(
+                None
+                if "zfs_verified_write_keys" not in raw
+                else tuple(raw.get("zfs_verified_write_keys") or ())
+            ),
+            zfs_write_keys_match=raw.get("zfs_write_keys_match"),
         )
 
     def stream_exec(
@@ -807,6 +858,11 @@ class RuntimeProxy(Runtime):
         changeset: bool = False,
         changeset_since: str | None = None,
         observe: bool = False,
+        track_rw_sets: bool = False,
+        workspace_dir: str | None = None,
+        max_rw_keys: int | str | None = None,
+        verify_writes_with_zfs: bool = False,
+        force_rw_backend: str = "auto",
     ) -> dict[str, Any]:
         """Single-round-trip batch action: exec + observe + checkpoint + changeset.
 
@@ -825,6 +881,15 @@ class RuntimeProxy(Runtime):
             exec_spec["user"] = user
         if timeout_s is not None:
             exec_spec["timeout_s"] = float(timeout_s)
+        if track_rw_sets:
+            exec_spec["track_rw_sets"] = True
+            exec_spec["max_rw_keys"] = "unlimited" if max_rw_keys is None else max_rw_keys
+            if workspace_dir is not None:
+                exec_spec["workspace_dir"] = workspace_dir
+            if verify_writes_with_zfs:
+                exec_spec["verify_writes_with_zfs"] = True
+            if force_rw_backend and force_rw_backend != "auto":
+                exec_spec["force_rw_backend"] = force_rw_backend
 
         payload: dict[str, Any] = {"exec": exec_spec}
         if observe:

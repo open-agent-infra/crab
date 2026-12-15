@@ -55,6 +55,7 @@ jobs:
             tests.test_exec_streaming \
             tests.test_exec_timeout_contract \
             tests.test_exec_write_keys \
+            tests.test_exec_rw_sets \
             tests.test_daemon_action_backpressure.ChangesetActionJobIdTests \
             tests.test_fork_daemon \
             tests.test_fork_wiring.ForkOnceTests \

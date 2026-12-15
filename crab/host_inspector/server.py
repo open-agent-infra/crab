@@ -192,6 +192,62 @@ class HostInspectorDaemon:
     def stop(self) -> None:
         self._fs_monitor.stop()
 
+    def capabilities(self) -> dict[str, object]:
+        if hasattr(self._fs_monitor, "capabilities"):
+            return dict(self._fs_monitor.capabilities())
+        return {"btf_vfs_available": False, "helper_running": False}
+
+    def begin_exec_rw(
+        self,
+        *,
+        sandbox_id: str,
+        exec_cgroup_id: int = 0,
+        root_pid: int = 0,
+        rootfs_s_dev: int = 0,
+        workspace_s_dev: int = 0,
+        workspace_root_ino: int = 0,
+        rootfs_mountpoint: str = "",
+        workspace_dir: str = "/work",
+        max_keys: int = 0,
+        backend: str = "auto",
+    ) -> dict[str, object]:
+        if not hasattr(self._fs_monitor, "begin_exec_rw"):
+            return {"ok": False, "exec_id": 0, "backend": "unavailable"}
+        return dict(
+            self._fs_monitor.begin_exec_rw(
+                sandbox_id=sandbox_id,
+                exec_cgroup_id=exec_cgroup_id,
+                root_pid=root_pid,
+                rootfs_s_dev=rootfs_s_dev,
+                workspace_s_dev=workspace_s_dev,
+                workspace_root_ino=workspace_root_ino,
+                rootfs_mountpoint=rootfs_mountpoint,
+                workspace_dir=workspace_dir,
+                max_keys=max_keys,
+                backend=backend,
+            )
+        )
+
+    def end_exec_rw(
+        self,
+        exec_id: int,
+        *,
+        collect: bool = True,
+    ) -> dict[str, object]:
+        if not hasattr(self._fs_monitor, "end_exec_rw"):
+            return {
+                "ok": False,
+                "exec_id": int(exec_id),
+                "backend": "unavailable",
+                "ringbuf_drops": 0,
+                "uncertain_events": 1,
+                "raw_events": 0,
+                "reads": [],
+                "writes": [],
+                "dirs": [],
+            }
+        return dict(self._fs_monitor.end_exec_rw(int(exec_id), collect=collect))
+
     def register(
         self,
         sandbox_id: str,
@@ -1462,6 +1518,9 @@ class HostInspectorServer:
                     if self.path == "/healthz":
                         self._write_json(HTTPStatus.OK, {"ok": True})
                         return
+                    if self.path == "/capabilities":
+                        self._write_json(HTTPStatus.OK, {"ok": True, **daemon.capabilities()})
+                        return
                     self._write_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
                 except _ClientDisconnectedError:
                     logger.debug("Host inspector client disconnected during GET response")
@@ -1523,6 +1582,30 @@ class HostInspectorServer:
                         )
                         logger.debug(f"host-inspector: update_filters {payload=} {result=}")
                         self._write_json(HTTPStatus.OK, {"ok": True, "status": result})
+                        return
+                    if self.path == "/exec_rw/begin":
+                        payload = self._read_json()
+                        result = daemon.begin_exec_rw(
+                            sandbox_id=str(payload.get("sandbox_id") or ""),
+                            exec_cgroup_id=int(payload.get("exec_cgroup_id") or 0),
+                            root_pid=int(payload.get("root_pid") or 0),
+                            rootfs_s_dev=int(payload.get("rootfs_s_dev") or 0),
+                            workspace_s_dev=int(payload.get("workspace_s_dev") or 0),
+                            workspace_root_ino=int(payload.get("workspace_root_ino") or 0),
+                            rootfs_mountpoint=str(payload.get("rootfs_mountpoint") or ""),
+                            workspace_dir=str(payload.get("workspace_dir") or "/work"),
+                            max_keys=int(payload.get("max_keys") or 0),
+                            backend=str(payload.get("backend") or "auto"),
+                        )
+                        self._write_json(HTTPStatus.OK, result)
+                        return
+                    if self.path == "/exec_rw/end":
+                        payload = self._read_json()
+                        result = daemon.end_exec_rw(
+                            int(payload["exec_id"]),
+                            collect=bool(payload.get("collect", True)),
+                        )
+                        self._write_json(HTTPStatus.OK, result)
                         return
                     self._write_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
                 except KeyError as exc:

@@ -318,6 +318,16 @@ class ActionResult:
     changeset: AsyncChangeset | list[dict] | None = None
     filesystem_changed: bool | None = None
     process_changed: bool | None = None
+    net_read_keys: list[str] | None = None
+    net_write_keys: list[str] | None = None
+    dir_scan_keys: list[str] | None = None
+    rw_sets_truncated: bool = False
+    rw_sets_backend: str | None = None
+    rw_sets_exact: bool = False
+    ringbuf_drops: int = 0
+    rw_sets_metrics: dict[str, Any] | None = None
+    zfs_verified_write_keys: list[str] | None = None
+    zfs_write_keys_match: bool | None = None
 
 
 class ExecStream:
@@ -481,6 +491,11 @@ class _CommandsNamespace:
         changeset: bool = False,
         changeset_sync: bool = False,
         observe: bool = False,
+        track_rw_sets: bool = False,
+        workspace_dir: str | None = None,
+        max_rw_keys: int | str | None = 1024,
+        verify_writes_with_zfs: bool = False,
+        force_rw_backend: str = "auto",
     ) -> ActionResult:
         """Execute a command and return an ActionResult.
 
@@ -529,29 +544,50 @@ class _CommandsNamespace:
         # If any enrichment is requested AND we're in remote mode, use the
         # batch action endpoint to save round-trips.
         runtime = self._sandbox._engine.runtime
+        parsed_max_rw: int | None = None
+        if track_rw_sets:
+            from .runtime.rw_sets import parse_max_rw_keys
+
+            parsed_max_rw = parse_max_rw_keys(max_rw_keys)
         if (do_checkpoint or changeset or observe) and hasattr(runtime, "batch_action"):
             return self._run_batch(
                 argv=argv, cwd=cwd, env=merged_env, user=user,
                 timeout=timeout, capture_output=capture_output, check=check,
                 do_checkpoint=do_checkpoint, changeset=changeset,
                 changeset_sync=changeset_sync, observe=observe,
+                track_rw_sets=track_rw_sets,
+                workspace_dir=workspace_dir,
+                max_rw_keys=parsed_max_rw,
+                verify_writes_with_zfs=verify_writes_with_zfs,
+                force_rw_backend=force_rw_backend,
             )
 
+        exec_kwargs: dict[str, Any] = {
+            "cwd": cwd,
+            "env": merged_env,
+            "user": user,
+            "timeout_s": timeout,
+            "capture_output": capture_output,
+        }
+        if track_rw_sets:
+            exec_kwargs.update(
+                track_rw_sets=True,
+                workspace_dir=workspace_dir,
+                max_rw_keys=parsed_max_rw,
+                verify_writes_with_zfs=verify_writes_with_zfs,
+                force_rw_backend=force_rw_backend,
+            )
         result = runtime.exec(
             self._sandbox.sandbox_id,
             argv,
-            cwd=cwd,
-            env=merged_env,
-            user=user,
-            timeout_s=timeout,
-            capture_output=capture_output,
+            **exec_kwargs,
         )
         if check and result.returncode != 0:
             raise RuntimeError(
                 f"sandbox command failed: rc={result.returncode} cmd={cmd!r} "
                 f"stderr={result.stderr!r}"
             )
-        return self._sandbox._build_action_result(
+        action = self._sandbox._build_action_result(
             returncode=result.returncode,
             stdout=result.stdout,
             stderr=result.stderr,
@@ -561,6 +597,22 @@ class _CommandsNamespace:
             changeset_sync=changeset_sync,
             do_observe=observe,
         )
+        if track_rw_sets:
+            action.net_read_keys = list(result.net_read_keys or ())
+            action.net_write_keys = list(result.net_write_keys or ())
+            action.dir_scan_keys = list(result.dir_scan_keys or ())
+            action.rw_sets_truncated = bool(result.rw_sets_truncated)
+            action.rw_sets_backend = result.rw_sets_backend
+            action.rw_sets_exact = bool(result.rw_sets_exact)
+            action.ringbuf_drops = int(result.ringbuf_drops)
+            action.rw_sets_metrics = result.rw_sets_metrics
+            action.zfs_verified_write_keys = (
+                None
+                if result.zfs_verified_write_keys is None
+                else list(result.zfs_verified_write_keys)
+            )
+            action.zfs_write_keys_match = result.zfs_write_keys_match
+        return action
 
     def _run_batch(
         self,
@@ -576,6 +628,11 @@ class _CommandsNamespace:
         changeset: bool,
         changeset_sync: bool,
         observe: bool,
+        track_rw_sets: bool = False,
+        workspace_dir: str | None = None,
+        max_rw_keys: int | None = 1024,
+        verify_writes_with_zfs: bool = False,
+        force_rw_backend: str = "auto",
     ) -> ActionResult:
         """Execute via the daemon batch action endpoint (one round-trip)."""
         sandbox = self._sandbox
@@ -596,20 +653,31 @@ class _CommandsNamespace:
         if changeset and prev_ckpt_id:
             changeset_since = prev_ckpt_id
 
+        batch_kwargs: dict[str, Any] = {
+            "argv": argv,
+            "cwd": cwd,
+            "env": env,
+            "user": user,
+            "timeout_s": timeout,
+            "capture_output": capture_output,
+            "checkpoint": do_checkpoint,
+            "checkpoint_id": ckpt_id,
+            "changeset": changeset,
+            "changeset_since": changeset_since,
+            "observe": observe,
+        }
+        if track_rw_sets:
+            batch_kwargs.update(
+                track_rw_sets=True,
+                workspace_dir=workspace_dir,
+                max_rw_keys=max_rw_keys,
+                verify_writes_with_zfs=verify_writes_with_zfs,
+                force_rw_backend=force_rw_backend,
+            )
         try:
             response = runtime.batch_action(
                 sandbox.sandbox_id,
-                argv=argv,
-                cwd=cwd,
-                env=env,
-                user=user,
-                timeout_s=timeout,
-                capture_output=capture_output,
-                checkpoint=do_checkpoint,
-                checkpoint_id=ckpt_id,
-                changeset=changeset,
-                changeset_since=changeset_since,
-                observe=observe,
+                **batch_kwargs,
             )
         except BaseException:
             # The daemon never reserved a checkpoint when exec failed or
@@ -704,7 +772,7 @@ class _CommandsNamespace:
         fs_changed = response.get("filesystem_changed")
         proc_changed = response.get("process_changed")
 
-        return ActionResult(
+        action = ActionResult(
             returncode=returncode,
             stdout=stdout,
             stderr=stderr,
@@ -714,6 +782,19 @@ class _CommandsNamespace:
             filesystem_changed=fs_changed,
             process_changed=proc_changed,
         )
+        if track_rw_sets:
+            action.net_read_keys = list(exec_data.get("net_read_keys") or ())
+            action.net_write_keys = list(exec_data.get("net_write_keys") or ())
+            action.dir_scan_keys = list(exec_data.get("dir_scan_keys") or ())
+            action.rw_sets_truncated = bool(exec_data.get("rw_sets_truncated", False))
+            action.rw_sets_backend = exec_data.get("rw_sets_backend")
+            action.rw_sets_exact = bool(exec_data.get("rw_sets_exact", False))
+            action.ringbuf_drops = int(exec_data.get("ringbuf_drops", 0) or 0)
+            action.rw_sets_metrics = exec_data.get("rw_sets_metrics")
+            raw_zfs = exec_data.get("zfs_verified_write_keys")
+            action.zfs_verified_write_keys = None if raw_zfs is None else list(raw_zfs)
+            action.zfs_write_keys_match = exec_data.get("zfs_write_keys_match")
+        return action
 
     def stream(
         self,

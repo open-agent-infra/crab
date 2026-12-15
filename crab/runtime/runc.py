@@ -5,6 +5,7 @@ import fcntl
 import json
 import logging
 import os
+import posixpath
 import selectors
 import signal
 import shutil
@@ -27,6 +28,7 @@ from .base import CommandResult, CommandRunner, SubprocessCommandRunner
 from .btrfs_provider import BtrfsProvider
 from .fs_provider import FilesystemProvider
 from .overlay_provider import OverlayProvider
+from .rw_sets import kernel_mkdev, normalize_exec_rw_sets, parse_max_rw_keys
 from .zfs_provider import ZfsProvider
 
 logger = logging.getLogger(__name__)
@@ -775,6 +777,9 @@ class RuncRuntime(Runtime):
         # closing the socket so CRIU can dump cleanly.
         self._active_execs_lock = Lock()
         self._active_execs: dict[SandboxId, dict[subprocess.Popen, _ExecScope]] = {}
+        self._cgroup_path_cache_lock = Lock()
+        self._cgroup_path_cache: dict[SandboxId, Path] = {}
+        self._cgroup_path_cache_gen: dict[SandboxId, int] = {}
         # Active `criu lazy-pages` daemons indexed by daemon PID. The CRIU
         # daemon serves userfaultfd page faults from the on-disk image set
         # for the lifetime of the restored process. If the runtime image
@@ -1416,6 +1421,7 @@ class RuncRuntime(Runtime):
     _STOP_POLL_INTERVAL_S = 0.1
 
     def stop(self, sandbox_id: SandboxId) -> None:
+        self._invalidate_cgroup_path_cache(sandbox_id)
         description = self.describe(sandbox_id)
         self._run_command(
             [self._runtime_bin, "--root", str(self._paths.state_root), "kill", str(sandbox_id), "TERM"],
@@ -1524,6 +1530,7 @@ class RuncRuntime(Runtime):
         boots with the same filesystem but a fresh process tree (analogous to
         ``docker start`` on a stopped container). Process state from before the
         stop is gone — use checkpoint/restore to preserve it."""
+        self._invalidate_cgroup_path_cache(sandbox_id)
         description = self.describe(sandbox_id)
         bundle_path = self.bundle_path_for(sandbox_id)
         self.delete_runtime(sandbox_id, force=True, ignore_missing=True)
@@ -1642,15 +1649,18 @@ class RuncRuntime(Runtime):
         self._persist(description)
 
     def prepare_for_restore(self, sandbox_id: SandboxId) -> None:
+        self._invalidate_cgroup_path_cache(sandbox_id)
         self.delete_runtime(sandbox_id, force=True, ignore_missing=True)
 
     def mark_restored(self, sandbox_id: SandboxId) -> None:
+        self._invalidate_cgroup_path_cache(sandbox_id)
         description = self.describe(sandbox_id)
         updated = replace(description, status="running")
         self._update_description(updated)
         self._register_with_host_inspector(updated)
 
     def delete(self, sandbox_id: SandboxId) -> None:
+        self._invalidate_cgroup_path_cache(sandbox_id)
         self.delete_runtime(sandbox_id, force=True, ignore_missing=True)
         self.destroy_filesystem_dataset(sandbox_id)
         metadata_path = self._metadata_path(sandbox_id)
@@ -1901,7 +1911,19 @@ class RuncRuntime(Runtime):
             parent_cgroup_path=parent,
         )
 
+    def _invalidate_cgroup_path_cache(self, sandbox_id: SandboxId) -> None:
+        with self._cgroup_path_cache_lock:
+            self._cgroup_path_cache.pop(sandbox_id, None)
+            self._cgroup_path_cache_gen[sandbox_id] = (
+                self._cgroup_path_cache_gen.get(sandbox_id, 0) + 1
+            )
+
     def _container_cgroup_path(self, sandbox_id: SandboxId) -> Path | None:
+        with self._cgroup_path_cache_lock:
+            gen = self._cgroup_path_cache_gen.get(sandbox_id, 0)
+            cached = self._cgroup_path_cache.get(sandbox_id)
+        if cached is not None and cached.is_dir():
+            return cached
         cgroup_root = Path("/sys/fs/cgroup")
         config_path = self.bundle_path_for(sandbox_id) / "config.json"
         try:
@@ -1912,6 +1934,9 @@ class RuncRuntime(Runtime):
         if isinstance(cgroups_path, str) and cgroups_path and ":" not in cgroups_path:
             candidate = cgroup_root / cgroups_path.lstrip("/")
             if candidate.is_dir():
+                with self._cgroup_path_cache_lock:
+                    if self._cgroup_path_cache_gen.get(sandbox_id, 0) == gen:
+                        self._cgroup_path_cache[sandbox_id] = candidate
                 return candidate
 
         # A systemd-style cgroupsPath is not a literal filesystem path.  The
@@ -1932,6 +1957,9 @@ class RuncRuntime(Runtime):
                 if len(fields) == 3 and fields[0] == "0":
                     candidate = cgroup_root / fields[2].lstrip("/")
                     if candidate.is_dir():
+                        with self._cgroup_path_cache_lock:
+                            if self._cgroup_path_cache_gen.get(sandbox_id, 0) == gen:
+                                self._cgroup_path_cache[sandbox_id] = candidate
                         return candidate
         except OSError:
             return None
@@ -2388,6 +2416,155 @@ class RuncRuntime(Runtime):
                 if not bucket:
                     self._active_execs.pop(sandbox_id, None)
 
+    def _ensure_exec_rw_cgroup(
+        self,
+        sandbox_id: SandboxId,
+        scope: _ExecScope,
+    ) -> tuple[_ExecScope, bool]:
+        """Ensure an isolated per-exec child cgroup exists for eBPF RW tracking.
+
+        Returns ``(updated_scope, created_for_rw)``. When ``scope`` already has
+        a child cgroup (created because ``timeout_s`` was provided), reuses it.
+        Falls back gracefully without error if cgroup v2 is unavailable.
+        """
+        if scope.cgroup_path is not None:
+            return scope, False
+        cgroup_root = Path("/sys/fs/cgroup")
+        if not (cgroup_root / "cgroup.controllers").is_file():
+            return scope, False
+        parent = self._container_cgroup_path(sandbox_id)
+        if parent is None:
+            return scope, False
+        cgroup_name = f"exec-{scope.token}"
+        cgroup_path = parent / cgroup_name
+        try:
+            cgroup_path.mkdir(mode=0o755)
+        except OSError:
+            logger.debug(
+                "Per-exec RW cgroup unavailable for sandbox=%s path=%s",
+                sandbox_id,
+                cgroup_path,
+                exc_info=True,
+            )
+            return scope, False
+        return (
+            replace(
+                scope,
+                cgroup_name=cgroup_name,
+                cgroup_path=cgroup_path,
+                parent_cgroup_path=parent,
+            ),
+            True,
+        )
+
+    def _resolve_exec_rw_devices(
+        self,
+        sandbox_id: SandboxId,
+        workspace_dir: str,
+    ) -> tuple[int, int, int, str, bool]:
+        bundle_path = self.bundle_path_for(sandbox_id)
+        rootfs = bundle_path / "rootfs"
+        rootfs_s_dev = 0
+        workspace_s_dev = 0
+        workspace_root_ino = 0
+        uncertain = False
+        try:
+            rootfs_s_dev = kernel_mkdev(os.stat(rootfs).st_dev)
+        except OSError:
+            rootfs_s_dev = 0
+            uncertain = True
+
+        ws_norm = posixpath.normpath(workspace_dir or "/work")
+        if not ws_norm.startswith("/"):
+            ws_norm = "/" + ws_norm
+
+        # Inspect bundle config.json for bind mounts covering or nested beneath
+        # workspace_dir (e.g., host-mounted /work or a sub-mount on another device).
+        ws_host: Path | None = None
+        best_dest_len = -1
+        best_mount_source: Path | None = None
+        best_mount_dest: str = ""
+        nested_mounts: list[Path] = []
+        ws_prefix = ws_norm.rstrip("/") + "/"
+        try:
+            config = json.loads((bundle_path / "config.json").read_text(encoding="utf-8"))
+            for mount in config.get("mounts") or ():
+                if not isinstance(mount, dict):
+                    continue
+                dest = posixpath.normpath(str(mount.get("destination") or ""))
+                src = str(mount.get("source") or "")
+                mtype = str(mount.get("type") or "")
+                opts = mount.get("options") or ()
+                is_bind = mtype == "bind" or "bind" in opts or "rbind" in opts
+                if not is_bind or not dest.startswith("/") or not src:
+                    continue
+                if ws_norm == dest or ws_norm.startswith(dest.rstrip("/") + "/"):
+                    if len(dest) > best_dest_len:
+                        best_dest_len = len(dest)
+                        best_mount_source = Path(src)
+                        best_mount_dest = dest
+                elif dest.startswith(ws_prefix):
+                    nested_mounts.append(Path(src))
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            pass
+
+        if best_mount_source is not None:
+            rel_sub = ws_norm[len(best_mount_dest) :].lstrip("/")
+            candidate = (best_mount_source / rel_sub) if rel_sub else best_mount_source
+            try:
+                src_resolved = best_mount_source.resolve()
+                cand_resolved = candidate.resolve()
+                cand_resolved.relative_to(src_resolved)
+                ws_host = cand_resolved
+            except (OSError, ValueError):
+                ws_host = None
+                uncertain = True
+        else:
+            ws_rel = ws_norm.lstrip("/")
+            candidate = (rootfs / ws_rel) if ws_rel else rootfs
+            try:
+                rootfs_resolved = rootfs.resolve()
+                cand_resolved = candidate.resolve()
+                cand_resolved.relative_to(rootfs_resolved)
+                ws_host = cand_resolved
+            except (OSError, ValueError):
+                ws_host = None
+                uncertain = True
+
+        if ws_host is not None:
+            try:
+                ws_st = os.stat(ws_host)
+                workspace_s_dev = kernel_mkdev(ws_st.st_dev)
+                if workspace_s_dev != rootfs_s_dev:
+                    workspace_root_ino = int(ws_st.st_ino)
+            except OSError:
+                workspace_s_dev = rootfs_s_dev
+                uncertain = True
+        else:
+            workspace_s_dev = rootfs_s_dev
+            uncertain = True
+
+        # Any nested bind mount on a distinct device cannot be matched by a single
+        # workspace_s_dev filter; conservatively downgrade exactness.
+        for nested_src in nested_mounts:
+            try:
+                nested_dev = kernel_mkdev(os.stat(nested_src).st_dev)
+                if nested_dev not in (rootfs_s_dev, workspace_s_dev):
+                    uncertain = True
+            except OSError:
+                uncertain = True
+
+        return rootfs_s_dev, workspace_s_dev, workspace_root_ino, str(rootfs), uncertain
+
+    def rw_tracking_capabilities(self) -> dict[str, object]:
+        if self._host_inspector_client is None:
+            return {"btf_vfs_available": False, "helper_running": False}
+        try:
+            return dict(self._host_inspector_client.capabilities())
+        except Exception:
+            logger.debug("Failed to query host-inspector RW capabilities", exc_info=True)
+            return {"btf_vfs_available": False, "helper_running": False}
+
     def exec(
         self,
         sandbox_id: SandboxId,
@@ -2398,40 +2575,154 @@ class RuncRuntime(Runtime):
         user: str | None = None,
         timeout_s: float | None = None,
         capture_output: bool = True,
+        track_rw_sets: bool = False,
+        track_write_keys: bool = False,
+        workspace_dir: str | None = None,
+        max_rw_keys: int | str | None = 1024,
+        verify_writes_with_zfs: bool = False,
+        force_rw_backend: str = "auto",
     ) -> SandboxExecResult:
+        rw_req_backend = (force_rw_backend or "auto").strip().lower()
+        if rw_req_backend not in {"auto", "btf_vfs", "tracepoint_fallback"}:
+            raise ValueError(f"unsupported force_rw_backend={force_rw_backend!r}")
+        parsed_max_rw_keys = parse_max_rw_keys(max_rw_keys) if track_rw_sets else None
+
         scope = self._prepare_exec_scope(sandbox_id, timeout_s=timeout_s)
-        command = [self._runtime_bin, "--root", str(self._paths.state_root), "exec"]
-        if cwd:
-            command.extend(["--cwd", cwd])
-        if user:
-            command.extend(["--user", user])
-        for key, value in sorted((env or {}).items()):
-            command.extend(["--env", f"{key}={value}"])
-        command.extend(["--pid-file", str(scope.pid_file)])
-        if scope.cgroup_name is not None:
-            command.extend(["--cgroup", scope.cgroup_name])
-        command.append(str(sandbox_id))
-        command.extend(argv)
-        started = time.perf_counter()
-        started_at_iso = utc_now().isoformat()
-        stdout_target = subprocess.PIPE if capture_output else subprocess.DEVNULL
-        stderr_target = subprocess.PIPE if capture_output else subprocess.DEVNULL
-        operation_context = start_operation(
-            self._telemetry,
-            "sandbox.runtime_exec",
-            self._command_attributes(
-                operation="sandbox.runtime_exec",
-                command=command,
-                sandbox_id=sandbox_id,
-                metadata={
-                    "cwd": cwd,
-                    "user": user,
-                    "capture_output": capture_output,
-                    "timeout_s": timeout_s,
-                },
-            ),
-        )
+        ws_dir = str(workspace_dir or cwd or "/work")
+        rw_exec_id: int | None = None
+        rw_ended = False
+        rw_defer_begin_pid = False
+        rw_deferred_devices: tuple[int, int, int, str] = (0, 0, 0, "")
+        rw_device_uncertain = False
+        rw_begin_ms = 0.0
+        rw_end_ms = 0.0
+        zfs_snap_ms = 0.0
+        zfs_diff_ms = 0.0
+        snap_id: CheckpointId | None = None
+        rw_backend_expected = "unavailable"
+        operation_context = None
+
         try:
+            if track_rw_sets:
+                t_rw_setup0 = time.perf_counter()
+                scope, _created_for_rw = self._ensure_exec_rw_cgroup(sandbox_id, scope)
+                caps = self.rw_tracking_capabilities()
+                btf_avail = bool(caps.get("btf_vfs_available", False))
+                helper_running = bool(caps.get("helper_running", False))
+                if helper_running and btf_avail and rw_req_backend in {"auto", "btf_vfs"}:
+                    rw_backend_expected = "btf_vfs"
+                elif helper_running:
+                    rw_backend_expected = "tracepoint_fallback"
+                else:
+                    rw_backend_expected = "unavailable"
+
+                exec_cgroup_id = 0
+                if scope.cgroup_path is not None:
+                    try:
+                        exec_cgroup_id = int(os.stat(scope.cgroup_path).st_ino)
+                    except OSError:
+                        exec_cgroup_id = 0
+
+                # Deferred PID fallback starts after Popen and can miss short-lived
+                # processes, so always take a ZFS snapshot when exec_cgroup_id == 0.
+                need_zfs_snapshot = (
+                    bool(verify_writes_with_zfs)
+                    or (rw_backend_expected != "btf_vfs")
+                    or (exec_cgroup_id == 0)
+                )
+                if need_zfs_snapshot:
+                    t_z0 = time.perf_counter()
+                    snap_id = self.begin_exec_write_tracking(sandbox_id)
+                    zfs_snap_ms = (time.perf_counter() - t_z0) * 1000.0
+
+                if self._host_inspector_client is not None and helper_running:
+                    rootfs_s_dev, workspace_s_dev, workspace_root_ino, rootfs_mp, rw_device_uncertain = self._resolve_exec_rw_devices(
+                        sandbox_id, ws_dir
+                    )
+                    if rw_device_uncertain and snap_id is None:
+                        t_z0 = time.perf_counter()
+                        snap_id = self.begin_exec_write_tracking(sandbox_id)
+                        zfs_snap_ms = (time.perf_counter() - t_z0) * 1000.0
+                    if exec_cgroup_id > 0:
+                        try:
+                            begin_reply = self._host_inspector_client.begin_exec_rw(
+                                sandbox_id=sandbox_id,
+                                exec_cgroup_id=exec_cgroup_id,
+                                root_pid=0,
+                                rootfs_s_dev=rootfs_s_dev,
+                                workspace_s_dev=workspace_s_dev,
+                                workspace_root_ino=workspace_root_ino,
+                                rootfs_mountpoint=rootfs_mp,
+                                workspace_dir=ws_dir,
+                                max_keys=int(parsed_max_rw_keys or 0),
+                                backend=rw_req_backend,
+                            )
+                            if begin_reply.get("ok"):
+                                rw_exec_id = int(begin_reply["exec_id"])
+                                actual_start_backend = str(begin_reply.get("backend") or rw_backend_expected)
+                                if actual_start_backend != "btf_vfs" and snap_id is None:
+                                    t_z0 = time.perf_counter()
+                                    snap_id = self.begin_exec_write_tracking(sandbox_id)
+                                    zfs_snap_ms = (time.perf_counter() - t_z0) * 1000.0
+                                rw_backend_expected = actual_start_backend
+                            else:
+                                logger.warning(
+                                    "Host-inspector rejected RW session begin for sandbox=%s error=%s",
+                                    sandbox_id,
+                                    begin_reply.get("error"),
+                                )
+                                if snap_id is None:
+                                    t_z0 = time.perf_counter()
+                                    snap_id = self.begin_exec_write_tracking(sandbox_id)
+                                    zfs_snap_ms = (time.perf_counter() - t_z0) * 1000.0
+                        except Exception:
+                            logger.warning(
+                                "Failed to start host-inspector RW session for sandbox=%s",
+                                sandbox_id,
+                                exc_info=True,
+                            )
+                            if snap_id is None:
+                                t_z0 = time.perf_counter()
+                                snap_id = self.begin_exec_write_tracking(sandbox_id)
+                                zfs_snap_ms = (time.perf_counter() - t_z0) * 1000.0
+                    else:
+                        # Fallback when per-exec cgroup v2 is unavailable: bind root_pid right after Popen.
+                        rw_defer_begin_pid = True
+                        rw_deferred_devices = (rootfs_s_dev, workspace_s_dev, workspace_root_ino, rootfs_mp)
+                rw_begin_ms = (time.perf_counter() - t_rw_setup0) * 1000.0
+
+            command = [self._runtime_bin, "--root", str(self._paths.state_root), "exec"]
+            if cwd:
+                command.extend(["--cwd", cwd])
+            if user:
+                command.extend(["--user", user])
+            for key, value in sorted((env or {}).items()):
+                command.extend(["--env", f"{key}={value}"])
+            command.extend(["--pid-file", str(scope.pid_file)])
+            if scope.cgroup_name is not None:
+                command.extend(["--cgroup", scope.cgroup_name])
+            command.append(str(sandbox_id))
+            command.extend(argv)
+            started = time.perf_counter()
+            started_at_iso = utc_now().isoformat()
+            stdout_target = subprocess.PIPE if capture_output else subprocess.DEVNULL
+            stderr_target = subprocess.PIPE if capture_output else subprocess.DEVNULL
+            operation_context = start_operation(
+                self._telemetry,
+                "sandbox.runtime_exec",
+                self._command_attributes(
+                    operation="sandbox.runtime_exec",
+                    command=command,
+                    sandbox_id=sandbox_id,
+                    metadata={
+                        "cwd": cwd,
+                        "user": user,
+                        "capture_output": capture_output,
+                        "timeout_s": timeout_s,
+                        "track_rw_sets": track_rw_sets,
+                    },
+                ),
+            )
             proc = subprocess.Popen(
                 command,
                 stdin=subprocess.DEVNULL,
@@ -2441,15 +2732,68 @@ class RuncRuntime(Runtime):
                 encoding="utf-8",
                 errors="replace",
             )
-        except Exception:
+        except BaseException:
+            if rw_exec_id is not None and not rw_ended and self._host_inspector_client is not None:
+                try:
+                    self._host_inspector_client.end_exec_rw(rw_exec_id, collect=False)
+                except Exception:
+                    pass
+                rw_ended = True
+            if snap_id is not None:
+                try:
+                    self.finish_exec_write_tracking(
+                        sandbox_id, snap_id, workspace_dir=ws_dir, max_keys=parsed_max_rw_keys, collect_diff=False
+                    )
+                except Exception:
+                    pass
+                snap_id = None
             self._remove_exec_scope_artifacts(scope)
-            operation_context.finish(status="failed")
+            if operation_context is not None:
+                operation_context.finish(status="failed")
             raise
+        if rw_defer_begin_pid and self._host_inspector_client is not None:
+            t_def0 = time.perf_counter()
+            try:
+                begin_reply = self._host_inspector_client.begin_exec_rw(
+                    sandbox_id=sandbox_id,
+                    exec_cgroup_id=0,
+                    root_pid=int(getattr(proc, "pid", 0) or 0),
+                    rootfs_s_dev=rw_deferred_devices[0],
+                    workspace_s_dev=rw_deferred_devices[1],
+                    workspace_root_ino=rw_deferred_devices[2],
+                    rootfs_mountpoint=rw_deferred_devices[3],
+                    workspace_dir=ws_dir,
+                    max_keys=int(parsed_max_rw_keys or 0),
+                    backend=rw_req_backend,
+                )
+                if begin_reply.get("ok"):
+                    rw_exec_id = int(begin_reply["exec_id"])
+            except Exception:
+                logger.warning(
+                    "Failed to start deferred pid-based RW session for sandbox=%s",
+                    sandbox_id,
+                    exc_info=True,
+                )
+            rw_begin_ms += (time.perf_counter() - t_def0) * 1000.0
         self._register_active_exec(sandbox_id, proc, scope)
         scope_finalized = False
+        net_read_keys: tuple[str, ...] | None = None
+        net_write_keys: tuple[str, ...] | None = None
+        dir_scan_keys: tuple[str, ...] | None = None
+        rw_sets_truncated = False
+        rw_sets_backend: str | None = None
+        rw_sets_exact = False
+        ringbuf_drops = 0
+        rw_raw_events = 0
+        zfs_verified_write_keys: tuple[str, ...] | None = None
+        zfs_write_keys_match: bool | None = None
+        exec_completed_ok = False
+        exec_only_ms = 0.0
         try:
             try:
                 stdout, stderr = proc.communicate(timeout=timeout_s)
+                exec_only_ms = (time.perf_counter() - started) * 1000.0
+                exec_completed_ok = True
             except subprocess.TimeoutExpired:
                 timeout_hint = (
                     self._detect_open_stdio_background_descendants(
@@ -2503,18 +2847,176 @@ class RuncRuntime(Runtime):
                 ) from None
         finally:
             self._unregister_active_exec(sandbox_id, proc)
-            if not scope_finalized:
-                if proc.poll() is None:
-                    self._abort_exec_process(
-                        proc,
-                        scope,
-                        command=command,
-                        timeout_s=timeout_s,
-                    )
+            try:
+                if track_rw_sets and exec_completed_ok:
+                    t_rw_end0 = time.perf_counter()
+                    end_reply: dict[str, object] | None = None
+                    if rw_exec_id is not None and not rw_ended and self._host_inspector_client is not None:
+                        try:
+                            end_reply = self._host_inspector_client.end_exec_rw(rw_exec_id, collect=True)
+                        except Exception:
+                            logger.warning(
+                                "Failed to finish host-inspector RW session sandbox=%s exec_id=%s",
+                                sandbox_id,
+                                rw_exec_id,
+                                exc_info=True,
+                            )
+                        finally:
+                            rw_ended = True
+                    if end_reply and end_reply.get("ok"):
+                        rw_sets_backend = str(end_reply.get("backend") or "unavailable")
+                        ringbuf_drops = int(end_reply.get("ringbuf_drops", 0) or 0)
+                        uncertain_events = int(end_reply.get("uncertain_events", 0) or 0)
+                        rw_raw_events = int(end_reply.get("raw_events", 0) or 0)
+                        r_keys, w_keys, d_keys, norm_trunc = normalize_exec_rw_sets(
+                            end_reply.get("reads") or (),  # type: ignore[arg-type]
+                            end_reply.get("writes") or (),  # type: ignore[arg-type]
+                            end_reply.get("dirs") or (),  # type: ignore[arg-type]
+                            workspace_dir=ws_dir,
+                            max_keys=parsed_max_rw_keys,
+                        )
+                        if rw_sets_backend == "btf_vfs":
+                            if ringbuf_drops > 0 or uncertain_events > 0 or norm_trunc or rw_defer_begin_pid or rw_device_uncertain:
+                                rw_sets_truncated = bool(ringbuf_drops > 0 or uncertain_events > 0 or norm_trunc)
+                                rw_sets_exact = False
+                                if rw_sets_truncated:
+                                    net_read_keys = ()
+                                    net_write_keys = ()
+                                    dir_scan_keys = ()
+                                else:
+                                    net_read_keys = tuple(r_keys)
+                                    net_write_keys = tuple(w_keys)
+                                    dir_scan_keys = tuple(d_keys)
+                            else:
+                                rw_sets_truncated = False
+                                rw_sets_exact = True
+                                net_read_keys = tuple(r_keys)
+                                net_write_keys = tuple(w_keys)
+                                dir_scan_keys = tuple(d_keys)
+                            if snap_id is not None:
+                                t_zd0 = time.perf_counter()
+                                zfs_keys, zfs_trunc = self.finish_exec_write_tracking(
+                                    sandbox_id,
+                                    snap_id,
+                                    workspace_dir=ws_dir,
+                                    max_keys=parsed_max_rw_keys,
+                                    collect_diff=True,
+                                )
+                                zfs_diff_ms = (time.perf_counter() - t_zd0) * 1000.0
+                                snap_id = None
+                                if verify_writes_with_zfs:
+                                    zfs_verified_write_keys = tuple(zfs_keys)
+                                    zfs_write_keys_match = (
+                                        not zfs_trunc
+                                        and not rw_sets_truncated
+                                        and list(net_write_keys) == list(zfs_keys)
+                                    )
+                                    if not zfs_write_keys_match:
+                                        rw_sets_exact = False
+                                        if not zfs_trunc:
+                                            net_write_keys = tuple(zfs_keys)
+                                        else:
+                                            rw_sets_truncated = True
+                                            net_write_keys = ()
+                                if (ringbuf_drops > 0 or uncertain_events > 0 or rw_defer_begin_pid or rw_device_uncertain) and not zfs_trunc:
+                                    net_write_keys = tuple(zfs_keys)
+                        else:
+                            # tracepoint_fallback: combine eBPF read/dir sets with ZFS diff writes
+                            zfs_keys = []
+                            zfs_trunc = True
+                            if snap_id is not None:
+                                t_zd0 = time.perf_counter()
+                                zfs_keys, zfs_trunc = self.finish_exec_write_tracking(
+                                    sandbox_id,
+                                    snap_id,
+                                    workspace_dir=ws_dir,
+                                    max_keys=parsed_max_rw_keys,
+                                    collect_diff=True,
+                                )
+                                zfs_diff_ms = (time.perf_counter() - t_zd0) * 1000.0
+                                snap_id = None
+                            rw_sets_truncated = bool(
+                                norm_trunc or zfs_trunc or ringbuf_drops > 0 or uncertain_events > 0
+                            )
+                            rw_sets_exact = False
+                            if rw_sets_truncated:
+                                net_read_keys = ()
+                                net_write_keys = () if zfs_trunc else tuple(zfs_keys)
+                                dir_scan_keys = ()
+                            else:
+                                net_read_keys = tuple(r_keys)
+                                net_write_keys = tuple(zfs_keys)
+                                dir_scan_keys = tuple(d_keys)
+                    else:
+                        rw_sets_backend = "unavailable"
+                        rw_sets_exact = False
+                        rw_sets_truncated = True
+                        net_read_keys = ()
+                        dir_scan_keys = ()
+                        if snap_id is not None:
+                            t_zd0 = time.perf_counter()
+                            zfs_keys, zfs_trunc = self.finish_exec_write_tracking(
+                                sandbox_id,
+                                snap_id,
+                                workspace_dir=ws_dir,
+                                max_keys=parsed_max_rw_keys,
+                                collect_diff=True,
+                            )
+                            zfs_diff_ms = (time.perf_counter() - t_zd0) * 1000.0
+                            snap_id = None
+                            net_write_keys = () if zfs_trunc else tuple(zfs_keys)
+                        else:
+                            net_write_keys = ()
+                    rw_end_ms = (time.perf_counter() - t_rw_end0) * 1000.0
                 else:
-                    self._release_successful_exec_scope(scope)
-                scope_finalized = True
-            self._mark_isolated_exec_filesystem_changed(sandbox_id, scope)
+                    if rw_exec_id is not None and not rw_ended and self._host_inspector_client is not None:
+                        try:
+                            self._host_inspector_client.end_exec_rw(rw_exec_id, collect=False)
+                        except Exception:
+                            pass
+                        rw_ended = True
+                    if snap_id is not None:
+                        self.finish_exec_write_tracking(
+                            sandbox_id,
+                            snap_id,
+                            workspace_dir=ws_dir,
+                            max_keys=parsed_max_rw_keys,
+                            collect_diff=False,
+                        )
+                        snap_id = None
+            finally:
+                if rw_exec_id is not None and not rw_ended and self._host_inspector_client is not None:
+                    try:
+                        self._host_inspector_client.end_exec_rw(rw_exec_id, collect=False)
+                    except Exception:
+                        pass
+                    rw_ended = True
+                if snap_id is not None:
+                    try:
+                        self.finish_exec_write_tracking(
+                            sandbox_id,
+                            snap_id,
+                            workspace_dir=ws_dir,
+                            max_keys=parsed_max_rw_keys,
+                            collect_diff=False,
+                        )
+                    except Exception:
+                        pass
+                    snap_id = None
+                if not scope_finalized:
+                    if proc.poll() is None:
+                        self._abort_exec_process(
+                            proc,
+                            scope,
+                            command=command,
+                            timeout_s=timeout_s,
+                        )
+                    else:
+                        self._release_successful_exec_scope(scope)
+                    scope_finalized = True
+                # Always preserve conservative dirty-state invalidation whenever an exec
+                # ran in an isolated child cgroup outside the registered parent cgroup.
+                self._mark_isolated_exec_filesystem_changed(sandbox_id, scope)
         duration_ms = (time.perf_counter() - started) * 1000.0
         completed = subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
         stdout = "" if completed.stdout is None else completed.stdout
@@ -2582,7 +3084,41 @@ class RuncRuntime(Runtime):
                 stderr=stderr,
             ),
         )
-        return SandboxExecResult(args=tuple(command), returncode=int(completed.returncode), stdout=stdout, stderr=stderr)
+        rw_metrics = (
+            {
+                "begin_ms": round(rw_begin_ms, 4),
+                "exec_wall_ms": round(exec_only_ms, 4),
+                "end_ms": round(rw_end_ms, 4),
+                "zfs_snap_ms": round(zfs_snap_ms, 4),
+                "zfs_diff_ms": round(zfs_diff_ms, 4),
+                "raw_events": rw_raw_events,
+                "zfs_fallback_used": (zfs_snap_ms > 0.0 or zfs_diff_ms > 0.0),
+            }
+            if track_rw_sets
+            else None
+        )
+        effective_write_keys = net_write_keys if (track_rw_sets and track_write_keys) else None
+        effective_write_keys_trunc = (
+            bool(rw_sets_truncated) if (track_rw_sets and track_write_keys) else False
+        )
+        return SandboxExecResult(
+            args=tuple(command),
+            returncode=int(completed.returncode),
+            stdout=stdout,
+            stderr=stderr,
+            write_keys=effective_write_keys,
+            write_keys_truncated=effective_write_keys_trunc,
+            net_read_keys=net_read_keys,
+            net_write_keys=net_write_keys,
+            dir_scan_keys=dir_scan_keys,
+            rw_sets_truncated=rw_sets_truncated,
+            rw_sets_backend=rw_sets_backend,
+            rw_sets_exact=rw_sets_exact,
+            ringbuf_drops=ringbuf_drops,
+            rw_sets_metrics=rw_metrics,
+            zfs_verified_write_keys=zfs_verified_write_keys,
+            zfs_write_keys_match=zfs_write_keys_match,
+        )
 
     def begin_exec_write_tracking(self, sandbox_id: SandboxId) -> CheckpointId | None:
         return self._fs.begin_exec_write_tracking(sandbox_id)
@@ -3529,6 +4065,7 @@ class RuncRuntime(Runtime):
         force: bool = True,
         ignore_missing: bool = True,
     ) -> None:
+        self._invalidate_cgroup_path_cache(sandbox_id)
         command = [self._runtime_bin, "--root", str(self._paths.state_root), "delete"]
         if force:
             command.append("-f")

@@ -1,0 +1,919 @@
+{
+  "host": {
+    "hostname": "crab-dev",
+    "kernel": "6.8.0-136-generic",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) 6982P-C",
+    "cpu_count": 8,
+    "mem_gb": 15.62,
+    "btf_vmlinux_present": true,
+    "zfs_version": "zfs-2.2.2-0ubuntu9.5",
+    "python_version": "3.12.3",
+    "timestamp_utc": "2026-12-15T20:29:58Z"
+  },
+  "image": "crab-profiling-bench:latest",
+  "zpool": "crab",
+  "workloads": {
+    "noop_exec": {
+      "description": "Minimal `/bin/true` command isolating fixed per-exec control-plane and runc entry floor",
+      "argv": [
+        "/bin/true"
+      ],
+      "expected_syscalls_note": "0 workspace files; pure fixed per-exec latency"
+    },
+    "git_status_diff": {
+      "description": "`git status --porcelain && git diff --stat` over a 400-file git repo with 2 dirty files",
+      "argv": [
+        "/bin/sh",
+        "-c",
+        "git status --porcelain >/dev/null && git diff --stat >/dev/null"
+      ],
+      "expected_syscalls_note": "400+ stat/open/iterate_dir + .git/index mmap read"
+    },
+    "tree_grep_scan": {
+      "description": "Recursive directory walk + regex grep across 400 Python modules",
+      "argv": [
+        "/bin/sh",
+        "-c",
+        "grep -rl CRAB_NEEDLE_MATCH src >/dev/null"
+      ],
+      "expected_syscalls_note": "21 directory scans + 421 file opens/reads"
+    },
+    "large_io_burst": {
+      "description": "64 MiB chunked read (16,384 read() calls) + 64 MiB mmap boundary read + 32 MiB chunked write (8,192 write() calls) + 200 ephemeral create/write/read/unlink temp files",
+      "argv": [
+        "python3",
+        "-I",
+        "scripts/io_burst.py"
+      ],
+      "expected_syscalls_note": "24,576+ read/write syscalls + 200 temp file lifecycles; verifies in-kernel dedup & 0 ringbuf drops"
+    },
+    "pytest_suite": {
+      "description": "`python3 -B -m pytest -q` executing 60 unit tests across 6 modules importing 60 workspace Python files without bytecode cache",
+      "argv": [
+        "python3",
+        "-B",
+        "-m",
+        "pytest",
+        "-q",
+        "-o",
+        "cache_dir=/tmp/pytest_cache_bench",
+        "-p",
+        "no:cacheprovider",
+        "tests"
+      ],
+      "expected_syscalls_note": "Heavy Python .py source import open/dir-scan (66+ workspace files) + tmp_path read/write"
+    },
+    "c_multi_file_build": {
+      "description": "`gcc -O2` compiling 17 C source files with shared headers into object files and linking final binary",
+      "argv": [
+        "/bin/sh",
+        "-c",
+        "gcc -O2 -Iinclude csrc/*.c -o build/bench_app && ./build/bench_app >/dev/null"
+      ],
+      "expected_syscalls_note": "17x cc1/as/collect2/ld fork trees + repeated header opens + temp .s/.o files"
+    }
+  },
+  "modes": {
+    "bare_host": {
+      "noop_exec": {
+        "wall": {
+          "n": 30,
+          "p50_ms": 0.4952,
+          "mean_ms": 0.4875,
+          "p95_ms": 0.6619,
+          "min_ms": 0.3858,
+          "max_ms": 0.6853,
+          "stdev_ms": 0.0813
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 0.4875
+        }
+      },
+      "git_status_diff": {
+        "wall": {
+          "n": 25,
+          "p50_ms": 9.6967,
+          "mean_ms": 9.7196,
+          "p95_ms": 10.3678,
+          "min_ms": 8.8191,
+          "max_ms": 10.4534,
+          "stdev_ms": 0.3961
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 9.7196
+        }
+      },
+      "tree_grep_scan": {
+        "wall": {
+          "n": 25,
+          "p50_ms": 4.0012,
+          "mean_ms": 4.006,
+          "p95_ms": 4.2299,
+          "min_ms": 3.7503,
+          "max_ms": 4.5204,
+          "stdev_ms": 0.1653
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 4.006
+        }
+      },
+      "large_io_burst": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 97.3923,
+          "mean_ms": 98.1085,
+          "p95_ms": 105.6465,
+          "min_ms": 95.3882,
+          "max_ms": 105.6465,
+          "stdev_ms": 3.2295
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 98.1085
+        }
+      },
+      "pytest_suite": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 405.6556,
+          "mean_ms": 400.1093,
+          "p95_ms": 422.0035,
+          "min_ms": 371.3069,
+          "max_ms": 422.0035,
+          "stdev_ms": 17.3413
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 400.1093
+        }
+      },
+      "c_multi_file_build": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 293.2079,
+          "mean_ms": 292.0338,
+          "p95_ms": 300.1369,
+          "min_ms": 280.568,
+          "max_ms": 300.1369,
+          "stdev_ms": 5.5088
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 292.0338
+        }
+      }
+    },
+    "crab_before_pr_plain": {
+      "noop_exec": {
+        "wall": {
+          "n": 30,
+          "p50_ms": 21.0282,
+          "mean_ms": 20.1054,
+          "p95_ms": 27.2625,
+          "min_ms": 10.9073,
+          "max_ms": 29.9705,
+          "stdev_ms": 5.4925
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 20.1054
+        }
+      },
+      "git_status_diff": {
+        "wall": {
+          "n": 25,
+          "p50_ms": 25.2075,
+          "mean_ms": 25.6698,
+          "p95_ms": 35.4858,
+          "min_ms": 15.8027,
+          "max_ms": 37.798,
+          "stdev_ms": 5.0822
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 25.6698
+        }
+      },
+      "tree_grep_scan": {
+        "wall": {
+          "n": 25,
+          "p50_ms": 23.5177,
+          "mean_ms": 24.4745,
+          "p95_ms": 34.228,
+          "min_ms": 14.7509,
+          "max_ms": 34.2803,
+          "stdev_ms": 5.5193
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 24.4745
+        }
+      },
+      "large_io_burst": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 192.0626,
+          "mean_ms": 198.4578,
+          "p95_ms": 241.9585,
+          "min_ms": 172.071,
+          "max_ms": 241.9585,
+          "stdev_ms": 21.9348
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 198.4578
+        }
+      },
+      "pytest_suite": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 328.0864,
+          "mean_ms": 330.813,
+          "p95_ms": 343.702,
+          "min_ms": 317.8727,
+          "max_ms": 343.702,
+          "stdev_ms": 8.7535
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 330.813
+        }
+      },
+      "c_multi_file_build": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 306.0382,
+          "mean_ms": 304.2207,
+          "p95_ms": 314.5753,
+          "min_ms": 290.5001,
+          "max_ms": 314.5753,
+          "stdev_ms": 7.7896
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 304.2207
+        }
+      }
+    },
+    "crab_after_pr_plain": {
+      "noop_exec": {
+        "wall": {
+          "n": 30,
+          "p50_ms": 19.7699,
+          "mean_ms": 18.3656,
+          "p95_ms": 26.1176,
+          "min_ms": 11.2138,
+          "max_ms": 27.1166,
+          "stdev_ms": 5.3159
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 18.3656
+        }
+      },
+      "git_status_diff": {
+        "wall": {
+          "n": 25,
+          "p50_ms": 25.1664,
+          "mean_ms": 24.2166,
+          "p95_ms": 29.9599,
+          "min_ms": 14.0679,
+          "max_ms": 30.7295,
+          "stdev_ms": 4.0606
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 24.2166
+        }
+      },
+      "tree_grep_scan": {
+        "wall": {
+          "n": 25,
+          "p50_ms": 25.8735,
+          "mean_ms": 26.8851,
+          "p95_ms": 42.0848,
+          "min_ms": 13.4355,
+          "max_ms": 52.9183,
+          "stdev_ms": 8.2999
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 26.8851
+        }
+      },
+      "large_io_burst": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 180.0989,
+          "mean_ms": 185.6496,
+          "p95_ms": 210.2945,
+          "min_ms": 166.7326,
+          "max_ms": 210.2945,
+          "stdev_ms": 18.4883
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 185.6496
+        }
+      },
+      "pytest_suite": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 329.2796,
+          "mean_ms": 329.7802,
+          "p95_ms": 356.7837,
+          "min_ms": 313.6006,
+          "max_ms": 356.7837,
+          "stdev_ms": 12.3325
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 329.7802
+        }
+      },
+      "c_multi_file_build": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 314.4618,
+          "mean_ms": 312.6424,
+          "p95_ms": 325.4526,
+          "min_ms": 291.0636,
+          "max_ms": 325.4526,
+          "stdev_ms": 9.9452
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 312.6424
+        }
+      }
+    },
+    "crab_before_pr_zfs_write_keys": {
+      "noop_exec": {
+        "wall": {
+          "n": 30,
+          "p50_ms": 55.9591,
+          "mean_ms": 56.5073,
+          "p95_ms": 67.1659,
+          "min_ms": 47.2702,
+          "max_ms": 68.45,
+          "stdev_ms": 5.2472
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 21.2221,
+          "zfs_snap_ms": 9.5266,
+          "zfs_diff_ms": 25.7567
+        },
+        "tracking": {
+          "write_keys_count": 0,
+          "write_keys_count_min": 0,
+          "write_keys_count_max": 0,
+          "any_trial_truncated": false
+        }
+      },
+      "git_status_diff": {
+        "wall": {
+          "n": 25,
+          "p50_ms": 88.1495,
+          "mean_ms": 89.095,
+          "p95_ms": 107.298,
+          "min_ms": 75.5076,
+          "max_ms": 112.6291,
+          "stdev_ms": 10.2672
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 26.0987,
+          "zfs_snap_ms": 8.1835,
+          "zfs_diff_ms": 54.8111
+        },
+        "tracking": {
+          "write_keys_count": 0,
+          "write_keys_count_min": 0,
+          "write_keys_count_max": 0,
+          "any_trial_truncated": false
+        }
+      },
+      "tree_grep_scan": {
+        "wall": {
+          "n": 25,
+          "p50_ms": 57.3651,
+          "mean_ms": 58.3136,
+          "p95_ms": 67.8207,
+          "min_ms": 47.6135,
+          "max_ms": 94.25,
+          "stdev_ms": 8.9143
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 24.9717,
+          "zfs_snap_ms": 8.9949,
+          "zfs_diff_ms": 24.3454
+        },
+        "tracking": {
+          "write_keys_count": 0,
+          "write_keys_count_min": 0,
+          "write_keys_count_max": 0,
+          "any_trial_truncated": false
+        }
+      },
+      "large_io_burst": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 282.695,
+          "mean_ms": 283.0456,
+          "p95_ms": 296.7561,
+          "min_ms": 272.988,
+          "max_ms": 296.7561,
+          "stdev_ms": 7.031
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 180.2423,
+          "zfs_snap_ms": 13.8718,
+          "zfs_diff_ms": 88.9294
+        },
+        "tracking": {
+          "write_keys_count": 1,
+          "write_keys_count_min": 1,
+          "write_keys_count_max": 1,
+          "any_trial_truncated": false
+        }
+      },
+      "pytest_suite": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 616.539,
+          "mean_ms": 607.6864,
+          "p95_ms": 654.6036,
+          "min_ms": 495.1044,
+          "max_ms": 654.6036,
+          "stdev_ms": 43.9361
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 335.4968,
+          "zfs_snap_ms": 10.1871,
+          "zfs_diff_ms": 262.0005
+        },
+        "tracking": {
+          "write_keys_count": 0,
+          "write_keys_count_min": 0,
+          "write_keys_count_max": 0,
+          "any_trial_truncated": false
+        }
+      },
+      "c_multi_file_build": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 402.3389,
+          "mean_ms": 400.8144,
+          "p95_ms": 416.122,
+          "min_ms": 374.7919,
+          "max_ms": 416.122,
+          "stdev_ms": 12.8953
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 308.8576,
+          "zfs_snap_ms": 10.9173,
+          "zfs_diff_ms": 81.0374
+        },
+        "tracking": {
+          "write_keys_count": 1,
+          "write_keys_count_min": 1,
+          "write_keys_count_max": 1,
+          "any_trial_truncated": false
+        }
+      }
+    },
+    "crab_after_pr_ebpf_btf_vfs": {
+      "noop_exec": {
+        "wall": {
+          "n": 30,
+          "p50_ms": 18.4084,
+          "mean_ms": 18.425,
+          "p95_ms": 24.5449,
+          "min_ms": 10.9818,
+          "max_ms": 32.93,
+          "stdev_ms": 5.0543
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 17.2155,
+          "begin_ms": 0.4732,
+          "end_ms": 0.2428,
+          "zfs_snap_ms": 0.0,
+          "zfs_diff_ms": 0.0
+        },
+        "raw_events_mean": 1.0,
+        "ringbuf_drops_total": 0,
+        "tracking": {
+          "rw_sets_backend": "btf_vfs",
+          "backends_seen": [
+            "btf_vfs"
+          ],
+          "all_trials_exact": true,
+          "any_trial_truncated": false,
+          "read_keys_count": 0,
+          "read_keys_count_min": 0,
+          "read_keys_count_max": 0,
+          "write_keys_count": 0,
+          "write_keys_count_min": 0,
+          "write_keys_count_max": 0,
+          "dir_scan_keys_count": 0,
+          "dir_scan_keys_count_min": 0,
+          "dir_scan_keys_count_max": 0
+        }
+      },
+      "git_status_diff": {
+        "wall": {
+          "n": 25,
+          "p50_ms": 26.5477,
+          "mean_ms": 27.3872,
+          "p95_ms": 33.1986,
+          "min_ms": 21.8634,
+          "max_ms": 33.479,
+          "stdev_ms": 3.6027
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 25.9467,
+          "begin_ms": 0.4841,
+          "end_ms": 0.4376,
+          "zfs_snap_ms": 0.0,
+          "zfs_diff_ms": 0.0
+        },
+        "raw_events_mean": 73.0,
+        "ringbuf_drops_total": 0,
+        "tracking": {
+          "rw_sets_backend": "btf_vfs",
+          "backends_seen": [
+            "btf_vfs"
+          ],
+          "all_trials_exact": true,
+          "any_trial_truncated": false,
+          "read_keys_count": 12,
+          "read_keys_count_min": 12,
+          "read_keys_count_max": 12,
+          "write_keys_count": 0,
+          "write_keys_count_min": 0,
+          "write_keys_count_max": 0,
+          "dir_scan_keys_count": 29,
+          "dir_scan_keys_count_min": 29,
+          "dir_scan_keys_count_max": 29
+        }
+      },
+      "tree_grep_scan": {
+        "wall": {
+          "n": 25,
+          "p50_ms": 30.3243,
+          "mean_ms": 31.2378,
+          "p95_ms": 39.701,
+          "min_ms": 22.3791,
+          "max_ms": 61.55,
+          "stdev_ms": 7.6605
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 28.1244,
+          "begin_ms": 0.5243,
+          "end_ms": 2.0732,
+          "zfs_snap_ms": 0.0,
+          "zfs_diff_ms": 0.0
+        },
+        "raw_events_mean": 464.0,
+        "ringbuf_drops_total": 0,
+        "tracking": {
+          "rw_sets_backend": "btf_vfs",
+          "backends_seen": [
+            "btf_vfs"
+          ],
+          "all_trials_exact": true,
+          "any_trial_truncated": false,
+          "read_keys_count": 421,
+          "read_keys_count_min": 421,
+          "read_keys_count_max": 421,
+          "write_keys_count": 0,
+          "write_keys_count_min": 0,
+          "write_keys_count_max": 0,
+          "dir_scan_keys_count": 21,
+          "dir_scan_keys_count_min": 21,
+          "dir_scan_keys_count_max": 21
+        }
+      },
+      "large_io_burst": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 125.1855,
+          "mean_ms": 126.0073,
+          "p95_ms": 134.5997,
+          "min_ms": 120.4247,
+          "max_ms": 134.5997,
+          "stdev_ms": 4.4457
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 124.5857,
+          "begin_ms": 0.5889,
+          "end_ms": 0.2928,
+          "zfs_snap_ms": 0.0,
+          "zfs_diff_ms": 0.0
+        },
+        "raw_events_mean": 611.0,
+        "ringbuf_drops_total": 0,
+        "tracking": {
+          "rw_sets_backend": "btf_vfs",
+          "backends_seen": [
+            "btf_vfs"
+          ],
+          "all_trials_exact": true,
+          "any_trial_truncated": false,
+          "read_keys_count": 2,
+          "read_keys_count_min": 2,
+          "read_keys_count_max": 2,
+          "write_keys_count": 1,
+          "write_keys_count_min": 1,
+          "write_keys_count_max": 1,
+          "dir_scan_keys_count": 0,
+          "dir_scan_keys_count_min": 0,
+          "dir_scan_keys_count_max": 0
+        }
+      },
+      "pytest_suite": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 332.9556,
+          "mean_ms": 335.422,
+          "p95_ms": 351.0018,
+          "min_ms": 323.2599,
+          "max_ms": 351.0018,
+          "stdev_ms": 10.2162
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 333.7114,
+          "begin_ms": 0.4967,
+          "end_ms": 0.6426,
+          "zfs_snap_ms": 0.0,
+          "zfs_diff_ms": 0.0
+        },
+        "raw_events_mean": 177.9,
+        "ringbuf_drops_total": 0,
+        "tracking": {
+          "rw_sets_backend": "btf_vfs",
+          "backends_seen": [
+            "btf_vfs"
+          ],
+          "all_trials_exact": true,
+          "any_trial_truncated": false,
+          "read_keys_count": 73,
+          "read_keys_count_min": 73,
+          "read_keys_count_max": 73,
+          "write_keys_count": 0,
+          "write_keys_count_min": 0,
+          "write_keys_count_max": 0,
+          "dir_scan_keys_count": 9,
+          "dir_scan_keys_count_min": 9,
+          "dir_scan_keys_count_max": 9
+        }
+      },
+      "c_multi_file_build": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 309.1119,
+          "mean_ms": 310.4385,
+          "p95_ms": 320.3445,
+          "min_ms": 301.1919,
+          "max_ms": 320.3445,
+          "stdev_ms": 5.9528
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 308.8945,
+          "begin_ms": 0.6321,
+          "end_ms": 0.3547,
+          "zfs_snap_ms": 0.0,
+          "zfs_diff_ms": 0.0
+        },
+        "raw_events_mean": 24.0,
+        "ringbuf_drops_total": 0,
+        "tracking": {
+          "rw_sets_backend": "btf_vfs",
+          "backends_seen": [
+            "btf_vfs"
+          ],
+          "all_trials_exact": true,
+          "any_trial_truncated": false,
+          "read_keys_count": 18,
+          "read_keys_count_min": 18,
+          "read_keys_count_max": 18,
+          "write_keys_count": 1,
+          "write_keys_count_min": 1,
+          "write_keys_count_max": 1,
+          "dir_scan_keys_count": 1,
+          "dir_scan_keys_count_min": 1,
+          "dir_scan_keys_count_max": 1
+        }
+      }
+    },
+    "crab_after_pr_tracepoint_fallback": {
+      "noop_exec": {
+        "wall": {
+          "n": 30,
+          "p50_ms": 54.6692,
+          "mean_ms": 57.7606,
+          "p95_ms": 87.287,
+          "min_ms": 47.6959,
+          "max_ms": 106.1429,
+          "stdev_ms": 11.7999
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 22.2149,
+          "begin_ms": 10.3211,
+          "end_ms": 24.6228,
+          "zfs_snap_ms": 9.6458,
+          "zfs_diff_ms": 24.3591
+        },
+        "raw_events_mean": 15.0,
+        "ringbuf_drops_total": 0,
+        "tracking": {
+          "rw_sets_backend": "tracepoint_fallback",
+          "backends_seen": [
+            "tracepoint_fallback"
+          ],
+          "all_trials_exact": false,
+          "any_trial_truncated": false,
+          "read_keys_count": 1,
+          "read_keys_count_min": 1,
+          "read_keys_count_max": 1,
+          "write_keys_count": 0,
+          "write_keys_count_min": 0,
+          "write_keys_count_max": 0,
+          "dir_scan_keys_count": 0,
+          "dir_scan_keys_count_min": 0,
+          "dir_scan_keys_count_max": 0
+        }
+      },
+      "git_status_diff": {
+        "wall": {
+          "n": 25,
+          "p50_ms": 95.3298,
+          "mean_ms": 96.8786,
+          "p95_ms": 123.8103,
+          "min_ms": 79.2354,
+          "max_ms": 127.9192,
+          "stdev_ms": 11.6753
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 27.2673,
+          "begin_ms": 11.4637,
+          "end_ms": 57.6427,
+          "zfs_snap_ms": 10.8058,
+          "zfs_diff_ms": 57.1104
+        },
+        "raw_events_mean": 122.0,
+        "ringbuf_drops_total": 0,
+        "tracking": {
+          "rw_sets_backend": "tracepoint_fallback",
+          "backends_seen": [
+            "tracepoint_fallback"
+          ],
+          "all_trials_exact": false,
+          "any_trial_truncated": false,
+          "read_keys_count": 41,
+          "read_keys_count_min": 41,
+          "read_keys_count_max": 41,
+          "write_keys_count": 0,
+          "write_keys_count_min": 0,
+          "write_keys_count_max": 0,
+          "dir_scan_keys_count": 19,
+          "dir_scan_keys_count_min": 15,
+          "dir_scan_keys_count_max": 24
+        }
+      },
+      "tree_grep_scan": {
+        "wall": {
+          "n": 25,
+          "p50_ms": 62.3911,
+          "mean_ms": 62.0089,
+          "p95_ms": 71.3771,
+          "min_ms": 53.3783,
+          "max_ms": 81.7,
+          "stdev_ms": 6.035
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 25.9757,
+          "begin_ms": 9.7529,
+          "end_ms": 25.7796,
+          "zfs_snap_ms": 9.0857,
+          "zfs_diff_ms": 23.7003
+        },
+        "raw_events_mean": 484.0,
+        "ringbuf_drops_total": 0,
+        "tracking": {
+          "rw_sets_backend": "tracepoint_fallback",
+          "backends_seen": [
+            "tracepoint_fallback"
+          ],
+          "all_trials_exact": false,
+          "any_trial_truncated": false,
+          "read_keys_count": 433,
+          "read_keys_count_min": 426,
+          "read_keys_count_max": 438,
+          "write_keys_count": 0,
+          "write_keys_count_min": 0,
+          "write_keys_count_max": 0,
+          "dir_scan_keys_count": 16,
+          "dir_scan_keys_count_min": 9,
+          "dir_scan_keys_count_max": 20
+        }
+      },
+      "large_io_burst": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 205.2998,
+          "mean_ms": 205.8558,
+          "p95_ms": 228.2477,
+          "min_ms": 193.7287,
+          "max_ms": 228.2477,
+          "stdev_ms": 10.2479
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 133.2353,
+          "begin_ms": 13.4143,
+          "end_ms": 58.7071,
+          "zfs_snap_ms": 12.73,
+          "zfs_diff_ms": 57.2151
+        },
+        "raw_events_mean": 468.0,
+        "ringbuf_drops_total": 0,
+        "tracking": {
+          "rw_sets_backend": "tracepoint_fallback",
+          "backends_seen": [
+            "tracepoint_fallback"
+          ],
+          "all_trials_exact": false,
+          "any_trial_truncated": false,
+          "read_keys_count": 203,
+          "read_keys_count_min": 203,
+          "read_keys_count_max": 203,
+          "write_keys_count": 1,
+          "write_keys_count_min": 1,
+          "write_keys_count_max": 1,
+          "dir_scan_keys_count": 0,
+          "dir_scan_keys_count_min": 0,
+          "dir_scan_keys_count_max": 0
+        }
+      },
+      "pytest_suite": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 632.0548,
+          "mean_ms": 626.5749,
+          "p95_ms": 698.3257,
+          "min_ms": 508.1767,
+          "max_ms": 698.3257,
+          "stdev_ms": 53.9389
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 336.4196,
+          "begin_ms": 22.8182,
+          "end_ms": 266.7869,
+          "zfs_snap_ms": 22.1151,
+          "zfs_diff_ms": 266.153
+        },
+        "raw_events_mean": 769.7,
+        "ringbuf_drops_total": 0,
+        "tracking": {
+          "rw_sets_backend": "tracepoint_fallback",
+          "backends_seen": [
+            "tracepoint_fallback"
+          ],
+          "all_trials_exact": false,
+          "any_trial_truncated": false,
+          "read_keys_count": 82,
+          "read_keys_count_min": 82,
+          "read_keys_count_max": 82,
+          "write_keys_count": 0,
+          "write_keys_count_min": 0,
+          "write_keys_count_max": 0,
+          "dir_scan_keys_count": 1,
+          "dir_scan_keys_count_min": 0,
+          "dir_scan_keys_count_max": 2
+        }
+      },
+      "c_multi_file_build": {
+        "wall": {
+          "n": 10,
+          "p50_ms": 410.563,
+          "mean_ms": 411.5268,
+          "p95_ms": 438.6,
+          "min_ms": 390.9225,
+          "max_ms": 438.6,
+          "stdev_ms": 13.384
+        },
+        "breakdown_mean_ms": {
+          "exec_wall_ms": 311.8214,
+          "begin_ms": 13.8842,
+          "end_ms": 85.2832,
+          "zfs_snap_ms": 13.1776,
+          "zfs_diff_ms": 84.932
+        },
+        "raw_events_mean": 925.0,
+        "ringbuf_drops_total": 0,
+        "tracking": {
+          "rw_sets_backend": "tracepoint_fallback",
+          "backends_seen": [
+            "tracepoint_fallback"
+          ],
+          "all_trials_exact": false,
+          "any_trial_truncated": false,
+          "read_keys_count": 20,
+          "read_keys_count_min": 20,
+          "read_keys_count_max": 20,
+          "write_keys_count": 1,
+          "write_keys_count_min": 1,
+          "write_keys_count_max": 1,
+          "dir_scan_keys_count": 0,
+          "dir_scan_keys_count_min": 0,
+          "dir_scan_keys_count_max": 1
+        }
+      }
+    }
+  }
+}

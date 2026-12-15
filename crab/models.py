@@ -158,6 +158,18 @@ class SandboxExecResult:
     returncode: int
     stdout: str = ""
     stderr: str = ""
+    write_keys: tuple[str, ...] | None = None
+    write_keys_truncated: bool = False
+    net_read_keys: tuple[str, ...] | None = None
+    net_write_keys: tuple[str, ...] | None = None
+    dir_scan_keys: tuple[str, ...] | None = None
+    rw_sets_truncated: bool = False
+    rw_sets_backend: str | None = None
+    rw_sets_exact: bool = False
+    ringbuf_drops: int = 0
+    rw_sets_metrics: dict[str, Any] | None = None
+    zfs_verified_write_keys: tuple[str, ...] | None = None
+    zfs_write_keys_match: bool | None = None
 
 
 @dataclass(frozen=True)

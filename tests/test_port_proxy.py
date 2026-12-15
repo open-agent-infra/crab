@@ -1437,6 +1437,61 @@ class GatewayPortLifecycleFencingTests(unittest.TestCase):
             get_release.set()
             t_resume.join(timeout=5.0)
 
+    def test_stale_expose_port_across_pause_resume_resyncs_cleanly(self) -> None:
+        get_entered = threading.Event()
+        get_release = threading.Event()
+        orig_proxy = self.gateway.proxy
+
+        def _delayed_get(method: str, path: str, body: Any, timeout: float):
+            data = orig_proxy(method, path, body, timeout)
+            if (
+                method == "GET"
+                and path == "/sandboxes/sbx-src"
+                and not get_entered.is_set()
+            ):
+                get_entered.set()
+                get_release.wait(timeout=5.0)
+            return data
+
+        self.gateway.proxy = _delayed_get  # type: ignore[assignment]
+        expose_res: list[tuple[int, dict[str, Any]]] = []
+        t_expose = threading.Thread(
+            target=lambda: expose_res.append(
+                self.request(
+                    "POST", "/v1/sandboxes/sbx-src/ports", {"port": self.echo_port}
+                )
+            )
+        )
+        try:
+            t_expose.start()
+            self.assertTrue(get_entered.wait(timeout=5.0))
+            self.gateway.proxy = orig_proxy  # type: ignore[assignment]
+
+            self.assertEqual(
+                self.request("POST", "/v1/sandboxes/sbx-src/pause", {})[0], 200
+            )
+            self.assertEqual(
+                self.request("POST", "/v1/sandboxes/sbx-src/resume", {})[0], 200
+            )
+
+            get_release.set()
+            t_expose.join(timeout=5.0)
+            self.assertFalse(t_expose.is_alive())
+            self.assertEqual(expose_res[0][0], 200)
+            hp = expose_res[0][1]["host_port"]
+            self.assertEqual(
+                self.gateway.port_manager.get_port_owner(hp), "sbx-src"
+            )
+            fwd = self.gateway.port_manager.get_forwarder(hp)
+            self.assertIsNotNone(fwd)
+            assert fwd is not None
+            self.assertFalse(fwd.suspended)
+            self._assert_echo_works(hp, b"stale-expose-resynced")
+        finally:
+            self.gateway.proxy = orig_proxy  # type: ignore[assignment]
+            get_release.set()
+            t_expose.join(timeout=5.0)
+
 
 # ---------------------------------------------------------------------------
 # Port rehydration tests (S5)

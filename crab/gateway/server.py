@@ -683,6 +683,8 @@ class _GatewayRoutes:
                 actively_fenced, stale = self._gateway._check_ingress_observer(
                     state, snap_epoch, mark_pending_if_fenced=True
                 )
+                with self._gateway._ingress_fence_lock:
+                    has_active_fence = state.active_fences > 0
                 suspended = (status != "running") or actively_fenced
 
                 # Idempotent contract: repeating expose(port) for an already exposed
@@ -721,7 +723,7 @@ class _GatewayRoutes:
                             )
                         elif actively_fenced:
                             fwd.suspend()
-                        if not actively_fenced:
+                        if not has_active_fence:
                             need_resync = True
                     result = {
                         "ok": True,
@@ -741,7 +743,7 @@ class _GatewayRoutes:
                     # snapshot went stale while a transition occurred, start
                     # suspended and immediately resync once unlocked.
                     alloc_suspended = suspended or stale
-                    if stale and not actively_fenced:
+                    if stale and not has_active_fence:
                         need_resync = True
                     host_port = self._gateway.port_manager.allocate(
                         sandbox_id, guest_ip, guest_port, suspended=alloc_suspended
@@ -785,11 +787,12 @@ class _GatewayRoutes:
                     sandbox_id, guest_port
                 )
                 fwd = self._gateway.port_manager.get_forwarder(expected_hp)
+                owner = self._gateway.port_manager.get_port_owner(expected_hp)
                 valid = (
                     current_alloc is not None
                     and int(current_alloc["host_port"]) == expected_hp
                     and fwd is not None
-                    and fwd.sandbox_id == sandbox_id
+                    and owner == sandbox_id
                 )
             if not valid:
                 raise _BadRequest(
@@ -937,6 +940,8 @@ class _GatewayRoutes:
                 actively_fenced, stale = self._gateway._check_ingress_observer(
                     state, snap_epoch, mark_pending_if_fenced=True
                 )
+                with self._gateway._ingress_fence_lock:
+                    has_active_fence = state.active_fences > 0
                 row, created = self._gateway.registry.create_or_get_preview_endpoint(
                     tenant_id=tenant_id,
                     sandbox_id=sandbox_id,
@@ -954,14 +959,19 @@ class _GatewayRoutes:
                         guest_ip,
                         running=(daemon_status == "running") and not actively_fenced,
                     )
-                elif actively_fenced:
+                elif has_active_fence:
                     preview.register_or_update_sandbox(
                         sandbox_id, guest_ip, running=False
                     )
                     daemon_status = "transitioning"
                 else:
-                    # Stale snapshot after a concurrent transition completed:
-                    # do not downgrade recovered live ingress; resync below.
+                    # Stale snapshot after a concurrent transition completed, or
+                    # pending promotion reconciliation still unresolved: do not
+                    # activate prematurely; resync below.
+                    if actively_fenced:
+                        preview.register_or_update_sandbox(
+                            sandbox_id, guest_ip, running=False
+                        )
                     need_resync = True
         finally:
             self._gateway._end_ingress_observer(sandbox_id, state)
@@ -2054,12 +2064,18 @@ class GatewayServer:
         snapshot_epoch: int,
         *,
         mark_pending_if_fenced: bool = False,
+        include_pending_promotion: bool = True,
     ) -> tuple[bool, bool]:
         """Return ``(actively_fenced, stale)`` for an observer holding ``snapshot_epoch``."""
         with self._ingress_fence_lock:
-            actively_fenced = state.active_fences > 0
-            if actively_fenced and mark_pending_if_fenced:
+            fence_active = state.active_fences > 0
+            if fence_active and mark_pending_if_fenced:
                 state.pending_resync = True
+            pending_promo = (
+                include_pending_promotion
+                and state.pending_promotion_source is not None
+            )
+            actively_fenced = fence_active or pending_promo
             stale = actively_fenced or (state.epoch != snapshot_epoch)
             return actively_fenced, stale
 
@@ -2091,11 +2107,11 @@ class GatewayServer:
                     self._ingress_fence_seq += 1
                     state.epoch = self._ingress_fence_seq
                 try:
-                    has_ingress = self.registry.has_ingress(sandbox_id)
-                except (RuntimeError, sqlite3.ProgrammingError):
-                    # Gateway shutting down; registry already closed.
-                    has_ingress = False
-                try:
+                    try:
+                        has_ingress = self.registry.has_ingress(sandbox_id)
+                    except (RuntimeError, sqlite3.ProgrammingError):
+                        # Gateway shutting down; registry already closed.
+                        has_ingress = False
                     if has_ingress:
                         self.suspend_sandbox_ingress(sandbox_id)
                 except BaseException:
@@ -2252,7 +2268,8 @@ class GatewayServer:
                 for _ in range(8):
                     if not self.registry.has_ingress(sandbox_id):
                         with self._ingress_fence_lock:
-                            state.pending_promotion_source = None
+                            if state.active_observers <= 1:
+                                state.pending_promotion_source = None
                         return None, None
                     with self._ingress_fence_lock:
                         if state.active_fences > 0:
@@ -2267,7 +2284,10 @@ class GatewayServer:
                     except _NotFound:
                         with state.lock:
                             actively_fenced, stale = self._check_ingress_observer(
-                                state, sync_epoch, mark_pending_if_fenced=True
+                                state,
+                                sync_epoch,
+                                mark_pending_if_fenced=True,
+                                include_pending_promotion=False,
                             )
                             if actively_fenced:
                                 return None, None
@@ -2275,14 +2295,18 @@ class GatewayServer:
                                 continue
                             self._release_sandbox_ingress_locked(sandbox_id)
                             with self._ingress_fence_lock:
-                                state.pending_promotion_source = None
+                                if state.active_observers <= 1:
+                                    state.pending_promotion_source = None
                             self._bump_ingress_epoch_locked(state)
                         return None, None
                     except _DaemonError as exc:
                         if exc.status_code == 404:
                             with state.lock:
                                 actively_fenced, stale = self._check_ingress_observer(
-                                    state, sync_epoch, mark_pending_if_fenced=True
+                                    state,
+                                    sync_epoch,
+                                    mark_pending_if_fenced=True,
+                                    include_pending_promotion=False,
                                 )
                                 if actively_fenced:
                                     return None, None
@@ -2290,7 +2314,8 @@ class GatewayServer:
                                     continue
                                 self._release_sandbox_ingress_locked(sandbox_id)
                                 with self._ingress_fence_lock:
-                                    state.pending_promotion_source = None
+                                    if state.active_observers <= 1:
+                                        state.pending_promotion_source = None
                                 self._bump_ingress_epoch_locked(state)
                             return None, None
                         raise
@@ -2300,7 +2325,10 @@ class GatewayServer:
                     except _BadRequest:
                         with state.lock:
                             actively_fenced, stale = self._check_ingress_observer(
-                                state, sync_epoch, mark_pending_if_fenced=True
+                                state,
+                                sync_epoch,
+                                mark_pending_if_fenced=True,
+                                include_pending_promotion=False,
                             )
                             if actively_fenced:
                                 return None, None
@@ -2308,7 +2336,8 @@ class GatewayServer:
                                 continue
                             self._release_sandbox_ingress_locked(sandbox_id)
                             with self._ingress_fence_lock:
-                                state.pending_promotion_source = None
+                                if state.active_observers <= 1:
+                                    state.pending_promotion_source = None
                             self._bump_ingress_epoch_locked(state)
                         return status, None
 
@@ -2328,7 +2357,10 @@ class GatewayServer:
 
                     with state.lock:
                         actively_fenced, stale = self._check_ingress_observer(
-                            state, sync_epoch, mark_pending_if_fenced=True
+                            state,
+                            sync_epoch,
+                            mark_pending_if_fenced=True,
+                            include_pending_promotion=False,
                         )
                         if actively_fenced:
                             return None, None
@@ -2349,7 +2381,10 @@ class GatewayServer:
                             # The fork's IP lease was transferred to the promoted source.
                             self._release_sandbox_ingress_locked(sandbox_id)
                             with self._ingress_fence_lock:
-                                if state.pending_promotion_source == promo_source:
+                                if (
+                                    state.pending_promotion_source == promo_source
+                                    and state.active_observers <= 1
+                                ):
                                     state.pending_promotion_source = None
                             self._bump_ingress_epoch_locked(state)
                             return status, None
@@ -2378,6 +2413,7 @@ class GatewayServer:
                                 promo_source is not None
                                 and source_ip is not None
                                 and state.pending_promotion_source == promo_source
+                                and state.active_observers <= 1
                             ):
                                 state.pending_promotion_source = None
                         self._bump_ingress_epoch_locked(state)
@@ -2446,6 +2482,9 @@ class GatewayServer:
                     raw_fork = txn_obj.get("fork_sandbox_id")
                     if isinstance(raw_fork, str) and raw_fork:
                         fork_id = raw_fork
+            except (_DaemonUnreachable, _GatewayTimeout):
+                # Do not commit without discovering and fencing the active txn fork.
+                raise
             except Exception as exc:
                 logger.debug(
                     "promotion ingress fencing: unable to inspect active txn for %s: %s",

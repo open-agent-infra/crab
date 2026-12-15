@@ -7,11 +7,12 @@ import os
 import selectors
 import signal
 import shutil
+import stat
 import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import Iterator
 
@@ -79,6 +80,293 @@ _POSTFIX_POSTDROP_DIRS = {
     "maildrop": 0o1730,
     "public": 0o2710,
 }
+_MAX_ROOTFS_SYMLINK_DEPTH = 40
+
+
+def _resolve_confined_rootfs_path(
+    rootfs_path: Path,
+    raw_rel: object,
+    *,
+    directive: str,
+    allow_root: bool = False,
+    replace_leaf: bool = False,
+) -> Path:
+    """Resolve a container-relative path strictly inside ``rootfs_path``.
+
+    Accepts relative paths (e.g. ``"work"``) as well as legacy container-root
+    paths (e.g. ``"/work"``) by stripping leading slashes. Rejects NUL bytes,
+    empty paths, ``..`` traversal segments, and any symlink component whose
+    target escapes ``rootfs_path``.
+
+    When ``allow_root`` is True (and ``replace_leaf`` is False), ``"/"``
+    resolves to ``rootfs_path.resolve()``.
+
+    When ``replace_leaf`` is True, all parent components are validated for
+    symlink confinement while the final component itself is returned without
+    following a leaf symlink, allowing callers with ``replace=True`` to unlink
+    untrusted image symlinks safely without dereferencing them.
+    """
+    if raw_rel is None:
+        raise ValueError(f"{directive} path must not be None")
+    rel_str = str(raw_rel)
+    if "\x00" in rel_str:
+        raise ValueError(f"{directive} path contains NUL byte: {raw_rel!r}")
+    if not rel_str:
+        raise ValueError(f"{directive} path must not be empty: {raw_rel!r}")
+    if rootfs_path.is_symlink():
+        raise ValueError(f"rootfs path must not be a symlink: {rootfs_path}")
+    stripped = rel_str.lstrip("/")
+    rootfs_root = rootfs_path.resolve()
+    if not stripped:
+        if allow_root and not replace_leaf:
+            return rootfs_root
+        raise ValueError(f"{directive} path must not be empty or root: {raw_rel!r}")
+    require_dir = (
+        not replace_leaf
+        and (rel_str.endswith("/") or stripped == "." or stripped.endswith("/."))
+    )
+    parts = PurePosixPath(stripped).parts
+    if not parts:
+        raise ValueError(f"{directive} path must not be empty or '.': {raw_rel!r}")
+    if ".." in parts:
+        raise ValueError(f"{directive} path must not traverse parents: {raw_rel!r}")
+
+    pending = list(parts)
+    current = rootfs_root
+    symlinks_followed = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if current == rootfs_root:
+                raise ValueError(
+                    f"{directive} path {raw_rel!r} escapes rootfs {rootfs_root}"
+                )
+            try:
+                cur_st = os.lstat(current)
+            except OSError as exc:
+                raise ValueError(
+                    f"{directive} path {raw_rel!r} traverses '..' through nonexistent path {current}"
+                ) from exc
+            if not stat.S_ISDIR(cur_st.st_mode):
+                raise ValueError(
+                    f"{directive} path {raw_rel!r} traverses '..' through non-directory {current}"
+                )
+            current = current.parent
+            continue
+        candidate = current / part
+        if not pending and replace_leaf:
+            current = candidate
+            break
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            current = candidate
+            continue
+        except NotADirectoryError as exc:
+            raise ValueError(
+                f"{directive} path {raw_rel!r} traverses non-directory component under rootfs: {exc}"
+            ) from exc
+        except OSError as exc:
+            raise ValueError(
+                f"{directive} path {raw_rel!r} could not be inspected under rootfs: {exc}"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode):
+            symlinks_followed += 1
+            if symlinks_followed > _MAX_ROOTFS_SYMLINK_DEPTH:
+                raise ValueError(
+                    f"{directive} path {raw_rel!r} exceeds symlink resolution depth under rootfs"
+                )
+            try:
+                target = os.readlink(candidate)
+            except OSError as exc:
+                raise ValueError(
+                    f"{directive} path {raw_rel!r} could not read symlink {candidate}: {exc}"
+                ) from exc
+            if "\x00" in target:
+                raise ValueError(
+                    f"{directive} path {raw_rel!r} symlink target contains NUL byte"
+                )
+            if not pending and (
+                target.endswith("/") or target == "." or target.endswith("/.")
+            ):
+                require_dir = True
+            if os.path.isabs(target):
+                target_path = Path(target)
+                if not target_path.is_relative_to(rootfs_root):
+                    raise ValueError(
+                        f"{directive} path {raw_rel!r} escapes rootfs via symlink {candidate} -> {target}"
+                    )
+                rel_from_root = target_path.relative_to(rootfs_root)
+                current = rootfs_root
+                pending = list(rel_from_root.parts) + pending
+            else:
+                pending = list(PurePosixPath(target).parts) + pending
+        elif pending and not stat.S_ISDIR(st.st_mode):
+            raise ValueError(
+                f"{directive} path {raw_rel!r} traverses non-directory component {candidate}"
+            )
+        else:
+            current = candidate
+
+    if require_dir:
+        try:
+            final_st = os.lstat(current)
+        except FileNotFoundError:
+            final_st = None
+        except OSError as exc:
+            raise ValueError(
+                f"{directive} path {raw_rel!r} could not be inspected under rootfs: {exc}"
+            ) from exc
+        if final_st is not None and not stat.S_ISDIR(final_st.st_mode):
+            raise ValueError(
+                f"{directive} path {raw_rel!r} requires a directory at {current}"
+            )
+
+    if not current.is_relative_to(rootfs_root):
+        raise ValueError(
+            f"{directive} path {raw_rel!r} resolved outside rootfs {rootfs_root}: {current}"
+        )
+    if current == rootfs_root and not (allow_root and not replace_leaf):
+        raise ValueError(
+            f"{directive} path {raw_rel!r} resolved to rootfs root {rootfs_root}"
+        )
+    return current
+
+
+def _copy_file_confined(
+    rootfs_root: Path,
+    source: Path,
+    destination: Path,
+    *,
+    directive: str,
+    replace_leaf: bool,
+) -> None:
+    """Copy a file to an exact, confined target inside ``rootfs_root``.
+
+    Unlike ``shutil.copy2``, never implicitly appends ``source.name`` onto an
+    unvalidated directory path: if ``destination`` is an existing directory,
+    the effective leaf path ``destination / source.name`` is explicitly
+    re-validated through ``_resolve_confined_rootfs_path`` first, and exact-file
+    copy semantics (``copyfile`` + ``copystat``) are used.
+    """
+    effective_dest = destination
+    try:
+        dest_st = os.lstat(effective_dest)
+    except FileNotFoundError:
+        dest_st = None
+    if dest_st is not None and stat.S_ISDIR(dest_st.st_mode):
+        rel_dir = effective_dest.relative_to(rootfs_root)
+        rel_file = (
+            source.name
+            if rel_dir == Path(".")
+            else str(PurePosixPath(*rel_dir.parts, source.name))
+        )
+        effective_dest = _resolve_confined_rootfs_path(
+            rootfs_root,
+            rel_file,
+            directive=directive,
+            replace_leaf=replace_leaf,
+        )
+        if replace_leaf:
+            if effective_dest.is_symlink():
+                effective_dest.unlink()
+            elif effective_dest.exists():
+                if effective_dest.is_dir():
+                    shutil.rmtree(effective_dest)
+                else:
+                    effective_dest.unlink()
+        else:
+            try:
+                leaf_st = os.lstat(effective_dest)
+            except FileNotFoundError:
+                leaf_st = None
+            if leaf_st is not None and stat.S_ISDIR(leaf_st.st_mode):
+                raise IsADirectoryError(
+                    f"{directive} destination is a directory: {effective_dest}"
+                )
+    effective_dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, effective_dest, follow_symlinks=True)
+    shutil.copystat(source, effective_dest, follow_symlinks=True)
+
+
+def _copy_tree_confined(
+    rootfs_root: Path,
+    source_dir: Path,
+    dest_dir: Path,
+    *,
+    directive: str,
+) -> None:
+    """Recursively copy ``source_dir`` into ``dest_dir`` strictly inside ``rootfs_root``.
+
+    Preserves symlinks from ``source_dir`` (matching ``shutil.copytree(..., symlinks=True)``)
+    while validating every existing destination symlink against ``rootfs_root`` so an
+    untrusted image symlink inside ``dest_dir`` can never redirect writes or metadata
+    updates onto the host filesystem.
+    """
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    rel_parent = dest_dir.relative_to(rootfs_root)
+    with os.scandir(source_dir) as entries:
+        for entry in entries:
+            src_entry = Path(entry.path)
+            dst_entry = dest_dir / entry.name
+            try:
+                existing_st = os.lstat(dst_entry)
+            except FileNotFoundError:
+                existing_st = None
+
+            if entry.is_symlink():
+                if existing_st is not None:
+                    if stat.S_ISDIR(existing_st.st_mode):
+                        raise FileExistsError(
+                            f"cannot overwrite directory {dst_entry} with symlink from {src_entry}"
+                        )
+                    dst_entry.unlink()
+                os.symlink(os.readlink(src_entry), dst_entry)
+                try:
+                    shutil.copystat(src_entry, dst_entry, follow_symlinks=False)
+                except (NotImplementedError, OSError):
+                    pass
+                continue
+
+            resolved_dst = dst_entry
+            if existing_st is not None and stat.S_ISLNK(existing_st.st_mode):
+                rel_child = (
+                    entry.name
+                    if rel_parent == Path(".")
+                    else str(PurePosixPath(*rel_parent.parts, entry.name))
+                )
+                resolved_dst = _resolve_confined_rootfs_path(
+                    rootfs_root,
+                    rel_child,
+                    directive=directive,
+                )
+                try:
+                    existing_st = os.lstat(resolved_dst)
+                except FileNotFoundError:
+                    existing_st = None
+
+            if entry.is_dir(follow_symlinks=False):
+                if existing_st is not None and not stat.S_ISDIR(existing_st.st_mode):
+                    raise FileExistsError(
+                        f"cannot overwrite non-directory {resolved_dst} with directory from {src_entry}"
+                    )
+                _copy_tree_confined(
+                    rootfs_root,
+                    src_entry,
+                    resolved_dst,
+                    directive=directive,
+                )
+                continue
+
+            if existing_st is not None and stat.S_ISDIR(existing_st.st_mode):
+                raise IsADirectoryError(
+                    f"cannot overwrite directory {resolved_dst} with file from {src_entry}"
+                )
+            shutil.copyfile(src_entry, resolved_dst, follow_symlinks=False)
+            shutil.copystat(src_entry, resolved_dst, follow_symlinks=False)
+    shutil.copystat(source_dir, dest_dir, follow_symlinks=False)
 
 
 def _lookup_unix_id(path: Path, name: str, *, field_index: int) -> int | None:
@@ -429,13 +717,51 @@ class RuncRuntime(Runtime):
             ),
         )
         try:
+            if rootfs_path.is_symlink():
+                raise ValueError(f"rootfs path must not be a symlink: {rootfs_path}")
             rootfs_path.mkdir(parents=True, exist_ok=True)
-            for rel in metadata.get("rootfs_init_dirs", []):
-                (rootfs_path / str(rel)).mkdir(parents=True, exist_ok=True)
-            self._copy_rootfs_paths(
-                rootfs_path,
-                metadata.get("rootfs_copy_paths", []),
-            )
+            init_dirs = metadata.get("rootfs_init_dirs", [])
+            if not isinstance(init_dirs, (list, tuple)):
+                raise ValueError("rootfs_init_dirs must be a list")
+            raw_copy_paths = metadata.get("rootfs_copy_paths", [])
+            if not isinstance(raw_copy_paths, (list, tuple)):
+                raise ValueError("rootfs copy paths must be a list")
+            # Fail fast on malformed init dirs before copying the full rootfs.
+            for rel in init_dirs:
+                _resolve_confined_rootfs_path(
+                    rootfs_path,
+                    rel,
+                    directive="rootfs_init_dirs",
+                )
+            # Materialize any leading base-image root ("/") copies first so
+            # legitimate image symlinks (e.g. `/work -> opt/work`) and modes
+            # (e.g. `/tmp` 01777) are preserved, then create declared init
+            # dirs so subsequent sub-path file copies targeting an init dir
+            # (e.g. destination="/work") still treat it as a directory.
+            split_idx = 0
+            while split_idx < len(raw_copy_paths):
+                item = raw_copy_paths[split_idx]
+                if (
+                    isinstance(item, dict)
+                    and "destination" in item
+                    and not bool(item.get("replace", False))
+                    and str(item["destination"]).startswith("/")
+                    and not str(item["destination"]).lstrip("/")
+                ):
+                    split_idx += 1
+                    continue
+                break
+            if split_idx > 0:
+                self._copy_rootfs_paths(rootfs_path, raw_copy_paths[:split_idx])
+            for rel in init_dirs:
+                target_dir = _resolve_confined_rootfs_path(
+                    rootfs_path,
+                    rel,
+                    directive="rootfs_init_dirs",
+                )
+                target_dir.mkdir(parents=True, exist_ok=True)
+            if split_idx < len(raw_copy_paths):
+                self._copy_rootfs_paths(rootfs_path, raw_copy_paths[split_idx:])
         except Exception:
             operation.finish(status="failed")
             raise
@@ -469,30 +795,52 @@ class RuncRuntime(Runtime):
     def _copy_rootfs_paths(rootfs_path: Path, raw_items: object) -> None:
         if not isinstance(raw_items, (list, tuple)):
             raise ValueError("rootfs copy paths must be a list")
+        if rootfs_path.is_symlink():
+            raise ValueError(f"rootfs path must not be a symlink: {rootfs_path}")
+        rootfs_root = rootfs_path.resolve()
         for raw_item in raw_items:
             if not isinstance(raw_item, dict):
                 raise ValueError(f"invalid rootfs copy directive: {raw_item!r}")
             if "source" not in raw_item or "destination" not in raw_item:
                 raise ValueError(f"rootfs copy directive requires source and destination: {raw_item!r}")
             source = Path(str(raw_item["source"]))
-            destination = rootfs_path / str(raw_item["destination"]).lstrip("/")
+            replace_target = bool(raw_item.get("replace", False))
+            destination = _resolve_confined_rootfs_path(
+                rootfs_path,
+                raw_item["destination"],
+                directive="rootfs_copy_paths destination",
+                allow_root=not replace_target,
+                replace_leaf=replace_target,
+            )
             if not source.exists():
                 raise FileNotFoundError(
                     f"rootfs materialization source does not exist: {source}"
                 )
-            if bool(raw_item.get("replace", False)) and destination.exists():
-                if destination.is_dir() and not destination.is_symlink():
-                    shutil.rmtree(destination)
-                else:
+            if replace_target:
+                if destination.is_symlink():
+                    # `Path.exists()` is false for a dangling symlink; unlink
+                    # before inspecting target type so symlinks are never followed.
                     destination.unlink()
-            elif bool(raw_item.get("replace", False)) and destination.is_symlink():
-                # `Path.exists()` is false for a dangling symlink.
-                destination.unlink()
+                elif destination.exists():
+                    if destination.is_dir():
+                        shutil.rmtree(destination)
+                    else:
+                        destination.unlink()
             if source.is_dir():
-                shutil.copytree(source, destination, symlinks=True, dirs_exist_ok=True)
+                _copy_tree_confined(
+                    rootfs_root,
+                    source,
+                    destination,
+                    directive="rootfs_copy_paths destination",
+                )
             else:
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, destination, follow_symlinks=True)
+                _copy_file_confined(
+                    rootfs_root,
+                    source,
+                    destination,
+                    directive="rootfs_copy_paths destination",
+                    replace_leaf=replace_target,
+                )
 
     def _sync_clone_view_for_test_runner(self, source_rootfs_path: Path, target_rootfs_path: Path) -> None:
         if isinstance(self._runner, SubprocessCommandRunner):
@@ -2063,7 +2411,10 @@ class RuncRuntime(Runtime):
         command.append(str(sandbox_id))
         command.extend(argv)
 
-        deadline = (time.monotonic() + timeout_s) if timeout_s else None
+        if timeout_s is not None and timeout_s <= 0:
+            self._remove_exec_scope_artifacts(scope)
+            raise SandboxExecTimeout(command, float(timeout_s))
+        deadline = (time.monotonic() + timeout_s) if timeout_s is not None else None
         if not capture_output:
             try:
                 proc = subprocess.Popen(
@@ -2078,7 +2429,11 @@ class RuncRuntime(Runtime):
             self._register_active_exec(sandbox_id, proc, scope)
             scope_finalized = False
             try:
-                timeout_remaining = (deadline - time.monotonic()) if deadline else None
+                timeout_remaining = (
+                    max(0.0, deadline - time.monotonic())
+                    if deadline is not None
+                    else None
+                )
                 try:
                     proc.wait(timeout=timeout_remaining)
                 except subprocess.TimeoutExpired:
@@ -2125,10 +2480,49 @@ class RuncRuntime(Runtime):
             self._remove_exec_scope_artifacts(scope)
             raise
         self._register_active_exec(sandbox_id, proc, scope)
-        sel = selectors.DefaultSelector()
+        sel: selectors.BaseSelector | None = None
         scope_finalized = False
         captured: dict[str, list[str]] = {"stdout": [], "stderr": []}
+
+        def _abort_stream_on_timeout() -> Iterator[tuple[str, str]]:
+            nonlocal scope_finalized
+            timeout_hint = self._detect_open_stdio_background_descendants(
+                scope,
+                sandbox_id=sandbox_id,
+                argv=argv,
+            )
+            stdout_tail, stderr_tail, cleanup_error = self._abort_exec_process(
+                proc,
+                scope,
+                command=command,
+                timeout_s=timeout_s,
+            )
+            scope_finalized = True
+            if cleanup_error is not None:
+                logger.error("Streaming exec timeout cleanup failed: %s", cleanup_error)
+            for channel, tail in (
+                ("stdout", self._output_text(stdout_tail)),
+                ("stderr", self._output_text(stderr_tail)),
+            ):
+                if tail:
+                    captured[channel].append(tail)
+                    yield (channel, tail)
+            full_stdout = "".join(captured["stdout"])
+            full_stderr = "".join(captured["stderr"])
+            if cleanup_error is not None:
+                cleanup_error.stdout = full_stdout
+                cleanup_error.stderr = full_stderr
+                raise cleanup_error
+            raise SandboxExecTimeout(
+                command,
+                float(timeout_s or 0.0),
+                stdout=full_stdout,
+                stderr=full_stderr,
+                hint=timeout_hint,
+            ) from None
+
         try:
+            sel = selectors.DefaultSelector()
             # Set stdout/stderr to non-blocking
             os.set_blocking(proc.stdout.fileno(), False)
             os.set_blocking(proc.stderr.fileno(), False)
@@ -2139,69 +2533,17 @@ class RuncRuntime(Runtime):
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        timeout_hint = self._detect_open_stdio_background_descendants(
-                            scope,
-                            sandbox_id=sandbox_id,
-                            argv=argv,
-                        )
-                        stdout_tail, stderr_tail, cleanup_error = self._abort_exec_process(
-                            proc,
-                            scope,
-                            command=command,
-                            timeout_s=timeout_s,
-                        )
-                        scope_finalized = True
-                        for channel, tail in (
-                            ("stdout", self._output_text(stdout_tail)),
-                            ("stderr", self._output_text(stderr_tail)),
-                        ):
-                            if tail:
-                                captured[channel].append(tail)
-                                yield (channel, tail)
-                        if cleanup_error is not None:
-                            raise cleanup_error
-                        raise SandboxExecTimeout(
-                            command,
-                            float(timeout_s or 0.0),
-                            stdout="".join(captured["stdout"]),
-                            stderr="".join(captured["stderr"]),
-                            hint=timeout_hint,
-                        ) from None
+                        yield from _abort_stream_on_timeout()
                 else:
                     remaining = None
                 events = sel.select(timeout=remaining)
                 if not events:
                     # select timed out
-                    timeout_hint = self._detect_open_stdio_background_descendants(
-                        scope,
-                        sandbox_id=sandbox_id,
-                        argv=argv,
-                    )
-                    stdout_tail, stderr_tail, cleanup_error = self._abort_exec_process(
-                        proc,
-                        scope,
-                        command=command,
-                        timeout_s=timeout_s,
-                    )
-                    scope_finalized = True
-                    for channel, tail in (
-                        ("stdout", self._output_text(stdout_tail)),
-                        ("stderr", self._output_text(stderr_tail)),
-                    ):
-                        if tail:
-                            captured[channel].append(tail)
-                            yield (channel, tail)
-                    if cleanup_error is not None:
-                        raise cleanup_error
-                    raise SandboxExecTimeout(
-                        command,
-                        float(timeout_s or 0.0),
-                        stdout="".join(captured["stdout"]),
-                        stderr="".join(captured["stderr"]),
-                        hint=timeout_hint,
-                    ) from None
+                    yield from _abort_stream_on_timeout()
                 for key, _ in events:
                     data = key.fileobj.read(65536)  # type: ignore[union-attr]
+                    if data is None:
+                        continue
                     if not data:
                         sel.unregister(key.fileobj)
                         open_count -= 1
@@ -2210,12 +2552,21 @@ class RuncRuntime(Runtime):
                     text = data.decode("utf-8", errors="replace")
                     captured[channel].append(text)
                     yield (channel, text)
-            proc.wait()
+            wait_timeout = (
+                max(0.0, deadline - time.monotonic())
+                if deadline is not None
+                else None
+            )
+            try:
+                proc.wait(timeout=wait_timeout)
+            except subprocess.TimeoutExpired:
+                yield from _abort_stream_on_timeout()
             self._release_successful_exec_scope(scope)
             scope_finalized = True
             yield ("exit", str(proc.returncode))
         finally:
-            sel.close()
+            if sel is not None:
+                sel.close()
             self._unregister_active_exec(sandbox_id, proc)
             if not scope_finalized:
                 if proc.poll() is None:
@@ -2229,6 +2580,12 @@ class RuncRuntime(Runtime):
                         logger.error("Streaming exec disconnect cleanup failed: %s", cleanup_error)
                 else:
                     self._release_successful_exec_scope(scope)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
             self._mark_isolated_exec_filesystem_changed(sandbox_id, scope)
 
     def _record_exec_action(

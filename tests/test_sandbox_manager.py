@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from crab import InMemoryTelemetrySink, RuncRuntime, RuncRuntimePaths, SandboxId
 from crab.runtime import CommandRunner
+from integrations.sandboxes.runtime.baseline import SANDBOX_ROOTFS_PREPARATION_SCHEMA
 
 RuncSandboxManager = RuncRuntime
 RuncSandboxManagerPaths = RuncRuntimePaths
@@ -348,7 +349,7 @@ class SandboxManagerTests(unittest.TestCase):
                 "nameserver 192.0.2.2\n",
             )
             shared_base = Path(
-                f"/tmp/crab-rootfs-cache/pool_crab-dns/run/v2-{shared_key}"
+                f"/tmp/crab-rootfs-cache/pool_crab-dns/run/{SANDBOX_ROOTFS_PREPARATION_SCHEMA}-{shared_key}"
             )
             self.assertFalse((shared_base / "etc" / "resolv.conf").exists())
 
@@ -466,12 +467,13 @@ class SandboxManagerTests(unittest.TestCase):
 
             manager.prepare_launch("runc", metadata)
 
+            schema = SANDBOX_ROOTFS_PREPARATION_SCHEMA
             self.assertIn(
-                ("zfs", "create", "-o", "mountpoint=/tmp/crab-rootfs-cache/pool_crab/persistent/v2-compose-cache-key", "pool/crab-cache-v2-compose-cache-key"),
+                ("zfs", "create", "-o", f"mountpoint=/tmp/crab-rootfs-cache/pool_crab/persistent/{schema}-compose-cache-key", f"pool/crab-cache-{schema}-compose-cache-key"),
                 runner.commands,
             )
             self.assertIn(
-                ("zfs", "clone", "-o", f"mountpoint={root / 'bundles' / 'sbx-shared-a' / 'rootfs'}", "pool/crab-cache-v2-compose-cache-key@base", "pool/crab/sbx-shared-a"),
+                ("zfs", "clone", "-o", f"mountpoint={root / 'bundles' / 'sbx-shared-a' / 'rootfs'}", f"pool/crab-cache-{schema}-compose-cache-key@base", "pool/crab/sbx-shared-a"),
                 runner.commands,
             )
             self.assertEqual(
@@ -492,15 +494,15 @@ class SandboxManagerTests(unittest.TestCase):
             manager.prepare_launch("runc", metadata_b)
 
             self.assertIn(
-                ("zfs", "list", "-H", "-o", "name", "pool/crab-cache-v2-compose-cache-key"),
+                ("zfs", "list", "-H", "-o", "name", f"pool/crab-cache-{schema}-compose-cache-key"),
                 runner.commands,
             )
             self.assertIn(
-                ("zfs", "list", "-H", "-o", "name", "pool/crab-cache-v2-compose-cache-key@base"),
+                ("zfs", "list", "-H", "-o", "name", f"pool/crab-cache-{schema}-compose-cache-key@base"),
                 runner.commands,
             )
             self.assertNotIn(
-                ("zfs", "create", "-o", "mountpoint=/tmp/crab-rootfs-cache/pool_crab/persistent/v2-compose-cache-key", "pool/crab-cache-v2-compose-cache-key"),
+                ("zfs", "create", "-o", f"mountpoint=/tmp/crab-rootfs-cache/pool_crab/persistent/{schema}-compose-cache-key", f"pool/crab-cache-{schema}-compose-cache-key"),
                 runner.commands,
             )
             self.assertEqual(

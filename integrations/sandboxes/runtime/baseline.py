@@ -11,7 +11,7 @@ from typing import Iterable
 # Bump this whenever files copied into a shared image base, or other rootfs
 # preparation semantics, change.  Runc incorporates it into every shared-base
 # cache key so a daemon upgrade cannot silently reuse an older preparation.
-SANDBOX_ROOTFS_PREPARATION_SCHEMA = "v2"
+SANDBOX_ROOTFS_PREPARATION_SCHEMA = "v3"
 
 
 # Docker's ordinary, non-privileged capability baseline.  It is deliberately

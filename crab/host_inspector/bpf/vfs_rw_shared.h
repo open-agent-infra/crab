@@ -17,6 +17,8 @@ enum vfs_rw_event_type {
   VFS_EV_RENAME = 9,
   VFS_EV_SYMLINK = 10,
   VFS_EV_LINK = 11,
+  VFS_EV_META_READ = 12,
+  VFS_EV_NEG_LOOKUP = 13,
 };
 
 enum vfs_rw_event_flags {
@@ -30,6 +32,9 @@ enum vfs_rw_event_flags {
   VFS_FL_RENAME_EXCHANGE = 1U << 7,
   VFS_FL_IS_DIR = 1U << 8,
   VFS_FL_WORKSPACE_REL = 1U << 9,
+  VFS_FL_EEXIST = 1U << 10,
+  VFS_FL_IS_SYMLINK = 1U << 11,
+  VFS_FL_UNHASHED = 1U << 12,
 };
 
 enum vfs_dedup_mask {
@@ -65,7 +70,7 @@ struct vfs_rw_hdr {
   __u16 ev_type;
   __u16 ev_flags;
   __u32 s_dev;
-  __u32 pad;
+  __u32 nlink;
   __u64 ino;
 };
 

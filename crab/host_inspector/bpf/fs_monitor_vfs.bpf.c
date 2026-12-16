@@ -16,7 +16,7 @@ struct vfs_pending_ns_op {
   __u16 ev_type;
   __u16 ev_flags;
   __u32 s_dev;
-  __u32 pad;
+  __u32 nlink;
   __u64 ino;
   __u64 ino2;
   char path[VFS_PATH_LEN];
@@ -101,6 +101,23 @@ struct {
 } vfs_session_uncertain SEC(".maps");
 
 struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, 4096);
+  __type(key, __u32);
+  __type(value, __u64);
+} vfs_session_submitted SEC(".maps");
+
+/* Non-LRU hash map so active faccessat markers are never silently evicted;
+ * on_do_faccessat_exit unconditionally deletes the entry, and map-full
+ * insertion failure explicitly increments vfs_session_uncertain. */
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, 16384);
+  __type(key, __u64);
+  __type(value, __u8);
+} vfs_in_faccessat SEC(".maps");
+
+struct {
   __uint(type, BPF_MAP_TYPE_RINGBUF);
   __uint(max_entries, 1 << 24);
 } vfs_events SEC(".maps");
@@ -183,6 +200,18 @@ static __always_inline void record_uncertain(__u32 exec_id)
   }
 }
 
+static __always_inline void submit_vfs_event(__u32 exec_id, void *ev)
+{
+  __u64 *cnt = bpf_map_lookup_elem(&vfs_session_submitted, &exec_id);
+  if (cnt) {
+    __sync_fetch_and_add(cnt, 1);
+  } else {
+    __u64 one = 1;
+    bpf_map_update_elem(&vfs_session_submitted, &exec_id, &one, BPF_ANY);
+  }
+  bpf_ringbuf_submit(ev, 0);
+}
+
 static __always_inline bool dedup_is_set(__u32 exec_id, __u32 s_dev, __u64 ino, __u32 mask)
 {
   struct vfs_dedup_key key = {
@@ -261,12 +290,156 @@ static __always_inline bool path_is_ro_sys_noise(const char *p)
   return false;
 }
 
+static __always_inline bool path_is_pseudo_fs_noise(const char *p)
+{
+  if (p[0] != '/')
+    return false;
+  if (p[1] == 's' && p[2] == 'y' && p[3] == 's' && (p[4] == '/' || p[4] == '\0'))
+    return true;
+  if (p[1] == 'd' && p[2] == 'e' && p[3] == 'v' && (p[4] == '/' || p[4] == '\0'))
+    return true;
+  if (p[1] == 'r' && p[2] == 'u' && p[3] == 'n' && (p[4] == '/' || p[4] == '\0'))
+    return true;
+  if (p[1] == 'v' && p[2] == 'a' && p[3] == 'r' && p[4] == '/' &&
+      p[5] == 'r' && p[6] == 'u' && p[7] == 'n' && (p[8] == '/' || p[8] == '\0'))
+    return true;
+  return false;
+}
+
+static __always_inline bool path_is_proc_prefix(const char *p)
+{
+  return p[0] == '/' && p[1] == 'p' && p[2] == 'r' && p[3] == 'o' && p[4] == 'c' &&
+         (p[5] == '/' || p[5] == '\0');
+}
+
+static __always_inline bool dentry_is_unhashed(struct dentry *d)
+{
+  if (!d)
+    return false;
+  if (BPF_CORE_READ(d, d_parent) == d)
+    return false;
+  return BPF_CORE_READ(d, d_hash.pprev) == NULL;
+}
+
+static __always_inline bool path_has_proc_magic_seg(const char *p)
+{
+  for (int i = 4; i < 64; i++) {
+    char c = p[i];
+    if (c == '\0')
+      return false;
+    if (c == '/') {
+      if (p[i + 1] == 'f' && p[i + 2] == 'd' && (p[i + 3] == '/' || p[i + 3] == '\0'))
+        return true;
+      if (p[i + 1] == 'c' && p[i + 2] == 'w' && p[i + 3] == 'd' && (p[i + 4] == '/' || p[i + 4] == '\0'))
+        return true;
+      if (p[i + 1] == 'e' && p[i + 2] == 'x' && p[i + 3] == 'e' && (p[i + 4] == '/' || p[i + 4] == '\0'))
+        return true;
+      if (p[i + 1] == 'r' && p[i + 2] == 'o' && p[i + 3] == 'o' && p[i + 4] == 't' &&
+          (p[i + 5] == '/' || p[i + 5] == '\0'))
+        return true;
+      if (p[i + 1] == 'm' && p[i + 2] == 'a' && p[i + 3] == 'p' && p[i + 4] == '_' &&
+          p[i + 5] == 'f' && p[i + 6] == 'i' && p[i + 7] == 'l' && p[i + 8] == 'e' &&
+          p[i + 9] == 's' && (p[i + 10] == '/' || p[i + 10] == '\0'))
+        return true;
+    }
+  }
+  return false;
+}
+
+static __always_inline bool rel_has_proc_magic_seg(const char *p)
+{
+  if (p[0] == 'f' && p[1] == 'd' && (p[2] == '/' || p[2] == '\0'))
+    return true;
+  if (p[0] == 'c' && p[1] == 'w' && p[2] == 'd' && (p[3] == '/' || p[3] == '\0'))
+    return true;
+  if (p[0] == 'e' && p[1] == 'x' && p[2] == 'e' && (p[3] == '/' || p[3] == '\0'))
+    return true;
+  if (p[0] == 'r' && p[1] == 'o' && p[2] == 'o' && p[3] == 't' && (p[4] == '/' || p[4] == '\0'))
+    return true;
+  if (p[0] == 'm' && p[1] == 'a' && p[2] == 'p' && p[3] == '_' &&
+      p[4] == 'f' && p[5] == 'i' && p[6] == 'l' && p[7] == 'e' &&
+      p[8] == 's' && (p[9] == '/' || p[9] == '\0'))
+    return true;
+  for (int i = 0; i < 64; i++) {
+    char c = p[i];
+    if (c == '\0')
+      return false;
+    if (c == '/') {
+      if (p[i + 1] == 'f' && p[i + 2] == 'd' && (p[i + 3] == '/' || p[i + 3] == '\0'))
+        return true;
+      if (p[i + 1] == 'c' && p[i + 2] == 'w' && p[i + 3] == 'd' && (p[i + 4] == '/' || p[i + 4] == '\0'))
+        return true;
+      if (p[i + 1] == 'e' && p[i + 2] == 'x' && p[i + 3] == 'e' && (p[i + 4] == '/' || p[i + 4] == '\0'))
+        return true;
+      if (p[i + 1] == 'r' && p[i + 2] == 'o' && p[i + 3] == 'o' && p[i + 4] == 't' &&
+          (p[i + 5] == '/' || p[i + 5] == '\0'))
+        return true;
+      if (p[i + 1] == 'm' && p[i + 2] == 'a' && p[i + 3] == 'p' && p[i + 4] == '_' &&
+          p[i + 5] == 'f' && p[i + 6] == 'i' && p[i + 7] == 'l' && p[i + 8] == 'e' &&
+          p[i + 9] == 's' && (p[i + 10] == '/' || p[i + 10] == '\0'))
+        return true;
+    }
+  }
+  return false;
+}
+
+static __always_inline bool dentry_has_proc_magic_seg(struct dentry *d)
+{
+  char seg[12];
+  for (int i = 0; i < 8; i++) {
+    struct dentry *parent;
+    __u32 len;
+    const unsigned char *name;
+    if (!d)
+      return false;
+    parent = BPF_CORE_READ(d, d_parent);
+    if (!parent || parent == d)
+      return false;
+    len = BPF_CORE_READ(d, d_name.len);
+    name = BPF_CORE_READ(d, d_name.name);
+    if (name && (len == 2 || len == 3 || len == 4 || len == 9)) {
+      __builtin_memset(seg, 0, sizeof(seg));
+      if (bpf_probe_read_kernel(seg, len, name) == 0) {
+        if (len == 2 && seg[0] == 'f' && seg[1] == 'd')
+          return true;
+        if (len == 3 && seg[0] == 'c' && seg[1] == 'w' && seg[2] == 'd')
+          return true;
+        if (len == 3 && seg[0] == 'e' && seg[1] == 'x' && seg[2] == 'e')
+          return true;
+        if (len == 4 && seg[0] == 'r' && seg[1] == 'o' && seg[2] == 'o' && seg[3] == 't')
+          return true;
+        if (len == 9 && seg[0] == 'm' && seg[1] == 'a' && seg[2] == 'p' && seg[3] == '_' &&
+            seg[4] == 'f' && seg[5] == 'i' && seg[6] == 'l' && seg[7] == 'e' && seg[8] == 's')
+          return true;
+      }
+    }
+    d = parent;
+  }
+  return true;
+}
+
+static __always_inline bool rel_has_dotdot(const char *p)
+{
+  if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0'))
+    return true;
+  for (int i = 0; i < 128; i++) {
+    char c = p[i];
+    if (c == '\0')
+      return false;
+    if (c == '/' && p[i + 1] == '.' && p[i + 2] == '.' &&
+        (p[i + 3] == '/' || p[i + 3] == '\0'))
+      return true;
+  }
+  return true;
+}
+
 static __always_inline bool emit_inode_event(
   __u32 exec_id,
   __u16 ev_type,
   __u16 ev_flags,
   __u32 s_dev,
-  __u64 ino
+  __u64 ino,
+  __u32 nlink
 )
 {
   struct vfs_rw_hdr *ev = bpf_ringbuf_reserve(&vfs_events, sizeof(*ev), 0);
@@ -278,9 +451,9 @@ static __always_inline bool emit_inode_event(
   ev->ev_type = ev_type;
   ev->ev_flags = ev_flags;
   ev->s_dev = s_dev;
-  ev->pad = 0;
+  ev->nlink = nlink;
   ev->ino = ino;
-  bpf_ringbuf_submit(ev, 0);
+  submit_vfs_event(exec_id, ev);
   return true;
 }
 
@@ -468,9 +641,9 @@ int BPF_PROG(on_security_file_open, struct file *file, int ret)
     }
     ev->hdr.exec_id = exec_id;
     ev->hdr.ev_type = VFS_EV_DIR_OPEN;
-    ev->hdr.ev_flags = 0;
+    ev->hdr.ev_flags = dentry_is_unhashed(BPF_CORE_READ(file, f_path.dentry)) ? VFS_FL_UNHASHED : 0;
     ev->hdr.s_dev = s_dev;
-    ev->hdr.pad = 0;
+    ev->hdr.nlink = 0;
     ev->hdr.ino = ino;
     ev->path[0] = '\0';
     dret = bpf_d_path(&file->f_path, ev->path, VFS_PATH_LEN);
@@ -487,7 +660,7 @@ int BPF_PROG(on_security_file_open, struct file *file, int ret)
     }
     /* Publish OPEN to ringbuf BEFORE marking dedup so concurrent iterate_dir
      * events on other CPUs never arrive ahead of the inode-path binding. */
-    bpf_ringbuf_submit(ev, 0);
+    submit_vfs_event(exec_id, ev);
     dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_DIR_OPEN);
     return 0;
   }
@@ -498,6 +671,7 @@ int BPF_PROG(on_security_file_open, struct file *file, int ret)
   {
     __u32 f_mode = BPF_CORE_READ(file, f_mode);
     __u32 f_flags = BPF_CORE_READ(file, f_flags);
+    __u32 nlink = (__u32)BPF_CORE_READ(inode, __i_nlink);
     bool created = (f_mode & CRAB_FMODE_CREATED) != 0;
     bool trunc = (f_flags & O_TRUNC) != 0;
     bool readable = (f_mode & CRAB_FMODE_READ) != 0;
@@ -515,7 +689,9 @@ int BPF_PROG(on_security_file_open, struct file *file, int ret)
     if (readable && !created && !trunc)
       ev_flags |= VFS_FL_READ;
 
-    if (!created && !trunc) {
+    /* Never dedup opens on multiply-linked inodes so distinct hardlink
+     * aliases opened within the same exec are all recorded and bound. */
+    if (!created && !trunc && nlink <= 1) {
       bool path_known = dedup_is_set(exec_id, s_dev, ino, VFS_DEDUP_PATH_KNOWN);
       bool read_known = dedup_is_set(exec_id, s_dev, ino, VFS_DEDUP_READ);
       if (path_known) {
@@ -533,9 +709,10 @@ int BPF_PROG(on_security_file_open, struct file *file, int ret)
     }
     ev->hdr.exec_id = exec_id;
     ev->hdr.ev_type = VFS_EV_FILE_OPEN;
-    ev->hdr.ev_flags = ev_flags;
+    ev->hdr.ev_flags = ev_flags |
+      (dentry_is_unhashed(BPF_CORE_READ(file, f_path.dentry)) ? VFS_FL_UNHASHED : 0);
     ev->hdr.s_dev = s_dev;
-    ev->hdr.pad = 0;
+    ev->hdr.nlink = nlink;
     ev->hdr.ino = ino;
     ev->path[0] = '\0';
     dret = bpf_d_path(&file->f_path, ev->path, VFS_PATH_LEN);
@@ -546,27 +723,32 @@ int BPF_PROG(on_security_file_open, struct file *file, int ret)
     }
     if ((cfg->cfg_flags & VFS_CFG_SKIP_TMP) != 0 && path_is_tmp_prefix(ev->path)) {
       bpf_ringbuf_discard(ev, 0);
-      dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_TMP_SKIP);
-      dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_PATH_KNOWN);
-      dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_READ);
-      dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_WRITE);
+      if (nlink <= 1) {
+        dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_TMP_SKIP);
+        dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_PATH_KNOWN);
+        dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_READ);
+        dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_WRITE);
+      }
       return 0;
     }
     if (!writable_fd && !created && !trunc &&
         (cfg->cfg_flags & VFS_CFG_SKIP_RO_SYS) != 0 &&
         path_is_ro_sys_noise(ev->path)) {
       bpf_ringbuf_discard(ev, 0);
-      dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_READ);
+      if (nlink <= 1)
+        dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_READ);
       return 0;
     }
     /* Submit OPEN record BEFORE marking dedup so concurrent writers cannot
      * skip path binding or arrive before OPEN commits. */
-    bpf_ringbuf_submit(ev, 0);
-    dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_PATH_KNOWN);
+    submit_vfs_event(exec_id, ev);
+    if (nlink <= 1) {
+      dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_PATH_KNOWN);
+      if (ev_flags & VFS_FL_READ)
+        dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_READ);
+    }
     if (created || trunc)
       dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_WRITE);
-    if (ev_flags & VFS_FL_READ)
-      dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_READ);
   }
   return 0;
 }
@@ -600,8 +782,534 @@ int BPF_PROG(on_iterate_dir, struct file *file, struct dir_context *dir_ctx, int
   exec_id = cfg->exec_id;
   if (dedup_is_set(exec_id, s_dev, ino, VFS_DEDUP_DIR_SCAN))
     return 0;
-  if (emit_inode_event(exec_id, VFS_EV_DIR_SCAN, 0, s_dev, ino))
+  if (emit_inode_event(exec_id, VFS_EV_DIR_SCAN, 0, s_dev, ino, 0))
     dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_DIR_SCAN);
+  return 0;
+}
+
+static __always_inline void emit_dentry_meta_read(struct dentry *dentry, bool allow_symlink_only)
+{
+  struct vfs_exec_cfg *cfg;
+  struct inode *inode;
+  __u32 s_dev;
+  __u16 mode;
+  __u64 ino;
+  __u32 exec_id;
+  __u32 zero = 0;
+  struct vfs_scratch *scratch;
+  struct vfs_rw_path_event *ev;
+  __u16 ev_flags = VFS_FL_READ;
+
+  if (!dentry || !has_active_sessions())
+    return;
+
+  cfg = lookup_active_exec();
+  if (!cfg)
+    return;
+
+  inode = BPF_CORE_READ(dentry, d_inode);
+  if (!inode)
+    return;
+
+  s_dev = BPF_CORE_READ(inode, i_sb, s_dev);
+  if (!s_dev_matches(cfg, s_dev))
+    return;
+
+  mode = BPF_CORE_READ(inode, i_mode);
+  if (allow_symlink_only) {
+    if (!CRAB_S_ISLNK(mode))
+      return;
+  } else {
+    if (!CRAB_S_ISREG(mode) && !CRAB_S_ISLNK(mode) && !CRAB_S_ISDIR(mode))
+      return;
+  }
+
+  ino = (__u64)BPF_CORE_READ(inode, i_ino);
+  exec_id = cfg->exec_id;
+  {
+    __u32 nlink = (__u32)BPF_CORE_READ(inode, __i_nlink);
+    if (nlink <= 1) {
+      if (dedup_is_set(exec_id, s_dev, ino, VFS_DEDUP_READ))
+        return;
+      if (dedup_is_set(exec_id, s_dev, ino, VFS_DEDUP_TMP_SKIP))
+        return;
+    }
+
+    scratch = bpf_map_lookup_elem(&vfs_scratch_heap, &zero);
+    if (!scratch) {
+      record_uncertain(exec_id);
+      return;
+    }
+
+    if (!dentry_to_path(cfg, s_dev, dentry, scratch, scratch->pending.path, &ev_flags)) {
+      record_uncertain(exec_id);
+      return;
+    }
+    if ((ev_flags & VFS_FL_WORKSPACE_REL) == 0) {
+      if ((cfg->cfg_flags & VFS_CFG_SKIP_TMP) != 0 && path_is_tmp_prefix(scratch->pending.path)) {
+        if (nlink <= 1)
+          dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_READ);
+        return;
+      }
+      if ((cfg->cfg_flags & VFS_CFG_SKIP_RO_SYS) != 0 && path_is_ro_sys_noise(scratch->pending.path)) {
+        if (nlink <= 1)
+          dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_READ);
+        return;
+      }
+    }
+
+    ev = bpf_ringbuf_reserve(&vfs_events, sizeof(*ev), 0);
+    if (!ev) {
+      record_drop(exec_id);
+      return;
+    }
+    ev->hdr.exec_id = exec_id;
+    ev->hdr.ev_type = VFS_EV_META_READ;
+    ev->hdr.ev_flags = ev_flags;
+    ev->hdr.s_dev = s_dev;
+    ev->hdr.nlink = nlink;
+    ev->hdr.ino = ino;
+    __builtin_memcpy(ev->path, scratch->pending.path, VFS_PATH_LEN);
+    submit_vfs_event(exec_id, ev);
+    if (nlink <= 1)
+      dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_READ);
+  }
+}
+
+/* Hook security_inode_getattr rather than vfs_getattr because Linux 6.8 inlines
+ * vfs_getattr into vfs_statx / vfs_statx_fd, which directly calls
+ * security_inode_getattr(const struct path *path) + vfs_getattr_nosec.
+ * security_inode_getattr is also in btf_allowlist_d_path. */
+SEC("fexit/security_inode_getattr")
+int BPF_PROG(
+  on_security_inode_getattr,
+  const struct path *path,
+  int ret
+)
+{
+  struct vfs_exec_cfg *cfg;
+  struct dentry *dentry;
+  struct inode *inode;
+  __u32 s_dev;
+  __u16 mode;
+  __u64 ino;
+  __u32 exec_id;
+  struct vfs_rw_path_event *ev;
+  long dret;
+
+  if (ret != 0 || !path || !has_active_sessions())
+    return 0;
+
+  cfg = lookup_active_exec();
+  if (!cfg)
+    return 0;
+
+  dentry = BPF_CORE_READ(path, dentry);
+  inode = dentry ? BPF_CORE_READ(dentry, d_inode) : NULL;
+  if (!inode)
+    return 0;
+
+  s_dev = BPF_CORE_READ(inode, i_sb, s_dev);
+  if (!s_dev_matches(cfg, s_dev))
+    return 0;
+
+  mode = BPF_CORE_READ(inode, i_mode);
+  if (!CRAB_S_ISREG(mode) && !CRAB_S_ISLNK(mode) && !CRAB_S_ISDIR(mode))
+    return 0;
+
+  ino = (__u64)BPF_CORE_READ(inode, i_ino);
+  exec_id = cfg->exec_id;
+  {
+    __u32 nlink = (__u32)BPF_CORE_READ(inode, __i_nlink);
+    if (nlink <= 1) {
+      if (dedup_is_set(exec_id, s_dev, ino, VFS_DEDUP_READ))
+        return 0;
+      if (dedup_is_set(exec_id, s_dev, ino, VFS_DEDUP_TMP_SKIP))
+        return 0;
+    }
+
+    ev = bpf_ringbuf_reserve(&vfs_events, sizeof(*ev), 0);
+    if (!ev) {
+      record_drop(exec_id);
+      return 0;
+    }
+    ev->hdr.exec_id = exec_id;
+    ev->hdr.ev_type = VFS_EV_META_READ;
+    ev->hdr.ev_flags = VFS_FL_READ | (dentry_is_unhashed(dentry) ? VFS_FL_UNHASHED : 0);
+    ev->hdr.s_dev = s_dev;
+    ev->hdr.nlink = nlink;
+    ev->hdr.ino = ino;
+    ev->path[0] = '\0';
+    dret = bpf_d_path((struct path *)path, ev->path, VFS_PATH_LEN);
+    if (dret < 0) {
+      bpf_ringbuf_discard(ev, 0);
+      record_uncertain(exec_id);
+      return 0;
+    }
+    if ((cfg->cfg_flags & VFS_CFG_SKIP_TMP) != 0 && path_is_tmp_prefix(ev->path)) {
+      bpf_ringbuf_discard(ev, 0);
+      if (nlink <= 1)
+        dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_READ);
+      return 0;
+    }
+    if ((cfg->cfg_flags & VFS_CFG_SKIP_RO_SYS) != 0 && path_is_ro_sys_noise(ev->path)) {
+      bpf_ringbuf_discard(ev, 0);
+      if (nlink <= 1)
+        dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_READ);
+      return 0;
+    }
+    submit_vfs_event(exec_id, ev);
+    if (nlink <= 1)
+      dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_READ);
+  }
+  return 0;
+}
+
+SEC("fexit/security_inode_follow_link")
+int BPF_PROG(
+  on_security_inode_follow_link,
+  struct dentry *dentry,
+  struct inode *inode,
+  bool rcu,
+  int ret
+)
+{
+  (void)inode;
+  (void)rcu;
+  if (ret != 0 || !dentry || !has_active_sessions())
+    return 0;
+  emit_dentry_meta_read(dentry, true);
+  return 0;
+}
+
+SEC("fexit/security_inode_readlink")
+int BPF_PROG(on_security_inode_readlink, struct dentry *dentry, int ret)
+{
+  if (ret != 0 || !dentry || !has_active_sessions())
+    return 0;
+  emit_dentry_meta_read(dentry, true);
+  return 0;
+}
+
+SEC("fentry/do_faccessat")
+int BPF_PROG(on_do_faccessat_enter, int dfd, const char *filename, int mode, int flags)
+{
+  struct vfs_exec_cfg *cfg;
+  __u64 pt;
+  __u8 one = 1;
+
+  (void)dfd;
+  (void)filename;
+  (void)mode;
+  (void)flags;
+  if (!has_active_sessions())
+    return 0;
+  cfg = lookup_active_exec();
+  if (!cfg)
+    return 0;
+  pt = bpf_get_current_pid_tgid();
+  if (bpf_map_update_elem(&vfs_in_faccessat, &pt, &one, BPF_ANY) != 0)
+    record_uncertain(cfg->exec_id);
+  return 0;
+}
+
+SEC("fexit/do_faccessat")
+int BPF_PROG(on_do_faccessat_exit, int dfd, const char *filename, int mode, int flags, long ret)
+{
+  __u64 pt;
+  (void)dfd;
+  (void)filename;
+  (void)mode;
+  (void)flags;
+  (void)ret;
+  pt = bpf_get_current_pid_tgid();
+  bpf_map_delete_elem(&vfs_in_faccessat, &pt);
+  return 0;
+}
+
+SEC("fexit/vfs_getxattr")
+int BPF_PROG(
+  on_vfs_getxattr,
+  void *idmap,
+  struct dentry *dentry,
+  const char *name,
+  void *value,
+  __u64 size,
+  __s64 ret
+)
+{
+  (void)idmap;
+  (void)name;
+  (void)value;
+  (void)size;
+  if (!dentry || !has_active_sessions())
+    return 0;
+  if (ret >= 0 || ret == -61 || ret == -34)
+    emit_dentry_meta_read(dentry, false);
+  return 0;
+}
+
+SEC("fexit/vfs_listxattr")
+int BPF_PROG(on_vfs_listxattr, struct dentry *dentry, char *list, __u64 size, __s64 ret)
+{
+  (void)list;
+  (void)size;
+  if (!dentry || !has_active_sessions())
+    return 0;
+  if (ret >= 0 || ret == -34)
+    emit_dentry_meta_read(dentry, false);
+  return 0;
+}
+
+/* Linux 6.8 dispatches POSIX ACL xattrs (system.posix_acl_*) directly to
+ * vfs_get_acl(), bypassing vfs_getxattr(). */
+SEC("fexit/vfs_get_acl")
+int BPF_PROG(on_vfs_get_acl, void *idmap, struct dentry *dentry, const char *acl_name, void *ret)
+{
+  (void)idmap;
+  (void)acl_name;
+  if (!dentry || !has_active_sessions())
+    return 0;
+  if (ret == NULL || (unsigned long)ret < (unsigned long)-4095L ||
+      (long)ret == -61L || (long)ret == -34L)
+    emit_dentry_meta_read(dentry, false);
+  return 0;
+}
+
+static __always_inline void emit_neg_lookup(
+  const struct vfs_exec_cfg *cfg,
+  int dfd,
+  struct filename *fname,
+  bool is_eexist
+)
+{
+  __u32 zero = 0;
+  struct vfs_scratch *scratch;
+  const char *kname;
+  int nlen;
+  struct vfs_rw_dual_path_event *ev;
+  __u16 ev_flags = is_eexist ? VFS_FL_EEXIST : 0;
+
+  if (!fname)
+    return;
+
+  scratch = bpf_map_lookup_elem(&vfs_scratch_heap, &zero);
+  if (!scratch) {
+    record_uncertain(cfg->exec_id);
+    return;
+  }
+
+  kname = BPF_CORE_READ(fname, name);
+  if (!kname)
+    return;
+
+  nlen = bpf_probe_read_kernel_str(scratch->pending.path2, VFS_PATH_LEN, kname);
+  if (nlen < 0 || nlen >= VFS_PATH_LEN) {
+    record_uncertain(cfg->exec_id);
+    return;
+  }
+  if (nlen <= 1)
+    return;
+
+  bool has_dd = rel_has_dotdot(scratch->pending.path2);
+
+  if (scratch->pending.path2[0] == '/') {
+    if (path_is_proc_prefix(scratch->pending.path2)) {
+      if (path_has_proc_magic_seg(scratch->pending.path2)) {
+        record_uncertain(cfg->exec_id);
+        return;
+      }
+      if (!has_dd)
+        return;
+    }
+    if (!has_dd && path_is_pseudo_fs_noise(scratch->pending.path2))
+      return;
+    scratch->pending.path[0] = '\0';
+  } else {
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task_btf();
+    struct dentry *base_dentry = NULL;
+    struct inode *base_inode = NULL;
+    __u32 base_s_dev = 0;
+
+    if (dfd == CRAB_AT_FDCWD) {
+      base_dentry = BPF_CORE_READ(task, fs, pwd.dentry);
+    } else if (dfd >= 0) {
+      struct files_struct *files = BPF_CORE_READ(task, files);
+      struct fdtable *fdt = files ? BPF_CORE_READ(files, fdt) : NULL;
+      if (fdt) {
+        unsigned int max_fds = BPF_CORE_READ(fdt, max_fds);
+        struct file **fd_arr = BPF_CORE_READ(fdt, fd);
+        if (fd_arr && (unsigned int)dfd < max_fds) {
+          struct file *df = NULL;
+          if (bpf_probe_read_kernel(&df, sizeof(df), fd_arr + (unsigned int)dfd) == 0 && df)
+            base_dentry = BPF_CORE_READ(df, f_path.dentry);
+        }
+      }
+    }
+    if (!base_dentry) {
+      record_uncertain(cfg->exec_id);
+      return;
+    }
+    base_inode = BPF_CORE_READ(base_dentry, d_inode);
+    if (base_inode)
+      base_s_dev = BPF_CORE_READ(base_inode, i_sb, s_dev);
+    else
+      base_s_dev = BPF_CORE_READ(base_dentry, d_sb, s_dev);
+
+    if (!s_dev_matches(cfg, base_s_dev)) {
+      unsigned long base_magic = base_inode
+        ? BPF_CORE_READ(base_inode, i_sb, s_magic)
+        : BPF_CORE_READ(base_dentry, d_sb, s_magic);
+      if (base_magic == CRAB_PROC_SUPER_MAGIC &&
+          (rel_has_proc_magic_seg(scratch->pending.path2) ||
+           dentry_has_proc_magic_seg(base_dentry) ||
+           has_dd)) {
+        record_uncertain(cfg->exec_id);
+        return;
+      }
+      if (rel_has_proc_magic_seg(scratch->pending.path2)) {
+        record_uncertain(cfg->exec_id);
+        return;
+      }
+      if (!has_dd)
+        return;
+    }
+
+    if (!dentry_to_path(cfg, base_s_dev, base_dentry, scratch, scratch->pending.path, &ev_flags)) {
+      record_uncertain(cfg->exec_id);
+      return;
+    }
+    if (!has_dd && (ev_flags & VFS_FL_WORKSPACE_REL) == 0) {
+      if (path_is_proc_prefix(scratch->pending.path)) {
+        if (path_has_proc_magic_seg(scratch->pending.path)) {
+          record_uncertain(cfg->exec_id);
+          return;
+        }
+        return;
+      }
+      if (path_is_pseudo_fs_noise(scratch->pending.path))
+        return;
+    }
+  }
+
+  ev = bpf_ringbuf_reserve(&vfs_events, sizeof(*ev), 0);
+  if (!ev) {
+    record_drop(cfg->exec_id);
+    return;
+  }
+  ev->hdr.exec_id = cfg->exec_id;
+  ev->hdr.ev_type = VFS_EV_NEG_LOOKUP;
+  ev->hdr.ev_flags = ev_flags;
+  ev->hdr.s_dev = 0;
+  ev->hdr.nlink = 0;
+  ev->hdr.ino = 0;
+  ev->ino2 = 0;
+  __builtin_memcpy(ev->path, scratch->pending.path, VFS_PATH_LEN);
+  __builtin_memcpy(ev->path2, scratch->pending.path2, VFS_PATH_LEN);
+  submit_vfs_event(cfg->exec_id, ev);
+}
+
+SEC("fexit/filename_lookup")
+int BPF_PROG(
+  on_filename_lookup,
+  int dfd,
+  struct filename *name,
+  unsigned int flags,
+  struct path *path,
+  struct path *root,
+  int ret
+)
+{
+  (void)flags;
+  if (!has_active_sessions())
+    return 0;
+
+  if (ret == -2 && name) {
+    struct vfs_exec_cfg *cfg = lookup_active_exec();
+    if (cfg) {
+      if (root != NULL) {
+        record_uncertain(cfg->exec_id);
+      } else {
+        emit_neg_lookup(cfg, dfd, name, false);
+      }
+    }
+    return 0;
+  }
+
+  if (ret == 0 && path) {
+    __u64 pt = bpf_get_current_pid_tgid();
+    __u8 *in_acc = bpf_map_lookup_elem(&vfs_in_faccessat, &pt);
+    if (in_acc != NULL && *in_acc != 0) {
+      struct dentry *d = BPF_CORE_READ(path, dentry);
+      if (d)
+        emit_dentry_meta_read(d, false);
+    }
+  }
+  return 0;
+}
+
+SEC("fexit/do_filp_open")
+int BPF_PROG(
+  on_do_filp_open,
+  int dfd,
+  struct filename *pathname,
+  const struct open_flags *op,
+  struct file *ret
+)
+{
+  if (!has_active_sessions())
+    return 0;
+
+  if (((long)ret == -2L || (long)ret == -17L) && pathname) {
+    struct vfs_exec_cfg *cfg = lookup_active_exec();
+    if (cfg) {
+      if (op && ((unsigned int)BPF_CORE_READ(op, lookup_flags) & CRAB_LOOKUP_IN_ROOT) != 0) {
+        record_uncertain(cfg->exec_id);
+      } else {
+        emit_neg_lookup(cfg, dfd, pathname, (long)ret == -17L);
+      }
+    }
+    return 0;
+  }
+
+  /* Positive O_PATH opens bypass security_file_open; record them as metadata
+   * reads so existence/path probes via openat(O_PATH) enter read_keys. */
+  if (ret != NULL && (unsigned long)ret < (unsigned long)-4095L && op) {
+    unsigned int open_flag = (unsigned int)BPF_CORE_READ(op, open_flag);
+    if ((open_flag & CRAB_O_PATH) != 0) {
+      struct dentry *d = BPF_CORE_READ(ret, f_path.dentry);
+      if (d)
+        emit_dentry_meta_read(d, false);
+    }
+  }
+  return 0;
+}
+
+/* Catch mkdir/symlink/link/mknod -EEXIST collisions, which Linux 6.8 returns
+ * directly from filename_create() before entering vfs_mkdir/vfs_symlink/vfs_link. */
+SEC("fexit/filename_create")
+int BPF_PROG(
+  on_filename_create,
+  int dfd,
+  struct filename *name,
+  struct path *path,
+  unsigned int lookup_flags,
+  struct dentry *ret
+)
+{
+  (void)path;
+  if ((long)ret != -17L || !name || !has_active_sessions())
+    return 0;
+  {
+    struct vfs_exec_cfg *cfg = lookup_active_exec();
+    if (cfg) {
+      if ((lookup_flags & CRAB_LOOKUP_IN_ROOT) != 0) {
+        record_uncertain(cfg->exec_id);
+      } else {
+        emit_neg_lookup(cfg, dfd, name, true);
+      }
+    }
+  }
   return 0;
 }
 
@@ -639,7 +1347,13 @@ static __always_inline void mark_file_inode_write(struct file *file, __u16 extra
     return;
   if (!force_emit && dedup_is_set(exec_id, s_dev, ino, VFS_DEDUP_WRITE))
     return;
-  if (emit_inode_event(exec_id, VFS_EV_INODE_WRITE, VFS_FL_WRITE | extra_flags, s_dev, ino))
+  if (emit_inode_event(
+        exec_id,
+        VFS_EV_INODE_WRITE,
+        VFS_FL_WRITE | extra_flags,
+        s_dev,
+        ino,
+        (__u32)BPF_CORE_READ(inode, __i_nlink)))
     dedup_mark(exec_id, s_dev, ino, VFS_DEDUP_WRITE);
 }
 
@@ -688,6 +1402,115 @@ int BPF_PROG(on_vfs_fallocate, struct file *file, int mode, loff_t offset, loff_
   return 0;
 }
 
+SEC("fexit/vfs_copy_file_range")
+int BPF_PROG(
+  on_vfs_copy_file_range,
+  struct file *file_in,
+  loff_t pos_in,
+  struct file *file_out,
+  loff_t pos_out,
+  __u64 len,
+  unsigned int flags,
+  __s64 ret
+)
+{
+  (void)file_in;
+  (void)pos_in;
+  (void)pos_out;
+  (void)len;
+  (void)flags;
+  if (ret <= 0 || !has_active_sessions())
+    return 0;
+  mark_file_inode_write(file_out, 0, false);
+  return 0;
+}
+
+SEC("fexit/do_splice_direct")
+int BPF_PROG(
+  on_do_splice_direct,
+  struct file *in,
+  loff_t *ppos,
+  struct file *out,
+  loff_t *opos,
+  __u64 len,
+  unsigned int flags,
+  __s64 ret
+)
+{
+  (void)in;
+  (void)ppos;
+  (void)opos;
+  (void)len;
+  (void)flags;
+  if (ret <= 0 || !has_active_sessions())
+    return 0;
+  mark_file_inode_write(out, 0, false);
+  return 0;
+}
+
+SEC("fexit/do_splice")
+int BPF_PROG(
+  on_do_splice,
+  struct file *in,
+  loff_t *off_in,
+  struct file *out,
+  loff_t *off_out,
+  __u64 len,
+  unsigned int flags,
+  __s64 ret
+)
+{
+  (void)in;
+  (void)off_in;
+  (void)off_out;
+  (void)len;
+  (void)flags;
+  if (ret <= 0 || !has_active_sessions())
+    return 0;
+  mark_file_inode_write(out, 0, false);
+  return 0;
+}
+
+SEC("fexit/vfs_clone_file_range")
+int BPF_PROG(
+  on_vfs_clone_file_range,
+  struct file *file_in,
+  loff_t pos_in,
+  struct file *file_out,
+  loff_t pos_out,
+  loff_t len,
+  unsigned int remap_flags,
+  loff_t ret
+)
+{
+  (void)file_in;
+  (void)pos_in;
+  (void)pos_out;
+  (void)len;
+  (void)remap_flags;
+  if (ret < 0 || !has_active_sessions())
+    return 0;
+  mark_file_inode_write(file_out, 0, false);
+  return 0;
+}
+
+/* Conservative uncertainty downgrade when a tracked exec initializes io_uring
+ * (async SQEs can perform file I/O outside synchronous syscall task context). */
+SEC("fexit/io_uring_create")
+int BPF_PROG(on_io_uring_create, unsigned int entries, void *p, void *params, int ret)
+{
+  struct vfs_exec_cfg *cfg;
+  (void)entries;
+  (void)p;
+  (void)params;
+  if (ret < 0 || !has_active_sessions())
+    return 0;
+  cfg = lookup_active_exec();
+  if (cfg)
+    record_uncertain(cfg->exec_id);
+  return 0;
+}
+
 /* Conservative write attribution for MAP_SHARED | PROT_WRITE mappings: once
  * mapped writable+shared, userspace stores mutate page cache directly without
  * crossing VFS hooks, so the mapping itself marks the inode conservatively. */
@@ -699,6 +1522,33 @@ int BPF_PROG(on_security_mmap_file, struct file *file, unsigned long prot, unsig
   if ((prot & PROT_WRITE) == 0 || (flags & MAP_SHARED) == 0)
     return 0;
   mark_file_inode_write(file, 0, false);
+  return 0;
+}
+
+/* Also catch shared read-only mappings later upgraded to PROT_WRITE via mprotect(). */
+SEC("fexit/security_file_mprotect")
+int BPF_PROG(
+  on_security_file_mprotect,
+  struct vm_area_struct *vma,
+  unsigned long reqprot,
+  unsigned long prot,
+  int ret
+)
+{
+  struct file *file;
+  unsigned long vm_flags;
+
+  (void)reqprot;
+  if (ret != 0 || !vma || !has_active_sessions())
+    return 0;
+  if ((prot & PROT_WRITE) == 0)
+    return 0;
+  vm_flags = BPF_CORE_READ(vma, __vm_flags);
+  if ((vm_flags & CRAB_VM_SHARED) == 0)
+    return 0;
+  file = BPF_CORE_READ(vma, vm_file);
+  if (file)
+    mark_file_inode_write(file, 0, false);
   return 0;
 }
 
@@ -742,9 +1592,10 @@ int BPF_PROG(on_vfs_truncate, const struct path *path, loff_t length, int ret)
   }
   ev->hdr.exec_id = cfg->exec_id;
   ev->hdr.ev_type = VFS_EV_PATH_WRITE;
-  ev->hdr.ev_flags = ev_flags;
+  ev->hdr.ev_flags = ev_flags |
+    (dentry_is_unhashed(BPF_CORE_READ(path, dentry)) ? VFS_FL_UNHASHED : 0);
   ev->hdr.s_dev = s_dev;
-  ev->hdr.pad = 0;
+  ev->hdr.nlink = (__u32)BPF_CORE_READ(inode, __i_nlink);
   ev->hdr.ino = ino;
   ev->path[0] = '\0';
   dret = bpf_d_path((struct path *)path, ev->path, VFS_PATH_LEN);
@@ -757,7 +1608,7 @@ int BPF_PROG(on_vfs_truncate, const struct path *path, loff_t length, int ret)
     bpf_ringbuf_discard(ev, 0);
     return 0;
   }
-  bpf_ringbuf_submit(ev, 0);
+  submit_vfs_event(cfg->exec_id, ev);
   dedup_mark(cfg->exec_id, s_dev, ino, VFS_DEDUP_WRITE);
   return 0;
 }
@@ -786,11 +1637,12 @@ int BPF_PROG(
   return 0;
 }
 
-static __always_inline void emit_dentry_metadata_write(struct dentry *dentry)
+static __always_inline void emit_dentry_metadata_write(struct dentry *dentry, bool downgrade_on_dir)
 {
   struct vfs_exec_cfg *cfg;
   struct inode *inode;
   __u32 s_dev;
+  __u16 mode;
   __u64 ino;
   __u32 zero = 0;
   struct vfs_scratch *scratch;
@@ -811,6 +1663,50 @@ static __always_inline void emit_dentry_metadata_write(struct dentry *dentry)
   s_dev = BPF_CORE_READ(inode, i_sb, s_dev);
   if (!s_dev_matches(cfg, s_dev))
     return;
+
+  mode = BPF_CORE_READ(inode, i_mode);
+  if (CRAB_S_ISDIR(mode)) {
+    /* Explicit directory metadata updates (chmod/chown/utimensat/touch/xattr/ACL)
+     * affect directory stat/traversal checks across the subtree and conservatively
+     * downgrade rw_sets_exact without adding synthetic directory write keys. */
+    if (!downgrade_on_dir)
+      return;
+    scratch = bpf_map_lookup_elem(&vfs_scratch_heap, &zero);
+    if (!scratch) {
+      record_uncertain(cfg->exec_id);
+      return;
+    }
+    if (!dentry_to_path(cfg, s_dev, dentry, scratch, scratch->pending.path, &ev_flags)) {
+      record_uncertain(cfg->exec_id);
+      return;
+    }
+    if ((cfg->cfg_flags & VFS_CFG_SKIP_TMP) != 0 &&
+        (ev_flags & VFS_FL_WORKSPACE_REL) == 0 &&
+        path_is_tmp_prefix(scratch->pending.path)) {
+      return;
+    }
+    record_uncertain(cfg->exec_id);
+    return;
+  }
+
+  /* Unhashed dentry (e.g. open(a) -> unlink(a) -> fchmod/fchown/futimens(fd)):
+   * emit VFS_EV_INODE_WRITE rather than VFS_EV_PATH_WRITE so the deleted name
+   * is never rebound; surviving unseen hardlinks (nlink > 0, paths < nlink)
+   * then properly downgrade rw_sets_exact while orphaned nlink==0 stays exact. */
+  if (BPF_CORE_READ(dentry, d_hash.pprev) == NULL) {
+    ino = (__u64)BPF_CORE_READ(inode, i_ino);
+    if (!dedup_is_set(cfg->exec_id, s_dev, ino, VFS_DEDUP_TMP_SKIP)) {
+      emit_inode_event(
+        cfg->exec_id,
+        VFS_EV_INODE_WRITE,
+        VFS_FL_WRITE,
+        s_dev,
+        ino,
+        (__u32)BPF_CORE_READ(inode, __i_nlink)
+      );
+    }
+    return;
+  }
 
   scratch = bpf_map_lookup_elem(&vfs_scratch_heap, &zero);
   if (!scratch) {
@@ -838,34 +1734,42 @@ static __always_inline void emit_dentry_metadata_write(struct dentry *dentry)
   ev->hdr.ev_type = VFS_EV_PATH_WRITE;
   ev->hdr.ev_flags = ev_flags;
   ev->hdr.s_dev = s_dev;
-  ev->hdr.pad = 0;
+  ev->hdr.nlink = (__u32)BPF_CORE_READ(inode, __i_nlink);
   ev->hdr.ino = ino;
   __builtin_memcpy(ev->path, scratch->pending.path, VFS_PATH_LEN);
-  bpf_ringbuf_submit(ev, 0);
+  submit_vfs_event(cfg->exec_id, ev);
 }
 
-SEC("fexit/chmod_common")
-int BPF_PROG(on_chmod_common, const struct path *path, umode_t mode, int ret)
+/* Unified metadata-mutation hook covering chmod, chown, and utimensat/futimens
+ * (touch). Pure ATTR_SIZE calls are skipped here because vfs_truncate and
+ * do_truncate already capture them with VFS_FL_TRUNC_ZERO precision. */
+SEC("fexit/notify_change")
+int BPF_PROG(
+  on_notify_change,
+  void *idmap,
+  struct dentry *dentry,
+  struct iattr *attr,
+  void *delegated_inode,
+  int ret
+)
 {
-  struct dentry *dentry;
-  (void)mode;
-  if (ret != 0 || !path || !has_active_sessions())
+  unsigned int ia_valid;
+  bool dir_sensitive;
+  (void)idmap;
+  (void)delegated_inode;
+  if (ret != 0 || !dentry || !attr || !has_active_sessions())
     return 0;
-  dentry = BPF_CORE_READ(path, dentry);
-  emit_dentry_metadata_write(dentry);
-  return 0;
-}
-
-SEC("fexit/chown_common")
-int BPF_PROG(on_chown_common, const struct path *path, __u32 user, __u32 group, int ret)
-{
-  struct dentry *dentry;
-  (void)user;
-  (void)group;
-  if (ret != 0 || !path || !has_active_sessions())
+  ia_valid = BPF_CORE_READ(attr, ia_valid);
+  if ((ia_valid & CRAB_ATTR_SIZE) != 0)
     return 0;
-  dentry = BPF_CORE_READ(path, dentry);
-  emit_dentry_metadata_write(dentry);
+  if ((ia_valid & (CRAB_ATTR_MODE | CRAB_ATTR_UID | CRAB_ATTR_GID |
+                   CRAB_ATTR_MTIME | CRAB_ATTR_CTIME)) == 0)
+    return 0;
+  /* Any explicit notify_change on a directory (chmod, chown, or utimensat)
+   * conservatively downgrades rw_sets_exact so directory stat conflicts are
+   * never missed while keeping net_write_keys aligned with zfs diff parity. */
+  dir_sensitive = true;
+  emit_dentry_metadata_write(dentry, dir_sensitive);
   return 0;
 }
 
@@ -888,7 +1792,7 @@ int BPF_PROG(
   (void)flags;
   if (ret != 0 || !dentry || !has_active_sessions())
     return 0;
-  emit_dentry_metadata_write(dentry);
+  emit_dentry_metadata_write(dentry, true);
   return 0;
 }
 
@@ -899,7 +1803,38 @@ int BPF_PROG(on_vfs_removexattr, void *idmap, struct dentry *dentry, const char 
   (void)name;
   if (ret != 0 || !dentry || !has_active_sessions())
     return 0;
-  emit_dentry_metadata_write(dentry);
+  emit_dentry_metadata_write(dentry, true);
+  return 0;
+}
+
+/* Linux 6.8 dispatches POSIX ACL mutations directly to vfs_set_acl / vfs_remove_acl. */
+SEC("fexit/vfs_set_acl")
+int BPF_PROG(
+  on_vfs_set_acl,
+  void *idmap,
+  struct dentry *dentry,
+  const char *acl_name,
+  void *kacl,
+  int ret
+)
+{
+  (void)idmap;
+  (void)acl_name;
+  (void)kacl;
+  if (ret != 0 || !dentry || !has_active_sessions())
+    return 0;
+  emit_dentry_metadata_write(dentry, true);
+  return 0;
+}
+
+SEC("fexit/vfs_remove_acl")
+int BPF_PROG(on_vfs_remove_acl, void *idmap, struct dentry *dentry, const char *acl_name, int ret)
+{
+  (void)idmap;
+  (void)acl_name;
+  if (ret != 0 || !dentry || !has_active_sessions())
+    return 0;
+  emit_dentry_metadata_write(dentry, true);
   return 0;
 }
 
@@ -939,7 +1874,7 @@ static __always_inline void stash_single_ns_op(
   scratch->pending.exec_id = cfg->exec_id;
   scratch->pending.ev_type = ev_type;
   scratch->pending.s_dev = s_dev;
-  scratch->pending.pad = 0;
+  scratch->pending.nlink = target_inode ? (__u32)BPF_CORE_READ(target_inode, __i_nlink) : 0;
   scratch->pending.ino = target_inode ? (__u64)BPF_CORE_READ(target_inode, i_ino) : 0;
   scratch->pending.ino2 = 0;
   scratch->pending.path2[0] = '\0';
@@ -947,11 +1882,24 @@ static __always_inline void stash_single_ns_op(
     record_uncertain(cfg->exec_id);
     return;
   }
-  scratch->pending.ev_flags = flags;
-  if ((cfg->cfg_flags & VFS_CFG_SKIP_TMP) != 0 &&
-      (flags & VFS_FL_WORKSPACE_REL) == 0 &&
-      path_is_tmp_prefix(scratch->pending.path))
-    return;
+  /* Never skip symlink creations/unlinks or multiply-linked unlinks under /tmp
+   * so userspace always observes /tmp symlink TOCTOU and surviving hardlink
+   * alias nlink/ctime mutations. */
+  {
+    __u16 target_mode = target_inode != NULL ? BPF_CORE_READ(target_inode, i_mode) : 0;
+    bool is_symlink_op = (ev_type == VFS_EV_SYMLINK) ||
+                         (target_inode != NULL && CRAB_S_ISLNK(target_mode));
+    bool is_multi_unlink = (ev_type == VFS_EV_UNLINK && target_inode != NULL &&
+                            !CRAB_S_ISDIR(target_mode) && scratch->pending.nlink > 1);
+    if (is_symlink_op)
+      flags |= VFS_FL_IS_SYMLINK;
+    scratch->pending.ev_flags = flags;
+    if (!is_symlink_op && !is_multi_unlink &&
+        (cfg->cfg_flags & VFS_CFG_SKIP_TMP) != 0 &&
+        (flags & VFS_FL_WORKSPACE_REL) == 0 &&
+        path_is_tmp_prefix(scratch->pending.path))
+      return;
+  }
 
   pid_tgid = bpf_get_current_pid_tgid();
   if (bpf_map_update_elem(&vfs_pending_ns, &pid_tgid, &scratch->pending, BPF_ANY) != 0)
@@ -975,6 +1923,23 @@ static __always_inline void finish_single_ns_op(int ret, __u16 expected_type, st
   }
 
   if (ret != 0) {
+    /* Failed mkdir/symlink returning -EEXIST (-17) observed that the target path
+     * already exists; record it as a metadata read. */
+    if (ret == -17 && (expected_type == VFS_EV_MKDIR || expected_type == VFS_EV_SYMLINK)) {
+      ev = bpf_ringbuf_reserve(&vfs_events, sizeof(*ev), 0);
+      if (!ev) {
+        record_drop(pending->exec_id);
+      } else {
+        ev->hdr.exec_id = pending->exec_id;
+        ev->hdr.ev_type = VFS_EV_META_READ;
+        ev->hdr.ev_flags = VFS_FL_READ | (pending->ev_flags & VFS_FL_WORKSPACE_REL);
+        ev->hdr.s_dev = pending->s_dev;
+        ev->hdr.nlink = 0;
+        ev->hdr.ino = pending->ino;
+        __builtin_memcpy(ev->path, pending->path, VFS_PATH_LEN);
+        submit_vfs_event(pending->exec_id, ev);
+      }
+    }
     bpf_map_delete_elem(&vfs_pending_ns, &pid_tgid);
     return;
   }
@@ -1000,10 +1965,10 @@ static __always_inline void finish_single_ns_op(int ret, __u16 expected_type, st
   ev->hdr.ev_type = pending->ev_type;
   ev->hdr.ev_flags = pending->ev_flags;
   ev->hdr.s_dev = pending->s_dev;
-  ev->hdr.pad = 0;
+  ev->hdr.nlink = pending->nlink;
   ev->hdr.ino = ino;
   __builtin_memcpy(ev->path, pending->path, VFS_PATH_LEN);
-  bpf_ringbuf_submit(ev, 0);
+  submit_vfs_event(pending->exec_id, ev);
   bpf_map_delete_elem(&vfs_pending_ns, &pid_tgid);
 }
 
@@ -1143,21 +2108,33 @@ int BPF_PROG(on_vfs_rename_enter, struct renamedata *rd)
   ev_flags = VFS_FL_WRITE | (new_inode != NULL ? VFS_FL_DST_EXISTED : 0);
   if ((rd_flags & CRAB_RENAME_EXCHANGE) != 0)
     ev_flags |= VFS_FL_RENAME_EXCHANGE;
+  bool involves_symlink = false;
+  bool old_is_dir = false;
+  bool new_is_dir = false;
   if (old_inode) {
     __u16 old_mode = BPF_CORE_READ(old_inode, i_mode);
-    if (CRAB_S_ISDIR(old_mode))
+    if (CRAB_S_ISDIR(old_mode)) {
       ev_flags |= VFS_FL_IS_DIR;
+      old_is_dir = true;
+    }
+    if (CRAB_S_ISLNK(old_mode))
+      involves_symlink = true;
   }
   if (new_inode) {
     __u16 new_mode = BPF_CORE_READ(new_inode, i_mode);
-    if (CRAB_S_ISDIR(new_mode))
+    if (CRAB_S_ISDIR(new_mode)) {
       ev_flags |= VFS_FL_IS_DIR;
+      new_is_dir = true;
+    }
+    if (CRAB_S_ISLNK(new_mode))
+      involves_symlink = true;
   }
 
   scratch->pending.exec_id = cfg->exec_id;
   scratch->pending.ev_type = VFS_EV_RENAME;
   scratch->pending.s_dev = s_dev;
-  scratch->pending.pad = 0;
+  /* Directories cannot be hardlinked and always have __i_nlink >= 2. */
+  scratch->pending.nlink = (new_inode && !new_is_dir) ? (__u32)BPF_CORE_READ(new_inode, __i_nlink) : 0;
   scratch->pending.ino = old_inode ? (__u64)BPF_CORE_READ(old_inode, i_ino) : 0;
   scratch->pending.ino2 = new_inode ? (__u64)BPF_CORE_READ(new_inode, i_ino) : 0;
   if (!dentry_to_path(cfg, s_dev, old_dentry, scratch, scratch->pending.path, &ev_flags) ||
@@ -1165,11 +2142,18 @@ int BPF_PROG(on_vfs_rename_enter, struct renamedata *rd)
     record_uncertain(cfg->exec_id);
     return 0;
   }
-  if ((cfg->cfg_flags & VFS_CFG_SKIP_TMP) != 0 &&
-      (ev_flags & VFS_FL_WORKSPACE_REL) == 0 &&
-      path_is_tmp_prefix(scratch->pending.path) &&
-      path_is_tmp_prefix(scratch->pending.path2)) {
-    return 0;
+  if (involves_symlink)
+    ev_flags |= VFS_FL_IS_SYMLINK;
+  {
+    __u32 old_nlink = (old_inode && !old_is_dir) ? (__u32)BPF_CORE_READ(old_inode, __i_nlink) : 0;
+    bool involves_hardlink = (scratch->pending.nlink > 1) || (old_nlink > 1);
+    if (!involves_symlink && !involves_hardlink &&
+        (cfg->cfg_flags & VFS_CFG_SKIP_TMP) != 0 &&
+        (ev_flags & VFS_FL_WORKSPACE_REL) == 0 &&
+        path_is_tmp_prefix(scratch->pending.path) &&
+        path_is_tmp_prefix(scratch->pending.path2)) {
+      return 0;
+    }
   }
   scratch->pending.ev_flags = ev_flags;
 
@@ -1227,12 +2211,12 @@ int BPF_PROG(on_vfs_rename_exit, struct renamedata *rd, int ret)
   ev->hdr.ev_type = VFS_EV_RENAME;
   ev->hdr.ev_flags = pending->ev_flags;
   ev->hdr.s_dev = pending->s_dev;
-  ev->hdr.pad = 0;
+  ev->hdr.nlink = pending->nlink;
   ev->hdr.ino = pending->ino;
   ev->ino2 = pending->ino2;
   __builtin_memcpy(ev->path, pending->path, VFS_PATH_LEN);
   __builtin_memcpy(ev->path2, pending->path2, VFS_PATH_LEN);
-  bpf_ringbuf_submit(ev, 0);
+  submit_vfs_event(pending->exec_id, ev);
   bpf_map_delete_elem(&vfs_pending_ns, &pid_tgid);
   return 0;
 }
@@ -1278,7 +2262,7 @@ int BPF_PROG(
   scratch->pending.exec_id = cfg->exec_id;
   scratch->pending.ev_type = VFS_EV_LINK;
   scratch->pending.s_dev = s_dev;
-  scratch->pending.pad = 0;
+  scratch->pending.nlink = old_inode ? (__u32)BPF_CORE_READ(old_inode, __i_nlink) : 0;
   scratch->pending.ino = old_inode ? (__u64)BPF_CORE_READ(old_inode, i_ino) : 0;
   scratch->pending.ino2 = 0;
   if (!dentry_to_path(cfg, s_dev, old_dentry, scratch, scratch->pending.path, &ev_flags) ||
@@ -1286,7 +2270,8 @@ int BPF_PROG(
     record_uncertain(cfg->exec_id);
     return 0;
   }
-  if ((cfg->cfg_flags & VFS_CFG_SKIP_TMP) != 0 &&
+  if (scratch->pending.nlink <= 1 &&
+      (cfg->cfg_flags & VFS_CFG_SKIP_TMP) != 0 &&
       (ev_flags & VFS_FL_WORKSPACE_REL) == 0 &&
       path_is_tmp_prefix(scratch->pending.path) &&
       path_is_tmp_prefix(scratch->pending.path2)) {
@@ -1329,6 +2314,21 @@ int BPF_PROG(
     return 0;
 
   if (pending->ev_type != VFS_EV_LINK || ret != 0) {
+    if (pending->ev_type == VFS_EV_LINK && ret == -17) {
+      struct vfs_rw_path_event *mev = bpf_ringbuf_reserve(&vfs_events, sizeof(*mev), 0);
+      if (!mev) {
+        record_drop(pending->exec_id);
+      } else {
+        mev->hdr.exec_id = pending->exec_id;
+        mev->hdr.ev_type = VFS_EV_META_READ;
+        mev->hdr.ev_flags = VFS_FL_READ | (pending->ev_flags & VFS_FL_WORKSPACE_REL);
+        mev->hdr.s_dev = pending->s_dev;
+        mev->hdr.nlink = 0;
+        mev->hdr.ino = 0;
+        __builtin_memcpy(mev->path, pending->path2, VFS_PATH_LEN);
+        submit_vfs_event(pending->exec_id, mev);
+      }
+    }
     bpf_map_delete_elem(&vfs_pending_ns, &pid_tgid);
     return 0;
   }
@@ -1356,12 +2356,12 @@ int BPF_PROG(
   ev->hdr.ev_type = VFS_EV_LINK;
   ev->hdr.ev_flags = pending->ev_flags;
   ev->hdr.s_dev = pending->s_dev;
-  ev->hdr.pad = 0;
+  ev->hdr.nlink = pending->nlink;
   ev->hdr.ino = pending->ino;
   ev->ino2 = 0;
   __builtin_memcpy(ev->path, pending->path, VFS_PATH_LEN);
   __builtin_memcpy(ev->path2, pending->path2, VFS_PATH_LEN);
-  bpf_ringbuf_submit(ev, 0);
+  submit_vfs_event(pending->exec_id, ev);
   bpf_map_delete_elem(&vfs_pending_ns, &pid_tgid);
   return 0;
 }

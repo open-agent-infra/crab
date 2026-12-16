@@ -822,13 +822,15 @@ class _Routes:
         track_write_keys = bool(body.get("track_write_keys", False))
         track_rw_sets = bool(body.get("track_rw_sets", False))
         verify_writes_with_zfs = bool(body.get("verify_writes_with_zfs", False))
+        include_tmp_writes = bool(body.get("include_tmp_writes", False))
         force_rw_backend = str(body.get("force_rw_backend") or "auto").strip().lower()
         if force_rw_backend not in {"auto", "btf_vfs", "tracepoint_fallback"}:
             raise _BadRequest(
                 "force_rw_backend must be 'auto', 'btf_vfs', or 'tracepoint_fallback'"
             )
-        workspace_dir = str(body.get("workspace_dir") or cwd or "/work")
-        from ..runtime.rw_sets import parse_max_rw_keys
+        from ..runtime.rw_sets import normalize_workspace_root, parse_max_rw_keys
+
+        workspace_dir = normalize_workspace_root(body.get("workspace_dir") or cwd or "/work")
 
         try:
             max_write_keys = parse_max_rw_keys(body.get("max_write_keys", 1024))
@@ -861,6 +863,7 @@ class _Routes:
                     max_rw_keys=max_rw_keys,
                     verify_writes_with_zfs=verify_writes_with_zfs,
                     force_rw_backend=force_rw_backend,
+                    include_tmp_writes=include_tmp_writes,
                 )
             else:
                 if track_write_keys and hasattr(eng.runtime, "begin_exec_write_tracking"):
@@ -884,12 +887,17 @@ class _Routes:
                     raise
                 if track_write_keys:
                     if hasattr(eng.runtime, "finish_exec_write_tracking"):
+                        finish_kwargs: dict[str, Any] = {
+                            "workspace_dir": workspace_dir,
+                            "max_keys": max_write_keys,
+                            "collect_diff": True,
+                        }
+                        if include_tmp_writes:
+                            finish_kwargs["include_tmp_writes"] = True
                         write_keys, write_keys_truncated = eng.runtime.finish_exec_write_tracking(
                             sid,
                             snap_id,
-                            workspace_dir=workspace_dir,
-                            max_keys=max_write_keys,
-                            collect_diff=True,
+                            **finish_kwargs,
                         )
                         snap_id = None
                     else:
@@ -910,6 +918,7 @@ class _Routes:
             payload["net_read_keys"] = list(result.net_read_keys or ())
             payload["net_write_keys"] = list(result.net_write_keys or ())
             payload["dir_scan_keys"] = list(result.dir_scan_keys or ())
+            payload["neg_read_keys"] = list(result.neg_read_keys or ())
             payload["rw_sets_truncated"] = bool(result.rw_sets_truncated)
             payload["rw_sets_backend"] = result.rw_sets_backend or "unavailable"
             payload["rw_sets_exact"] = bool(result.rw_sets_exact)
@@ -1911,16 +1920,17 @@ class _Routes:
         capture_output = bool(exec_spec.get("capture_output", True))
         track_rw_sets = bool(exec_spec.get("track_rw_sets", False))
         verify_writes_with_zfs = bool(exec_spec.get("verify_writes_with_zfs", False))
+        include_tmp_writes = bool(exec_spec.get("include_tmp_writes", False))
         force_rw_backend = str(exec_spec.get("force_rw_backend") or "auto").strip().lower()
         if force_rw_backend not in {"auto", "btf_vfs", "tracepoint_fallback"}:
             raise _BadRequest(
                 "force_rw_backend must be 'auto', 'btf_vfs', or 'tracepoint_fallback'"
             )
-        workspace_dir = str(exec_spec.get("workspace_dir") or cwd or "/work")
+        from ..runtime.rw_sets import normalize_workspace_root, parse_max_rw_keys
+
+        workspace_dir = normalize_workspace_root(exec_spec.get("workspace_dir") or cwd or "/work")
         max_rw_keys: int | None = 1024
         if track_rw_sets:
-            from ..runtime.rw_sets import parse_max_rw_keys
-
             try:
                 max_rw_keys = parse_max_rw_keys(exec_spec.get("max_rw_keys", 1024))
             except ValueError as exc:
@@ -1947,6 +1957,7 @@ class _Routes:
                     max_rw_keys=max_rw_keys,
                     verify_writes_with_zfs=verify_writes_with_zfs,
                     force_rw_backend=force_rw_backend,
+                    include_tmp_writes=include_tmp_writes,
                 )
             exec_result = eng.runtime.exec(
                 sid,
@@ -1962,6 +1973,7 @@ class _Routes:
                 exec_payload["net_read_keys"] = list(exec_result.net_read_keys or ())
                 exec_payload["net_write_keys"] = list(exec_result.net_write_keys or ())
                 exec_payload["dir_scan_keys"] = list(exec_result.dir_scan_keys or ())
+                exec_payload["neg_read_keys"] = list(exec_result.neg_read_keys or ())
                 exec_payload["rw_sets_truncated"] = bool(exec_result.rw_sets_truncated)
                 exec_payload["rw_sets_backend"] = exec_result.rw_sets_backend or "unavailable"
                 exec_payload["rw_sets_exact"] = bool(exec_result.rw_sets_exact)

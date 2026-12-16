@@ -708,6 +708,7 @@ class RuntimeProxy(Runtime):
         max_rw_keys: int | str | None = None,
         verify_writes_with_zfs: bool = False,
         force_rw_backend: str = "auto",
+        include_tmp_writes: bool = False,
     ) -> SandboxExecResult:
         payload: dict[str, Any] = {
             "argv": list(argv),
@@ -723,11 +724,15 @@ class RuntimeProxy(Runtime):
             payload["timeout_s"] = float(timeout_s)
         if track_write_keys:
             payload["track_write_keys"] = True
+            if include_tmp_writes:
+                payload["include_tmp_writes"] = True
         if track_rw_sets:
             payload["track_rw_sets"] = True
             payload["max_rw_keys"] = "unlimited" if max_rw_keys is None else max_rw_keys
             if verify_writes_with_zfs:
                 payload["verify_writes_with_zfs"] = True
+            if include_tmp_writes:
+                payload["include_tmp_writes"] = True
             if force_rw_backend and force_rw_backend != "auto":
                 payload["force_rw_backend"] = force_rw_backend
         elif max_rw_keys is not None:
@@ -754,6 +759,9 @@ class RuntimeProxy(Runtime):
                 raise
             raise mapped from exc
         raw = response["result"]
+        raw_exact = bool(raw.get("rw_sets_exact", False))
+        if track_rw_sets and "neg_read_keys" not in raw:
+            raw_exact = False
         return SandboxExecResult(
             args=tuple(raw.get("args") or []),
             returncode=int(raw["returncode"]),
@@ -764,9 +772,10 @@ class RuntimeProxy(Runtime):
             net_read_keys=None if "net_read_keys" not in raw else tuple(raw.get("net_read_keys") or ()),
             net_write_keys=None if "net_write_keys" not in raw else tuple(raw.get("net_write_keys") or ()),
             dir_scan_keys=None if "dir_scan_keys" not in raw else tuple(raw.get("dir_scan_keys") or ()),
+            neg_read_keys=None if "neg_read_keys" not in raw else tuple(raw.get("neg_read_keys") or ()),
             rw_sets_truncated=bool(raw.get("rw_sets_truncated", False)),
             rw_sets_backend=raw.get("rw_sets_backend"),
-            rw_sets_exact=bool(raw.get("rw_sets_exact", False)),
+            rw_sets_exact=raw_exact,
             ringbuf_drops=int(raw.get("ringbuf_drops", 0) or 0),
             rw_sets_metrics=raw.get("rw_sets_metrics"),
             zfs_verified_write_keys=(
@@ -863,6 +872,7 @@ class RuntimeProxy(Runtime):
         max_rw_keys: int | str | None = None,
         verify_writes_with_zfs: bool = False,
         force_rw_backend: str = "auto",
+        include_tmp_writes: bool = False,
     ) -> dict[str, Any]:
         """Single-round-trip batch action: exec + observe + checkpoint + changeset.
 
@@ -888,6 +898,8 @@ class RuntimeProxy(Runtime):
                 exec_spec["workspace_dir"] = workspace_dir
             if verify_writes_with_zfs:
                 exec_spec["verify_writes_with_zfs"] = True
+            if include_tmp_writes:
+                exec_spec["include_tmp_writes"] = True
             if force_rw_backend and force_rw_backend != "auto":
                 exec_spec["force_rw_backend"] = force_rw_backend
 

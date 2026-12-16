@@ -248,6 +248,8 @@ class LibbpfFilesystemMonitor:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
             bufsize=1,
         )
         assert self._process.stdout is not None
@@ -405,13 +407,14 @@ class LibbpfFilesystemMonitor:
         if self._cached_capabilities is not None:
             return dict(self._cached_capabilities)
         if self._process is None or self._process.stdin is None:
-            return {"btf_vfs_available": False, "helper_running": False}
+            return {"btf_vfs_available": False, "helper_running": False, "rw_schema_version": 0}
         reply = self._request_control({"op": "capabilities"}, timeout_s=timeout_s)
         if not reply:
-            return {"btf_vfs_available": False, "helper_running": True}
+            return {"btf_vfs_available": False, "helper_running": True, "rw_schema_version": 0}
         result: dict[str, object] = {
             "btf_vfs_available": bool(reply.get("btf_vfs_available", False)),
             "helper_running": True,
+            "rw_schema_version": int(reply.get("rw_schema_version", 1) or 1),
         }
         self._cached_capabilities = dict(result)
         return result
@@ -443,6 +446,7 @@ class LibbpfFilesystemMonitor:
         workspace_dir: str = "/work",
         max_keys: int = 0,
         backend: str = "auto",
+        include_tmp_writes: bool = False,
         exec_id: int | None = None,
         timeout_s: float = 5.0,
     ) -> dict[str, object]:
@@ -466,6 +470,7 @@ class LibbpfFilesystemMonitor:
                 "workspace_dir": workspace_dir,
                 "max_keys": int(max_keys) if max_keys and int(max_keys) > 0 else 0,
                 "backend": backend,
+                "include_tmp_writes": 1 if include_tmp_writes else 0,
             },
             timeout_s=timeout_s,
         )
@@ -518,6 +523,7 @@ class LibbpfFilesystemMonitor:
                 "reads": [],
                 "writes": [],
                 "dirs": [],
+                "neg_reads": [],
             }
         return {
             "ok": True,
@@ -529,6 +535,8 @@ class LibbpfFilesystemMonitor:
             "reads": list(reply.get("reads") or []),
             "writes": list(reply.get("writes") or []),
             "dirs": list(reply.get("dirs") or []),
+            "neg_reads": list(reply.get("neg_reads") or []),
+            "has_neg_reads": "neg_reads" in reply,
         }
 
     def sync(self, sandbox_id: str, timeout_s: float = 2.0) -> bool:

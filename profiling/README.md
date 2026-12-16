@@ -44,5 +44,6 @@ If `--baseline-repo` is omitted, `crab_before_pr_*` modes default to the current
 
 - [Per-Command VFS RW-Sets OCC & Step-Memoization Consumer Contract](../docs/exec-rw-sets-occ-contract.md)
 - [2026-12-16: eBPF VFS Per-Command ReadSet/WriteSet/DirScanSet Overhead Analysis](reports/2026-12-16-ebpf-vfs-rw-sets-overhead.md)
+- [2026-12-16: Interactive HTML Overhead & Concurrency Report (offline standalone browser dashboard)](reports/2026-12-16-ebpf-vfs-rw-sets-overhead.html)
 - Raw JSON telemetry (serial): [`results/ebpf_vfs_rw_sets_crab_vm_6.8.json`](results/ebpf_vfs_rw_sets_crab_vm_6.8.json)
 - Raw JSON telemetry (16/32/64 concurrency): [`results/ebpf_vfs_concurrent_16_32_64_crab_vm_6.8.json`](results/ebpf_vfs_concurrent_16_32_64_crab_vm_6.8.json)

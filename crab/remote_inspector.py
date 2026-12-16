@@ -61,6 +61,7 @@ class HostInspectorServiceClient:
         workspace_dir: str = "/work",
         max_keys: int = 0,
         backend: str = "auto",
+        include_tmp_writes: bool = False,
     ) -> dict[str, object]:
         if self.local_daemon is not None and hasattr(self.local_daemon, "begin_exec_rw"):
             return dict(
@@ -75,6 +76,7 @@ class HostInspectorServiceClient:
                     workspace_dir=workspace_dir,
                     max_keys=int(max_keys) if max_keys and int(max_keys) > 0 else 0,
                     backend=backend,
+                    include_tmp_writes=bool(include_tmp_writes),
                 )
             )
         return self._post(
@@ -90,6 +92,7 @@ class HostInspectorServiceClient:
                 "workspace_dir": workspace_dir,
                 "max_keys": int(max_keys) if max_keys and int(max_keys) > 0 else 0,
                 "backend": backend,
+                "include_tmp_writes": bool(include_tmp_writes),
             },
         )
 

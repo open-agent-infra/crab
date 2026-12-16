@@ -127,9 +127,24 @@ def _find_zfs_snapshot_automounts(
 
 
 def _decode_zfs_diff_path(raw: str) -> str:
-    r"""zfs diff escapes non-printable path bytes as 4-digit octal
-    (space => ``\0040``)."""
-    return _ZFS_OCTAL_ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 8)), raw)
+    r"""zfs diff escapes non-printable and non-ASCII path bytes as 4-digit octal
+    (space => ``\0040``, UTF-8 byte 0xC3 => ``\0303``). Decode octal escapes at
+    the byte level so valid multibyte UTF-8 round-trips cleanly and invalid raw
+    bytes surface as lone surrogates via ``surrogateescape``."""
+    out = bytearray()
+    pos = 0
+    for match in _ZFS_OCTAL_ESCAPE_RE.finditer(raw):
+        if match.start() > pos:
+            out.extend(raw[pos : match.start()].encode("utf-8", errors="surrogateescape"))
+        val = int(match.group(1), 8)
+        if 0 <= val <= 0xFF:
+            out.append(val)
+        else:
+            out.extend(match.group(0).encode("utf-8", errors="surrogateescape"))
+        pos = match.end()
+    if pos < len(raw):
+        out.extend(raw[pos:].encode("utf-8", errors="surrogateescape"))
+    return out.decode("utf-8", errors="surrogateescape")
 
 
 def _container_path(raw: str, mountpoint: str) -> str | None:
@@ -214,9 +229,14 @@ _EPHEMERAL_EXEC_EXACT: frozenset[str] = frozenset(
 )
 
 
-def _is_ephemeral_exec_path(container_path: str) -> bool:
+def _is_ephemeral_exec_path(container_path: str, *, include_tmp_writes: bool = False) -> bool:
     if not container_path or container_path == "/" or container_path in _EPHEMERAL_EXEC_EXACT:
         return True
+    if include_tmp_writes:
+        if container_path in ("/tmp", "/var/tmp"):
+            return True
+        if container_path.startswith("/tmp/") or container_path.startswith("/var/tmp/"):
+            return False
     for root in _EPHEMERAL_EXEC_ROOTS:
         if container_path == root or container_path.startswith(root + "/"):
             return True
@@ -232,10 +252,22 @@ def _is_ephemeral_exec_path(container_path: str) -> bool:
     return False
 
 
-def _normalize_exec_write_key(container_path: str, workspace_dir: str) -> str | None:
-    if _is_ephemeral_exec_path(container_path):
-        return None
+def _normalize_exec_write_key(
+    container_path: str,
+    workspace_dir: str,
+    *,
+    include_tmp_writes: bool = False,
+) -> str | None:
     ws = ("/" + workspace_dir.strip("/")) if workspace_dir.strip("/") else "/"
+    if ws != "/" and (
+        ws == "/tmp" or ws.startswith("/tmp/") or ws == "/var/tmp" or ws.startswith("/var/tmp/")
+    ):
+        if container_path == ws:
+            return None
+        if container_path.startswith(ws + "/"):
+            return container_path[len(ws) + 1 :]
+    if _is_ephemeral_exec_path(container_path, include_tmp_writes=include_tmp_writes):
+        return None
     if ws != "/":
         if container_path == ws:
             return None
@@ -250,6 +282,7 @@ def parse_exec_zfs_write_keys(
     mountpoint: str,
     workspace_dir: str = "/work",
     max_keys: int | None = 1024,
+    include_tmp_writes: bool = False,
 ) -> tuple[list[str], bool]:
     """Extract normalized, sorted per-command write keys from ``zfs diff -FH``.
 
@@ -257,6 +290,8 @@ def parse_exec_zfs_write_keys(
     (``/tmp``, ``__pycache__``, shell history), and normalizes paths inside
     ``workspace_dir`` to workspace-relative keys while retaining leading ``/``
     for mutations outside ``workspace_dir`` (such as ``/data/...`` or ``/etc/...``).
+    When ``include_tmp_writes=True``, surviving writes under ``/tmp`` and
+    ``/var/tmp`` are retained as leading-``/`` external write barriers.
     """
     if max_keys is not None and max_keys <= 0:
         return ([], True)
@@ -284,10 +319,12 @@ def parse_exec_zfs_write_keys(
             if p_second is not None:
                 candidates.append(p_second)
         for cand in candidates:
-            norm = _normalize_exec_write_key(cand, workspace_dir)
+            norm = _normalize_exec_write_key(
+                cand, workspace_dir, include_tmp_writes=include_tmp_writes
+            )
             if norm is None:
                 continue
-            if any(ord(ch) < 32 or ord(ch) == 127 for ch in norm):
+            if any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in norm):
                 return ([], True)
             keys.add(norm)
             if max_keys is not None and len(keys) > max_keys:
@@ -1277,6 +1314,7 @@ class ZfsProvider(FilesystemProvider):
         workspace_dir: str = "/work",
         max_keys: int | None = 1024,
         collect_diff: bool = True,
+        include_tmp_writes: bool = False,
     ) -> tuple[list[str], bool]:
         if snapshot_id is None:
             return ([], True)
@@ -1304,6 +1342,7 @@ class ZfsProvider(FilesystemProvider):
                 mountpoint=mountpoint,
                 workspace_dir=workspace_dir,
                 max_keys=max_keys,
+                include_tmp_writes=include_tmp_writes,
             )
         except Exception:
             logger.debug(

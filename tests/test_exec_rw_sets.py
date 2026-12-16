@@ -17,8 +17,11 @@ from crab.models import SandboxExecResult
 from crab.runtime.rw_sets import (
     kernel_mkdev,
     normalize_exec_dir_scan_key,
+    normalize_exec_neg_read_key,
     normalize_exec_read_key,
     normalize_exec_rw_sets,
+    normalize_exec_rw_sets_full,
+    normalize_workspace_root,
     parse_max_rw_keys,
 )
 
@@ -112,6 +115,114 @@ class ExecRwSetsNormalizationTests(unittest.TestCase):
             st_dev2 = os.makedev(8, 17)
             self.assertEqual(kernel_mkdev(st_dev2), (8 << 20) | 17)
 
+    def test_neg_read_keys_and_include_tmp_writes_policy(self) -> None:
+        reads, writes, dirs, neg_reads, truncated = normalize_exec_rw_sets_full(
+            raw_reads=["/work/a.py"],
+            raw_writes=["/work/out.txt", "/tmp/shared_cache.json", "/var/tmp/state.db", "/tmp"],
+            raw_dirs=["/work"],
+            raw_neg_reads=[
+                "/usr/local/bin/foo",
+                "/tmp/missing.tmp",
+                "/work/missing.cfg",
+                "/work/sub/header.h",
+                "/work",
+            ],
+            workspace_dir="/work",
+            max_keys=1024,
+            include_tmp_writes=False,
+        )
+        self.assertFalse(truncated)
+        self.assertEqual(reads, ["a.py"])
+        self.assertEqual(writes, ["out.txt"])
+        self.assertEqual(dirs, ["."])
+        self.assertEqual(neg_reads, ["missing.cfg", "sub/header.h"])
+        self.assertIsNone(normalize_exec_neg_read_key("/usr/bin/missing", "/work"))
+
+        _r2, writes_tmp, _d2, neg_tmp, trunc2 = normalize_exec_rw_sets_full(
+            raw_reads=[],
+            raw_writes=[
+                "/work/out.txt",
+                "/tmp/shared_cache.json",
+                "/tmp/__pycache__/shared_mod.pyc",
+                "/tmp/.agenux/cache.json",
+                "/var/tmp/state.db",
+                "/tmp",
+                "/var/tmp",
+            ],
+            raw_dirs=[],
+            raw_neg_reads=["/work/absent.txt"],
+            workspace_dir="/work",
+            max_keys=1024,
+            include_tmp_writes=True,
+        )
+        self.assertFalse(trunc2)
+        self.assertEqual(
+            writes_tmp,
+            [
+                "/tmp/.agenux/cache.json",
+                "/tmp/__pycache__/shared_mod.pyc",
+                "/tmp/shared_cache.json",
+                "/var/tmp/state.db",
+                "out.txt",
+            ],
+        )
+        self.assertEqual(neg_tmp, ["absent.txt"])
+
+        r_cap, w_cap, d_cap, n_cap, trunc_cap = normalize_exec_rw_sets_full(
+            [], [], [], [f"/work/m{i}.h" for i in range(4)], workspace_dir="/work", max_keys=2
+        )
+        self.assertTrue(trunc_cap)
+        self.assertEqual((r_cap, w_cap, d_cap, n_cap), ([], [], [], []))
+
+    def test_surrogates_and_workspace_root_canonicalization(self) -> None:
+        from crab.runtime.zfs_provider import parse_exec_zfs_write_keys
+
+        # Non-UTF-8 raw bytes decoded via surrogateescape must conservatively truncate.
+        r, w, d, n, trunc = normalize_exec_rw_sets_full(
+            raw_reads=["/work/bad_\udc80.txt"],
+            raw_writes=[],
+            raw_dirs=[],
+            workspace_dir="/work",
+        )
+        self.assertTrue(trunc)
+        self.assertEqual((r, w, d, n), ([], [], [], []))
+
+        # Real OpenZFS octal escapes: invalid raw UTF-8 byte \0200 must decode
+        # via surrogateescape and conservatively truncate, while valid multibyte
+        # UTF-8 octal escapes (\0303\0251 -> 'é') round-trip cleanly.
+        zw, ztrunc = parse_exec_zfs_write_keys(
+            "+\tF\t/mnt/rootfs/work/bad_\\0200.txt\n",
+            mountpoint="/mnt/rootfs",
+            workspace_dir="/work",
+        )
+        self.assertTrue(ztrunc)
+        self.assertEqual(zw, [])
+
+        zw_utf8, ztrunc_utf8 = parse_exec_zfs_write_keys(
+            "+\tF\t/mnt/rootfs/work/caf\\0303\\0251.txt\n",
+            mountpoint="/mnt/rootfs",
+            workspace_dir="/work",
+        )
+        self.assertFalse(ztrunc_utf8)
+        self.assertEqual(zw_utf8, ["café.txt"])
+
+        # Explicit /tmp/ws workspace must preserve workspace writes in ZFS diff too.
+        zw_tmpws, ztrunc_tmpws = parse_exec_zfs_write_keys(
+            "+\tF\t/mnt/rootfs/tmp/ws/out.txt\n+\tF\t/mnt/rootfs/tmp/other.txt\n",
+            mountpoint="/mnt/rootfs",
+            workspace_dir="/tmp/ws",
+            include_tmp_writes=False,
+        )
+        self.assertFalse(ztrunc_tmpws)
+        self.assertEqual(zw_tmpws, ["out.txt"])
+
+        self.assertEqual(normalize_workspace_root("/work/"), "/work")
+        self.assertEqual(normalize_workspace_root("/work/a/../b/"), "/work/b")
+        self.assertEqual(normalize_workspace_root("/work/dir "), "/work/dir ")
+        self.assertEqual(normalize_workspace_root("work/"), "/work")
+        self.assertEqual(normalize_workspace_root("//"), "/")
+        self.assertEqual(normalize_workspace_root(""), "/work")
+
 
 class DaemonExecRwSetsRouteTests(unittest.TestCase):
     def test_btf_vfs_skips_zfs_snapshots_and_surfaces_rw_sets(self) -> None:
@@ -141,6 +252,7 @@ class DaemonExecRwSetsRouteTests(unittest.TestCase):
                     net_read_keys=("pyproject.toml", "src/fix.py"),
                     net_write_keys=("src/fix.py",),
                     dir_scan_keys=(".", "src"),
+                    neg_read_keys=("optional.cfg",),
                     rw_sets_truncated=False,
                     rw_sets_backend="btf_vfs",
                     rw_sets_exact=True,
@@ -158,6 +270,7 @@ class DaemonExecRwSetsRouteTests(unittest.TestCase):
                 "track_write_keys": True,
                 "workspace_dir": "/app",
                 "max_rw_keys": "unlimited",
+                "include_tmp_writes": True,
             },
             sandbox_id="sbx-rw-1",
         )
@@ -167,11 +280,13 @@ class DaemonExecRwSetsRouteTests(unittest.TestCase):
         self.assertEqual(res["net_write_keys"], ["src/fix.py"])
         self.assertEqual(res["write_keys"], ["src/fix.py"])
         self.assertEqual(res["dir_scan_keys"], [".", "src"])
+        self.assertEqual(res["neg_read_keys"], ["optional.cfg"])
         self.assertEqual(res["rw_sets_backend"], "btf_vfs")
         self.assertTrue(res["rw_sets_exact"])
         self.assertFalse(res["rw_sets_truncated"])
         self.assertEqual(res["ringbuf_drops"], 0)
         self.assertIsNone(exec_calls[0]["max_rw_keys"])
+        self.assertTrue(exec_calls[0]["include_tmp_writes"])
 
     def test_ringbuf_drops_and_fallback_surface_honest_uncertainty(self) -> None:
         class _DropRuntime:
@@ -228,6 +343,38 @@ class DaemonExecRwSetsRouteTests(unittest.TestCase):
                 sandbox_id="sbx-bad",
             )
 
+    def test_legacy_track_write_keys_forwards_include_tmp_writes(self) -> None:
+        finish_calls: list[dict[str, object]] = []
+
+        class _LegacyRuntime:
+            name = "runc"
+
+            def begin_exec_write_tracking(self, _sid: SandboxId):
+                return "snap-legacy"
+
+            def finish_exec_write_tracking(self, _sid: SandboxId, _snap, **kw: object):
+                finish_calls.append(dict(kw))
+                return (["/tmp/shared.txt"], False)
+
+            def exec(self, _sid: SandboxId, argv: list[str], **_kw: object) -> SandboxExecResult:
+                return SandboxExecResult(args=tuple(argv), returncode=0, stdout="", stderr="")
+
+        fake_daemon = SimpleNamespace(require_engine=lambda: SimpleNamespace(runtime=_LegacyRuntime()))
+        routes = daemon_server._Routes(fake_daemon)
+        out = routes.exec_sandbox(
+            {
+                "argv": ["true"],
+                "track_write_keys": True,
+                "include_tmp_writes": True,
+                "workspace_dir": "/work/",
+            },
+            sandbox_id="sbx-legacy-tmp",
+        )
+        self.assertEqual(out["result"]["write_keys"], ["/tmp/shared.txt"])
+        self.assertEqual(len(finish_calls), 1)
+        self.assertTrue(finish_calls[0].get("include_tmp_writes"))
+        self.assertEqual(finish_calls[0].get("workspace_dir"), "/work")
+
 
 class RuncRuntimeRwCleanupUnitTests(unittest.TestCase):
     def test_timeout_always_ends_rw_session_without_leaking(self) -> None:
@@ -240,7 +387,7 @@ class RuncRuntimeRwCleanupUnitTests(unittest.TestCase):
 
         class _StubInspector:
             def capabilities(self):
-                return {"btf_vfs_available": True, "helper_running": True}
+                return {"btf_vfs_available": True, "helper_running": True, "rw_schema_version": 2}
 
             def begin_exec_rw(self, **_kw):
                 return {"ok": True, "exec_id": 77, "backend": "btf_vfs"}
@@ -255,6 +402,7 @@ class RuncRuntimeRwCleanupUnitTests(unittest.TestCase):
                     "reads": [],
                     "writes": [],
                     "dirs": [],
+                    "neg_reads": [],
                 }
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -347,6 +495,7 @@ class RuncRuntimeRwCleanupUnitTests(unittest.TestCase):
                             "net_read_keys": ["a.py"],
                             "net_write_keys": ["b.py"],
                             "dir_scan_keys": ["."],
+                            "neg_read_keys": ["missing.cfg"],
                             "rw_sets_truncated": False,
                             "rw_sets_backend": "btf_vfs",
                             "rw_sets_exact": True,
@@ -373,7 +522,7 @@ class RuncRuntimeRwCleanupUnitTests(unittest.TestCase):
 
         client = _FakeClient()
         proxy = RuntimeProxy(client, name="runc")  # type: ignore[arg-type]
-        proxy.exec(
+        proxy_res = proxy.exec(
             SandboxId("sbx-rem"),
             ["true"],
             track_rw_sets=True,
@@ -382,6 +531,18 @@ class RuncRuntimeRwCleanupUnitTests(unittest.TestCase):
         )
         self.assertEqual(sent[-1][0], "/sandboxes/sbx-rem/exec")
         self.assertEqual(sent[-1][1]["max_rw_keys"], "unlimited")
+        # Older daemon response omitting neg_read_keys must downgrade rw_sets_exact to False.
+        self.assertFalse(proxy_res.rw_sets_exact)
+
+        # Verify legacy track_write_keys=True forwards include_tmp_writes=True over RPC.
+        proxy.exec(
+            SandboxId("sbx-rem"),
+            ["true"],
+            track_write_keys=True,
+            include_tmp_writes=True,
+            workspace_dir="/work",
+        )
+        self.assertTrue(sent[-1][1].get("include_tmp_writes"))
 
         # Verify _SystemShim.checkpoint_requested works with manifest.metadata
         shim = _SystemShim(client)  # type: ignore[arg-type]
@@ -404,14 +565,17 @@ class RuncRuntimeRwCleanupUnitTests(unittest.TestCase):
             "true",
             track_rw_sets=True,
             max_rw_keys="unlimited",
+            include_tmp_writes=True,
             checkpoint=True,
         )
         self.assertEqual(sent[-1][0], "/sandboxes/sbx-rem/action")
         self.assertTrue(sent[-1][1]["exec"]["track_rw_sets"])
         self.assertEqual(sent[-1][1]["exec"]["max_rw_keys"], "unlimited")
+        self.assertTrue(sent[-1][1]["exec"]["include_tmp_writes"])
         self.assertEqual(action.net_read_keys, ["a.py"])
         self.assertEqual(action.net_write_keys, ["b.py"])
         self.assertEqual(action.dir_scan_keys, ["."])
+        self.assertEqual(action.neg_read_keys, ["missing.cfg"])
         self.assertIsNotNone(action.checkpoint)
 
 
@@ -915,6 +1079,545 @@ class RealKernelEbpfVfsRwSetsIntegrationTests(unittest.TestCase):
         )
         snap = self._engine.system.inspector.inspect(self._sbx.sandbox_id)
         self.assertTrue(snap.filesystem_changed)
+
+    def test_09_occ_soundness_stat_enoent_symlink_touch_copy_hardlink_and_tmp(self) -> None:
+        self._sbx.commands.run(
+            "printf 'stat_target\\n' > /work/stat_only.txt && "
+            "printf 'noexec\\n' > /work/noexec_script.sh && chmod 0644 /work/noexec_script.sh && "
+            "printf 'copy_source_payload_0123456789\\n' > /work/copy_src.bin && "
+            "printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' > /work/copy_dst.bin && "
+            "printf 'touch_target\\n' > /work/touch_me.txt && "
+            "printf 'hardlink_shared\\n' > /work/hl_orig.txt && ln -f /work/hl_orig.txt /work/hl_hidden.txt && "
+            "printf 'single_link\\n' > /work/hl_single.txt && "
+            "ln -sfn src/a.py /work/sym_a.py && "
+            "ln -sfn src/deep /work/sym_dir && "
+            "ln -sfn missing_leaf_target.txt /work/dangling_sym.txt",
+            check=True,
+        )
+
+        # 9a. Metadata-only reads: stat (without open), faccessat (even on -EACCES!), and readlink.
+        r_meta = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import os\n"
+            "st = os.stat('/work/stat_only.txt')\n"
+            "assert st.st_size > 0\n"
+            "assert os.access('/work/noexec_script.sh', os.X_OK) is False\n"
+            "assert os.readlink('/work/sym_a.py') == 'src/a.py'\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertTrue(r_meta.rw_sets_exact)
+        self.assertIn("stat_only.txt", r_meta.net_read_keys or [])
+        self.assertIn("noexec_script.sh", r_meta.net_read_keys or [])
+        self.assertIn("sym_a.py", r_meta.net_read_keys or [])
+        self.assertEqual(r_meta.net_write_keys, [])
+
+        # 9b. Workspace -ENOENT (neg_read_keys) + Net-Effect algebra:
+        #     - pure ENOENT via stat + open -> in neg_read_keys (and NO $PATH / /usr noise)
+        #     - ENOENT -> create -> in BOTH neg_read_keys AND net_write_keys
+        #     - create -> unlink -> ENOENT -> in NEITHER neg_read_keys NOR net_write_keys
+        r_neg = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import os\n"
+            "assert not os.path.exists('/work/missing_flag.cfg')\n"
+            "try:\n"
+            "  open('/work/missing_open.txt', 'r')\n"
+            "except FileNotFoundError:\n"
+            "  pass\n"
+            "if not os.path.exists('/work/lazy_init.txt'):\n"
+            "  open('/work/lazy_init.txt', 'w').write('init\\n')\n"
+            "open('/work/ephem_neg.txt', 'w').write('tmp\\n')\n"
+            "os.unlink('/work/ephem_neg.txt')\n"
+            "assert not os.path.exists('/work/ephem_neg.txt')\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            verify_writes_with_zfs=True,
+            check=True,
+        )
+        self.assertTrue(r_neg.rw_sets_exact)
+        self.assertTrue(r_neg.zfs_write_keys_match)
+        self.assertIn("missing_flag.cfg", r_neg.neg_read_keys or [])
+        self.assertIn("missing_open.txt", r_neg.neg_read_keys or [])
+        self.assertIn("lazy_init.txt", r_neg.neg_read_keys or [])
+        self.assertIn("lazy_init.txt", r_neg.net_write_keys or [])
+        self.assertNotIn("ephem_neg.txt", r_neg.neg_read_keys or [])
+        self.assertNotIn("ephem_neg.txt", r_neg.net_write_keys or [])
+        for k in r_neg.neg_read_keys or []:
+            self.assertFalse(k.startswith("/"), f"unexpected non-workspace neg_read_key: {k}")
+
+        # 9c. Symlink traversal (file & dir symlinks) + symlinked/dangling -ENOENT resolution.
+        r_sym = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import os\n"
+            "assert open('/work/sym_a.py').read() == 'alpha\\n'\n"
+            "assert 'needle' in open('/work/sym_dir/b.py').read()\n"
+            "assert not os.path.exists('/work/sym_dir/no_such_header.h')\n"
+            "assert not os.path.exists('/work/dangling_sym.txt')\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertTrue(r_sym.rw_sets_exact)
+        self.assertIn("sym_a.py", r_sym.net_read_keys or [])
+        self.assertIn("src/a.py", r_sym.net_read_keys or [])
+        self.assertIn("sym_dir", r_sym.net_read_keys or [])
+        self.assertIn("src/deep/b.py", r_sym.net_read_keys or [])
+        self.assertIn("dangling_sym.txt", r_sym.net_read_keys or [])
+        self.assertIn("src/deep/no_such_header.h", r_sym.neg_read_keys or [])
+        self.assertIn("missing_leaf_target.txt", r_sym.neg_read_keys or [])
+
+        # 9d. touch (utimensat) + zero-copy copy_file_range without O_TRUNC.
+        r_touch = self._sbx.commands.run(
+            "touch /work/touch_me.txt",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            verify_writes_with_zfs=True,
+            check=True,
+        )
+        self.assertTrue(r_touch.rw_sets_exact)
+        self.assertEqual(r_touch.net_write_keys, ["touch_me.txt"])
+        self.assertTrue(r_touch.zfs_write_keys_match)
+
+        r_cfr = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import os\n"
+            "src = os.open('/work/copy_src.bin', os.O_RDONLY)\n"
+            "dst = os.open('/work/copy_dst.bin', os.O_WRONLY)\n"
+            "n = os.copy_file_range(src, dst, 16)\n"
+            "assert n == 16\n"
+            "os.close(src)\n"
+            "os.close(dst)\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            verify_writes_with_zfs=True,
+            check=True,
+        )
+        self.assertTrue(r_cfr.rw_sets_exact)
+        self.assertIn("copy_src.bin", r_cfr.net_read_keys or [])
+        self.assertEqual(r_cfr.net_write_keys, ["copy_dst.bin"])
+        self.assertTrue(r_cfr.zfs_write_keys_match)
+
+        # 9e. Pre-existing hardlink overwrite -> conservative rw_sets_exact=False;
+        #     in-exec link(a, b) + write(b) -> exact rw_sets_exact=True with BOTH aliases!
+        r_hl_pre = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import os\n"
+            "fd = os.open('/work/hl_orig.txt', os.O_WRONLY)\n"
+            "os.write(fd, b'mutated\\n')\n"
+            "os.close(fd)\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertEqual(r_hl_pre.rw_sets_backend, "btf_vfs")
+        self.assertFalse(r_hl_pre.rw_sets_exact)
+
+        # Note: ZFS `zfs diff -FH` resolves only one primary parent path per
+        # dnode and misses secondary hardlink names; btf_vfs accurately reports
+        # BOTH aliases (hl_single.txt and hl_in_exec.txt) with rw_sets_exact=True.
+        r_hl_in = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import os\n"
+            "os.link('/work/hl_single.txt', '/work/hl_in_exec.txt')\n"
+            "fd = os.open('/work/hl_in_exec.txt', os.O_WRONLY)\n"
+            "os.write(fd, b'both\\n')\n"
+            "os.close(fd)\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertTrue(r_hl_in.rw_sets_exact)
+        self.assertEqual(sorted(r_hl_in.net_write_keys or []), ["hl_in_exec.txt", "hl_single.txt"])
+
+        # 9f. io_uring_setup conservative downgrade (if allowed by seccomp/kernel, must set rw_sets_exact=False).
+        r_uring = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import ctypes, os\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "params = (ctypes.c_byte * 120)()\n"
+            "fd = libc.syscall(425, 4, params)\n"
+            "if fd >= 0:\n"
+            "  os.close(fd)\n"
+            "  print('CREATED')\n"
+            "else:\n"
+            "  print('BLOCKED', ctypes.get_errno())\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        if "CREATED" in r_uring.stdout:
+            self.assertFalse(r_uring.rw_sets_exact)
+        else:
+            self.assertIn("BLOCKED", r_uring.stdout)
+
+        # 9g. Opt-in include_tmp_writes=True retains surviving /tmp writes (including
+        #     /tmp/__pycache__/*.pyc) while cancelling ephemeral /tmp scratch.
+        try:
+            r_tmp = self._sbx.commands.run(
+                "python3 -I -c \""
+                "import os\n"
+                "open('/tmp/shared_artifact.txt', 'w').write('persist\\n')\n"
+                "os.makedirs('/tmp/__pycache__', exist_ok=True)\n"
+                "open('/tmp/__pycache__/shared_mod.pyc', 'wb').write(b'pyc')\n"
+                "open('/tmp/ephem_scratch.txt', 'w').write('gone\\n')\n"
+                "os.unlink('/tmp/ephem_scratch.txt')\n"
+                "\"",
+                cwd="/work",
+                track_rw_sets=True,
+                workspace_dir="/work",
+                include_tmp_writes=True,
+                verify_writes_with_zfs=True,
+                check=True,
+            )
+            self.assertTrue(r_tmp.rw_sets_exact)
+            self.assertIn("/tmp/shared_artifact.txt", r_tmp.net_write_keys or [])
+            self.assertIn("/tmp/__pycache__/shared_mod.pyc", r_tmp.net_write_keys or [])
+            self.assertNotIn("/tmp/ephem_scratch.txt", r_tmp.net_write_keys or [])
+            self.assertTrue(r_tmp.zfs_write_keys_match)
+        finally:
+            self._sbx.commands.run("rm -rf /tmp/shared_artifact.txt /tmp/__pycache__", check=False)
+
+        # 9h. Negative lookup with missing intermediate + ".." must stop at the missing
+        #     component and MUST NOT poison pre-existence state of a later unlinked file.
+        self._sbx.commands.run("printf 'flag\\n' > /work/unlink_after_neg.txt", check=True)
+        r_neg_dotdot = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import os\n"
+            "assert not os.path.exists('/work/missing_dir_x/../unlink_after_neg.txt')\n"
+            "os.unlink('/work/unlink_after_neg.txt')\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            verify_writes_with_zfs=True,
+            check=True,
+        )
+        self.assertTrue(r_neg_dotdot.rw_sets_exact)
+        self.assertTrue(r_neg_dotdot.zfs_write_keys_match)
+        self.assertIn("missing_dir_x", r_neg_dotdot.neg_read_keys or [])
+        self.assertNotIn("unlink_after_neg.txt", r_neg_dotdot.neg_read_keys or [])
+        self.assertIn("unlink_after_neg.txt", r_neg_dotdot.net_write_keys or [])
+
+        # 9i. Symlink followed by ".." in a negative lookup must expand symlink BEFORE "..":
+        #     /work/sym_dir -> src/deep, so /work/sym_dir/../missing_sibling.h -> src/missing_sibling.h.
+        r_sym_dotdot = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import os\n"
+            "assert not os.path.exists('/work/sym_dir/../missing_sibling.h')\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertTrue(r_sym_dotdot.rw_sets_exact)
+        self.assertIn("src/missing_sibling.h", r_sym_dotdot.neg_read_keys or [])
+        self.assertNotIn("missing_sibling.h", r_sym_dotdot.neg_read_keys or [])
+
+        # 9j. Pre-existing hardlink open(a) -> unlink(a) -> write(fd) drops nlink 2->1
+        #     with 0 bound paths; must conservatively set rw_sets_exact=False.
+        self._sbx.commands.run(
+            "printf 'hl2\\n' > /work/hl_unlnk_a.txt && ln -f /work/hl_unlnk_a.txt /work/hl_unlnk_b.txt",
+            check=True,
+        )
+        r_hl_unlnk = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import os\n"
+            "fd = os.open('/work/hl_unlnk_a.txt', os.O_WRONLY)\n"
+            "os.unlink('/work/hl_unlnk_a.txt')\n"
+            "os.write(fd, b'mutated_via_unlinked_fd\\n')\n"
+            "os.close(fd)\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertEqual(r_hl_unlnk.rw_sets_backend, "btf_vfs")
+        self.assertFalse(r_hl_unlnk.rw_sets_exact)
+
+        # 9k. Statting two hardlink aliases of the same inode must record BOTH aliases in net_read_keys.
+        self._sbx.commands.run(
+            "printf 'hl_read\\n' > /work/hl_read_a.txt && ln -f /work/hl_read_a.txt /work/hl_read_b.txt",
+            check=True,
+        )
+        r_hl_read = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import os\n"
+            "os.stat('/work/hl_read_a.txt')\n"
+            "os.stat('/work/hl_read_b.txt')\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertTrue(r_hl_read.rw_sets_exact)
+        self.assertIn("hl_read_a.txt", r_hl_read.net_read_keys or [])
+        self.assertIn("hl_read_b.txt", r_hl_read.net_read_keys or [])
+
+        # 9l. Positive openat(O_PATH) bypasses security_file_open and must still enter net_read_keys.
+        self._sbx.commands.run("printf 'opath\\n' > /work/opath_probe.txt", check=True)
+        r_opath = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import os\n"
+            "fd = os.open('/work/opath_probe.txt', os.O_PATH)\n"
+            "os.close(fd)\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertTrue(r_opath.rw_sets_exact)
+        self.assertIn("opath_probe.txt", r_opath.net_read_keys or [])
+        self.assertEqual(r_opath.net_write_keys, [])
+
+        # 9m. Directory chmod/chown/xattr must conservatively set rw_sets_exact=False.
+        self._sbx.commands.run("mkdir -p /work/chmod_dir", check=True)
+        r_dir_chmod = self._sbx.commands.run(
+            "chmod 0750 /work/chmod_dir",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertEqual(r_dir_chmod.rw_sets_backend, "btf_vfs")
+        self.assertFalse(r_dir_chmod.rw_sets_exact)
+
+        # 9n. open(a) -> unlink(a) -> fchmod(fd) on pre-existing hardlink b uses an
+        #     unhashed dentry; must NOT rebind a and must conservatively set rw_sets_exact=False.
+        self._sbx.commands.run(
+            "printf 'hlf\\n' > /work/hl_fchmod_a.txt && ln -f /work/hl_fchmod_a.txt /work/hl_fchmod_b.txt",
+            check=True,
+        )
+        r_hl_fchmod = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import os\n"
+            "fd = os.open('/work/hl_fchmod_a.txt', os.O_RDONLY)\n"
+            "os.unlink('/work/hl_fchmod_a.txt')\n"
+            "os.fchmod(fd, 0o600)\n"
+            "os.close(fd)\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertEqual(r_hl_fchmod.rw_sets_backend, "btf_vfs")
+        self.assertFalse(r_hl_fchmod.rw_sets_exact)
+
+        # 9o. Standalone link(a, b) mutates a's st_nlink/ctime and creates b:
+        #     BOTH a and b must appear in net_write_keys with rw_sets_exact=True.
+        self._sbx.commands.run("printf 'solo\\n' > /work/link_src.txt", check=True)
+        r_link_only = self._sbx.commands.run(
+            "python3 -I -c \"import os; os.link('/work/link_src.txt', '/work/link_dst.txt')\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertTrue(r_link_only.rw_sets_exact)
+        self.assertEqual(sorted(r_link_only.net_write_keys or []), ["link_dst.txt", "link_src.txt"])
+
+        # 9p. Directory stat + failed open(O_CREAT|O_EXCL), mkdir, and symlink returning
+        #     -EEXIST (via filename_create) must all appear in net_read_keys with rw_sets_exact=True.
+        r_dir_eexist = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import os, errno\n"
+            "os.stat('/work/src')\n"
+            "for fn in (\n"
+            "  lambda: os.open('/work/stat_only.txt', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644),\n"
+            "  lambda: os.mkdir('/work/chmod_dir'),\n"
+            "  lambda: os.symlink('x', '/work/noexec_script.sh'),\n"
+            "):\n"
+            "  try:\n"
+            "    fn()\n"
+            "    raise AssertionError('expected EEXIST')\n"
+            "  except OSError as e:\n"
+            "    assert e.errno == errno.EEXIST\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertTrue(r_dir_eexist.rw_sets_exact)
+        self.assertIn("src", r_dir_eexist.net_read_keys or [])
+        self.assertIn("stat_only.txt", r_dir_eexist.net_read_keys or [])
+        self.assertIn("chmod_dir", r_dir_eexist.net_read_keys or [])
+        self.assertIn("noexec_script.sh", r_dir_eexist.net_read_keys or [])
+        self.assertEqual(r_dir_eexist.net_write_keys, [])
+
+        # 9p2. Explicit directory utimensat (touch dir) and rename overwriting one alias of a
+        #      pre-existing hardlink pair must both conservatively set rw_sets_exact=False.
+        r_dir_touch = self._sbx.commands.run(
+            "touch /work/chmod_dir",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertEqual(r_dir_touch.rw_sets_backend, "btf_vfs")
+        self.assertFalse(r_dir_touch.rw_sets_exact)
+
+        self._sbx.commands.run(
+            "printf 'rsrc\\n' > /work/ren_hl_src.txt && "
+            "printf 'rdst\\n' > /work/ren_hl_a.txt && ln -f /work/ren_hl_a.txt /work/ren_hl_b.txt",
+            check=True,
+        )
+        r_ren_hl = self._sbx.commands.run(
+            "python3 -I -c \"import os; os.replace('/work/ren_hl_src.txt', '/work/ren_hl_a.txt')\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertEqual(r_ren_hl.rw_sets_backend, "btf_vfs")
+        self.assertFalse(r_ren_hl.rw_sets_exact)
+
+        # 9q. Read-only MAP_SHARED mmap upgraded via mprotect(PROT_READ|PROT_WRITE)
+        #     must be captured in net_write_keys!
+        self._sbx.commands.run("python3 -I -c \"open('/work/mprot.bin', 'wb').write(b'A' * 4096)\"", check=True)
+        r_mprot = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import ctypes, mmap, os\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "libc.mmap.restype = ctypes.c_void_p\n"
+            "libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]\n"
+            "libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]\n"
+            "libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]\n"
+            "fd = os.open('/work/mprot.bin', os.O_RDWR)\n"
+            "addr = libc.mmap(None, 4096, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)\n"
+            "assert addr != ctypes.c_void_p(-1).value\n"
+            "assert libc.mprotect(addr, 4096, mmap.PROT_READ | mmap.PROT_WRITE) == 0\n"
+            "ctypes.memset(addr, ord('B'), 16)\n"
+            "libc.munmap(addr, 4096)\n"
+            "os.close(fd)\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            verify_writes_with_zfs=True,
+            check=True,
+        )
+        self.assertTrue(r_mprot.rw_sets_exact)
+        self.assertIn("mprot.bin", r_mprot.net_write_keys or [])
+        self.assertTrue(r_mprot.zfs_write_keys_match)
+
+        # 9r. Symlink inside /tmp pointing into /work must still record workspace -ENOENT probes.
+        try:
+            self._sbx.commands.run("ln -sfn /work /tmp/ws_bridge", check=True)
+            r_tmp_link = self._sbx.commands.run(
+                "python3 -I -c \"import os; assert not os.path.exists('/tmp/ws_bridge/via_tmp_link_missing.cfg')\"",
+                cwd="/work",
+                track_rw_sets=True,
+                workspace_dir="/work",
+                check=True,
+            )
+            self.assertTrue(r_tmp_link.rw_sets_exact)
+            self.assertIn("via_tmp_link_missing.cfg", r_tmp_link.neg_read_keys or [])
+        finally:
+            self._sbx.commands.run("rm -f /tmp/ws_bridge", check=False)
+
+        # 9s. Round-4 soundness regressions:
+        #     (1) Pre-existing dangling /tmp symlink probed (-ENOENT) then unlinked before drain -> uncertain.
+        #     (2) Relative -ENOENT lookup via open("/proc/self/fd") dirfd -> uncertain.
+        #     (3) Rename inside /tmp overwriting a /tmp hardlink to a /work file -> uncertain.
+        #     (4) Literal filename ending with " (deleted)" preserved verbatim in read/write sets.
+        try:
+            self._sbx.commands.run("ln -sfn /work/missing_via_rm.cfg /tmp/dangle_rm", check=True)
+            r_dangle_rm = self._sbx.commands.run(
+                "python3 -I -c \"import os; assert not os.path.exists('/tmp/dangle_rm'); os.unlink('/tmp/dangle_rm')\"",
+                cwd="/work",
+                track_rw_sets=True,
+                workspace_dir="/work",
+                check=True,
+            )
+            self.assertEqual(r_dangle_rm.rw_sets_backend, "btf_vfs")
+            self.assertFalse(r_dangle_rm.rw_sets_exact)
+        finally:
+            self._sbx.commands.run("rm -f /tmp/dangle_rm", check=False)
+
+        r_proc_fd_dir = self._sbx.commands.run(
+            "python3 -I -c \""
+            "import os, errno\n"
+            "dfd = os.open('/proc/self/fd', os.O_RDONLY)\n"
+            "wfd = os.open('/work', os.O_RDONLY)\n"
+            "try:\n"
+            "  os.stat(f'{wfd}/missing_via_proc_fd_dir.cfg', dir_fd=dfd)\n"
+            "  raise AssertionError('expected ENOENT')\n"
+            "except OSError as e:\n"
+            "  assert e.errno == errno.ENOENT\n"
+            "finally:\n"
+            "  os.close(wfd)\n"
+            "  os.close(dfd)\n"
+            "\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertEqual(r_proc_fd_dir.rw_sets_backend, "btf_vfs")
+        self.assertFalse(r_proc_fd_dir.rw_sets_exact)
+
+        try:
+            self._sbx.commands.run(
+                "printf 'keep\\n' > /work/hl_tmp_survive.txt && "
+                "ln -f /work/hl_tmp_survive.txt /tmp/hl_tmp_dst && "
+                "printf 'src\\n' > /tmp/hl_tmp_src",
+                check=True,
+            )
+            r_tmp_hl_ren = self._sbx.commands.run(
+                "python3 -I -c \"import os; os.replace('/tmp/hl_tmp_src', '/tmp/hl_tmp_dst')\"",
+                cwd="/work",
+                track_rw_sets=True,
+                workspace_dir="/work",
+                check=True,
+            )
+            self.assertEqual(r_tmp_hl_ren.rw_sets_backend, "btf_vfs")
+            self.assertFalse(r_tmp_hl_ren.rw_sets_exact)
+        finally:
+            self._sbx.commands.run("rm -f /tmp/hl_tmp_src /tmp/hl_tmp_dst /work/hl_tmp_survive.txt", check=False)
+
+        r_lit_del_w = self._sbx.commands.run(
+            "python3 -I -c \"open('/work/literal_name (deleted)', 'w').write('ok\\n')\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            verify_writes_with_zfs=True,
+            check=True,
+        )
+        self.assertTrue(r_lit_del_w.rw_sets_exact)
+        self.assertEqual(r_lit_del_w.net_write_keys, ["literal_name (deleted)"])
+        self.assertTrue(r_lit_del_w.zfs_write_keys_match)
+
+        r_lit_del_r = self._sbx.commands.run(
+            "python3 -I -c \"assert open('/work/literal_name (deleted)').read() == 'ok\\n'\"",
+            cwd="/work",
+            track_rw_sets=True,
+            workspace_dir="/work",
+            check=True,
+        )
+        self.assertTrue(r_lit_del_r.rw_sets_exact)
+        self.assertIn("literal_name (deleted)", r_lit_del_r.net_read_keys or [])
+        self.assertNotIn("literal_name", r_lit_del_r.net_read_keys or [])
 
 
 if __name__ == "__main__":

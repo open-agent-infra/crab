@@ -163,6 +163,7 @@ class SandboxExecResult:
     net_read_keys: tuple[str, ...] | None = None
     net_write_keys: tuple[str, ...] | None = None
     dir_scan_keys: tuple[str, ...] | None = None
+    neg_read_keys: tuple[str, ...] | None = None
     rw_sets_truncated: bool = False
     rw_sets_backend: str | None = None
     rw_sets_exact: bool = False

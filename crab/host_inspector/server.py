@@ -210,6 +210,7 @@ class HostInspectorDaemon:
         workspace_dir: str = "/work",
         max_keys: int = 0,
         backend: str = "auto",
+        include_tmp_writes: bool = False,
     ) -> dict[str, object]:
         if not hasattr(self._fs_monitor, "begin_exec_rw"):
             return {"ok": False, "exec_id": 0, "backend": "unavailable"}
@@ -225,6 +226,7 @@ class HostInspectorDaemon:
                 workspace_dir=workspace_dir,
                 max_keys=max_keys,
                 backend=backend,
+                include_tmp_writes=include_tmp_writes,
             )
         )
 
@@ -245,6 +247,7 @@ class HostInspectorDaemon:
                 "reads": [],
                 "writes": [],
                 "dirs": [],
+                "neg_reads": [],
             }
         return dict(self._fs_monitor.end_exec_rw(int(exec_id), collect=collect))
 
@@ -1596,6 +1599,7 @@ class HostInspectorServer:
                             workspace_dir=str(payload.get("workspace_dir") or "/work"),
                             max_keys=int(payload.get("max_keys") or 0),
                             backend=str(payload.get("backend") or "auto"),
+                            include_tmp_writes=bool(payload.get("include_tmp_writes", False)),
                         )
                         self._write_json(HTTPStatus.OK, result)
                         return

@@ -321,6 +321,7 @@ class ActionResult:
     net_read_keys: list[str] | None = None
     net_write_keys: list[str] | None = None
     dir_scan_keys: list[str] | None = None
+    neg_read_keys: list[str] | None = None
     rw_sets_truncated: bool = False
     rw_sets_backend: str | None = None
     rw_sets_exact: bool = False
@@ -496,6 +497,7 @@ class _CommandsNamespace:
         max_rw_keys: int | str | None = 1024,
         verify_writes_with_zfs: bool = False,
         force_rw_backend: str = "auto",
+        include_tmp_writes: bool = False,
     ) -> ActionResult:
         """Execute a command and return an ActionResult.
 
@@ -560,6 +562,7 @@ class _CommandsNamespace:
                 max_rw_keys=parsed_max_rw,
                 verify_writes_with_zfs=verify_writes_with_zfs,
                 force_rw_backend=force_rw_backend,
+                include_tmp_writes=include_tmp_writes,
             )
 
         exec_kwargs: dict[str, Any] = {
@@ -576,6 +579,7 @@ class _CommandsNamespace:
                 max_rw_keys=parsed_max_rw,
                 verify_writes_with_zfs=verify_writes_with_zfs,
                 force_rw_backend=force_rw_backend,
+                include_tmp_writes=include_tmp_writes,
             )
         result = runtime.exec(
             self._sandbox.sandbox_id,
@@ -601,6 +605,7 @@ class _CommandsNamespace:
             action.net_read_keys = list(result.net_read_keys or ())
             action.net_write_keys = list(result.net_write_keys or ())
             action.dir_scan_keys = list(result.dir_scan_keys or ())
+            action.neg_read_keys = list(result.neg_read_keys or ())
             action.rw_sets_truncated = bool(result.rw_sets_truncated)
             action.rw_sets_backend = result.rw_sets_backend
             action.rw_sets_exact = bool(result.rw_sets_exact)
@@ -633,6 +638,7 @@ class _CommandsNamespace:
         max_rw_keys: int | None = 1024,
         verify_writes_with_zfs: bool = False,
         force_rw_backend: str = "auto",
+        include_tmp_writes: bool = False,
     ) -> ActionResult:
         """Execute via the daemon batch action endpoint (one round-trip)."""
         sandbox = self._sandbox
@@ -673,6 +679,7 @@ class _CommandsNamespace:
                 max_rw_keys=max_rw_keys,
                 verify_writes_with_zfs=verify_writes_with_zfs,
                 force_rw_backend=force_rw_backend,
+                include_tmp_writes=include_tmp_writes,
             )
         try:
             response = runtime.batch_action(
@@ -786,9 +793,13 @@ class _CommandsNamespace:
             action.net_read_keys = list(exec_data.get("net_read_keys") or ())
             action.net_write_keys = list(exec_data.get("net_write_keys") or ())
             action.dir_scan_keys = list(exec_data.get("dir_scan_keys") or ())
+            action.neg_read_keys = list(exec_data.get("neg_read_keys") or ())
             action.rw_sets_truncated = bool(exec_data.get("rw_sets_truncated", False))
             action.rw_sets_backend = exec_data.get("rw_sets_backend")
-            action.rw_sets_exact = bool(exec_data.get("rw_sets_exact", False))
+            action.rw_sets_exact = (
+                bool(exec_data.get("rw_sets_exact", False))
+                and "neg_read_keys" in exec_data
+            )
             action.ringbuf_drops = int(exec_data.get("ringbuf_drops", 0) or 0)
             action.rw_sets_metrics = exec_data.get("rw_sets_metrics")
             raw_zfs = exec_data.get("zfs_verified_write_keys")

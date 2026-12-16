@@ -9,7 +9,7 @@
     "btf_vmlinux_present": true,
     "zfs_version": "zfs-2.2.2-0ubuntu9.5",
     "python_version": "3.12.3",
-    "timestamp_utc": "2026-12-15T20:29:58Z"
+    "timestamp_utc": "2026-12-16T06:56:19Z"
   },
   "image": "crab-profiling-bench:latest",
   "zpool": "crab",
@@ -79,85 +79,85 @@
       "noop_exec": {
         "wall": {
           "n": 30,
-          "p50_ms": 0.4952,
-          "mean_ms": 0.4875,
-          "p95_ms": 0.6619,
-          "min_ms": 0.3858,
-          "max_ms": 0.6853,
-          "stdev_ms": 0.0813
+          "p50_ms": 0.4111,
+          "mean_ms": 0.4564,
+          "p95_ms": 0.634,
+          "min_ms": 0.3582,
+          "max_ms": 0.7352,
+          "stdev_ms": 0.0933
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 0.4875
+          "exec_wall_ms": 0.4564
         }
       },
       "git_status_diff": {
         "wall": {
           "n": 25,
-          "p50_ms": 9.6967,
-          "mean_ms": 9.7196,
-          "p95_ms": 10.3678,
-          "min_ms": 8.8191,
-          "max_ms": 10.4534,
-          "stdev_ms": 0.3961
+          "p50_ms": 10.3548,
+          "mean_ms": 10.7845,
+          "p95_ms": 12.6345,
+          "min_ms": 9.6399,
+          "max_ms": 20.2787,
+          "stdev_ms": 2.0642
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 9.7196
+          "exec_wall_ms": 10.7845
         }
       },
       "tree_grep_scan": {
         "wall": {
           "n": 25,
-          "p50_ms": 4.0012,
-          "mean_ms": 4.006,
-          "p95_ms": 4.2299,
-          "min_ms": 3.7503,
-          "max_ms": 4.5204,
-          "stdev_ms": 0.1653
+          "p50_ms": 4.2227,
+          "mean_ms": 4.2442,
+          "p95_ms": 4.5682,
+          "min_ms": 3.871,
+          "max_ms": 5.272,
+          "stdev_ms": 0.2734
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 4.006
+          "exec_wall_ms": 4.2442
         }
       },
       "large_io_burst": {
         "wall": {
           "n": 10,
-          "p50_ms": 97.3923,
-          "mean_ms": 98.1085,
-          "p95_ms": 105.6465,
-          "min_ms": 95.3882,
-          "max_ms": 105.6465,
-          "stdev_ms": 3.2295
+          "p50_ms": 103.4398,
+          "mean_ms": 103.1777,
+          "p95_ms": 106.7104,
+          "min_ms": 99.0665,
+          "max_ms": 106.7104,
+          "stdev_ms": 2.9406
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 98.1085
+          "exec_wall_ms": 103.1777
         }
       },
       "pytest_suite": {
         "wall": {
           "n": 10,
-          "p50_ms": 405.6556,
-          "mean_ms": 400.1093,
-          "p95_ms": 422.0035,
-          "min_ms": 371.3069,
-          "max_ms": 422.0035,
-          "stdev_ms": 17.3413
+          "p50_ms": 396.0706,
+          "mean_ms": 397.9028,
+          "p95_ms": 420.9978,
+          "min_ms": 381.2953,
+          "max_ms": 420.9978,
+          "stdev_ms": 13.3108
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 400.1093
+          "exec_wall_ms": 397.9028
         }
       },
       "c_multi_file_build": {
         "wall": {
           "n": 10,
-          "p50_ms": 293.2079,
-          "mean_ms": 292.0338,
-          "p95_ms": 300.1369,
-          "min_ms": 280.568,
-          "max_ms": 300.1369,
-          "stdev_ms": 5.5088
+          "p50_ms": 296.1108,
+          "mean_ms": 297.4827,
+          "p95_ms": 314.7563,
+          "min_ms": 284.3821,
+          "max_ms": 314.7563,
+          "stdev_ms": 8.6224
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 292.0338
+          "exec_wall_ms": 297.4827
         }
       }
     },
@@ -165,85 +165,85 @@
       "noop_exec": {
         "wall": {
           "n": 30,
-          "p50_ms": 21.0282,
-          "mean_ms": 20.1054,
-          "p95_ms": 27.2625,
-          "min_ms": 10.9073,
-          "max_ms": 29.9705,
-          "stdev_ms": 5.4925
+          "p50_ms": 18.4067,
+          "mean_ms": 18.429,
+          "p95_ms": 26.13,
+          "min_ms": 10.5093,
+          "max_ms": 27.1887,
+          "stdev_ms": 4.9026
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 20.1054
+          "exec_wall_ms": 18.429
         }
       },
       "git_status_diff": {
         "wall": {
           "n": 25,
-          "p50_ms": 25.2075,
-          "mean_ms": 25.6698,
-          "p95_ms": 35.4858,
-          "min_ms": 15.8027,
-          "max_ms": 37.798,
-          "stdev_ms": 5.0822
+          "p50_ms": 27.677,
+          "mean_ms": 28.0799,
+          "p95_ms": 35.9325,
+          "min_ms": 17.8021,
+          "max_ms": 38.5859,
+          "stdev_ms": 4.6344
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 25.6698
+          "exec_wall_ms": 28.0799
         }
       },
       "tree_grep_scan": {
         "wall": {
           "n": 25,
-          "p50_ms": 23.5177,
-          "mean_ms": 24.4745,
-          "p95_ms": 34.228,
-          "min_ms": 14.7509,
-          "max_ms": 34.2803,
-          "stdev_ms": 5.5193
+          "p50_ms": 24.8644,
+          "mean_ms": 25.153,
+          "p95_ms": 30.4573,
+          "min_ms": 15.9725,
+          "max_ms": 35.8214,
+          "stdev_ms": 4.3947
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 24.4745
+          "exec_wall_ms": 25.153
         }
       },
       "large_io_burst": {
         "wall": {
           "n": 10,
-          "p50_ms": 192.0626,
-          "mean_ms": 198.4578,
-          "p95_ms": 241.9585,
-          "min_ms": 172.071,
-          "max_ms": 241.9585,
-          "stdev_ms": 21.9348
+          "p50_ms": 192.2048,
+          "mean_ms": 192.5941,
+          "p95_ms": 204.3473,
+          "min_ms": 178.3448,
+          "max_ms": 204.3473,
+          "stdev_ms": 9.2984
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 198.4578
+          "exec_wall_ms": 192.5941
         }
       },
       "pytest_suite": {
         "wall": {
           "n": 10,
-          "p50_ms": 328.0864,
-          "mean_ms": 330.813,
-          "p95_ms": 343.702,
-          "min_ms": 317.8727,
-          "max_ms": 343.702,
-          "stdev_ms": 8.7535
+          "p50_ms": 333.9012,
+          "mean_ms": 331.3017,
+          "p95_ms": 364.1736,
+          "min_ms": 314.2925,
+          "max_ms": 364.1736,
+          "stdev_ms": 16.2075
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 330.813
+          "exec_wall_ms": 331.3017
         }
       },
       "c_multi_file_build": {
         "wall": {
           "n": 10,
-          "p50_ms": 306.0382,
-          "mean_ms": 304.2207,
-          "p95_ms": 314.5753,
-          "min_ms": 290.5001,
-          "max_ms": 314.5753,
-          "stdev_ms": 7.7896
+          "p50_ms": 312.6575,
+          "mean_ms": 313.5725,
+          "p95_ms": 322.5905,
+          "min_ms": 307.0366,
+          "max_ms": 322.5905,
+          "stdev_ms": 4.5981
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 304.2207
+          "exec_wall_ms": 313.5725
         }
       }
     },
@@ -251,85 +251,85 @@
       "noop_exec": {
         "wall": {
           "n": 30,
-          "p50_ms": 19.7699,
-          "mean_ms": 18.3656,
-          "p95_ms": 26.1176,
-          "min_ms": 11.2138,
-          "max_ms": 27.1166,
-          "stdev_ms": 5.3159
+          "p50_ms": 18.9955,
+          "mean_ms": 18.4461,
+          "p95_ms": 24.9057,
+          "min_ms": 10.0002,
+          "max_ms": 28.6561,
+          "stdev_ms": 5.2698
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 18.3656
+          "exec_wall_ms": 18.4461
         }
       },
       "git_status_diff": {
         "wall": {
           "n": 25,
-          "p50_ms": 25.1664,
-          "mean_ms": 24.2166,
-          "p95_ms": 29.9599,
-          "min_ms": 14.0679,
-          "max_ms": 30.7295,
-          "stdev_ms": 4.0606
+          "p50_ms": 24.9611,
+          "mean_ms": 25.907,
+          "p95_ms": 31.5987,
+          "min_ms": 19.8102,
+          "max_ms": 32.3039,
+          "stdev_ms": 3.446
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 24.2166
+          "exec_wall_ms": 25.907
         }
       },
       "tree_grep_scan": {
         "wall": {
           "n": 25,
-          "p50_ms": 25.8735,
-          "mean_ms": 26.8851,
-          "p95_ms": 42.0848,
-          "min_ms": 13.4355,
-          "max_ms": 52.9183,
-          "stdev_ms": 8.2999
+          "p50_ms": 24.0783,
+          "mean_ms": 23.8619,
+          "p95_ms": 31.7043,
+          "min_ms": 13.895,
+          "max_ms": 34.6507,
+          "stdev_ms": 5.1002
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 26.8851
+          "exec_wall_ms": 23.8619
         }
       },
       "large_io_burst": {
         "wall": {
           "n": 10,
-          "p50_ms": 180.0989,
-          "mean_ms": 185.6496,
-          "p95_ms": 210.2945,
-          "min_ms": 166.7326,
-          "max_ms": 210.2945,
-          "stdev_ms": 18.4883
+          "p50_ms": 181.0802,
+          "mean_ms": 185.5144,
+          "p95_ms": 224.0695,
+          "min_ms": 158.3345,
+          "max_ms": 224.0695,
+          "stdev_ms": 22.0713
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 185.6496
+          "exec_wall_ms": 185.5144
         }
       },
       "pytest_suite": {
         "wall": {
           "n": 10,
-          "p50_ms": 329.2796,
-          "mean_ms": 329.7802,
-          "p95_ms": 356.7837,
-          "min_ms": 313.6006,
-          "max_ms": 356.7837,
-          "stdev_ms": 12.3325
+          "p50_ms": 327.7016,
+          "mean_ms": 324.5285,
+          "p95_ms": 340.7249,
+          "min_ms": 292.8549,
+          "max_ms": 340.7249,
+          "stdev_ms": 14.3482
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 329.7802
+          "exec_wall_ms": 324.5285
         }
       },
       "c_multi_file_build": {
         "wall": {
           "n": 10,
-          "p50_ms": 314.4618,
-          "mean_ms": 312.6424,
-          "p95_ms": 325.4526,
-          "min_ms": 291.0636,
-          "max_ms": 325.4526,
-          "stdev_ms": 9.9452
+          "p50_ms": 311.4793,
+          "mean_ms": 310.9824,
+          "p95_ms": 330.05,
+          "min_ms": 297.4337,
+          "max_ms": 330.05,
+          "stdev_ms": 9.4789
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 312.6424
+          "exec_wall_ms": 310.9824
         }
       }
     },
@@ -337,17 +337,17 @@
       "noop_exec": {
         "wall": {
           "n": 30,
-          "p50_ms": 55.9591,
-          "mean_ms": 56.5073,
-          "p95_ms": 67.1659,
-          "min_ms": 47.2702,
-          "max_ms": 68.45,
-          "stdev_ms": 5.2472
+          "p50_ms": 54.2657,
+          "mean_ms": 54.2783,
+          "p95_ms": 62.9316,
+          "min_ms": 45.6109,
+          "max_ms": 63.5243,
+          "stdev_ms": 4.5881
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 21.2221,
-          "zfs_snap_ms": 9.5266,
-          "zfs_diff_ms": 25.7567
+          "exec_wall_ms": 22.7278,
+          "zfs_snap_ms": 8.7065,
+          "zfs_diff_ms": 22.842
         },
         "tracking": {
           "write_keys_count": 0,
@@ -359,17 +359,17 @@
       "git_status_diff": {
         "wall": {
           "n": 25,
-          "p50_ms": 88.1495,
-          "mean_ms": 89.095,
-          "p95_ms": 107.298,
-          "min_ms": 75.5076,
-          "max_ms": 112.6291,
-          "stdev_ms": 10.2672
+          "p50_ms": 89.5178,
+          "mean_ms": 90.8238,
+          "p95_ms": 99.9086,
+          "min_ms": 81.445,
+          "max_ms": 102.7919,
+          "stdev_ms": 5.4737
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 26.0987,
-          "zfs_snap_ms": 8.1835,
-          "zfs_diff_ms": 54.8111
+          "exec_wall_ms": 28.2955,
+          "zfs_snap_ms": 8.7022,
+          "zfs_diff_ms": 53.8242
         },
         "tracking": {
           "write_keys_count": 0,
@@ -381,17 +381,17 @@
       "tree_grep_scan": {
         "wall": {
           "n": 25,
-          "p50_ms": 57.3651,
-          "mean_ms": 58.3136,
-          "p95_ms": 67.8207,
-          "min_ms": 47.6135,
-          "max_ms": 94.25,
-          "stdev_ms": 8.9143
+          "p50_ms": 57.9344,
+          "mean_ms": 58.4128,
+          "p95_ms": 63.3446,
+          "min_ms": 53.7277,
+          "max_ms": 64.001,
+          "stdev_ms": 3.1399
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 24.9717,
-          "zfs_snap_ms": 8.9949,
-          "zfs_diff_ms": 24.3454
+          "exec_wall_ms": 26.7721,
+          "zfs_snap_ms": 8.7588,
+          "zfs_diff_ms": 22.8799
         },
         "tracking": {
           "write_keys_count": 0,
@@ -403,17 +403,17 @@
       "large_io_burst": {
         "wall": {
           "n": 10,
-          "p50_ms": 282.695,
-          "mean_ms": 283.0456,
-          "p95_ms": 296.7561,
-          "min_ms": 272.988,
-          "max_ms": 296.7561,
-          "stdev_ms": 7.031
+          "p50_ms": 283.9628,
+          "mean_ms": 284.8997,
+          "p95_ms": 301.2369,
+          "min_ms": 273.5716,
+          "max_ms": 301.2369,
+          "stdev_ms": 6.8203
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 180.2423,
-          "zfs_snap_ms": 13.8718,
-          "zfs_diff_ms": 88.9294
+          "exec_wall_ms": 193.913,
+          "zfs_snap_ms": 10.7597,
+          "zfs_diff_ms": 80.2244
         },
         "tracking": {
           "write_keys_count": 1,
@@ -425,17 +425,17 @@
       "pytest_suite": {
         "wall": {
           "n": 10,
-          "p50_ms": 616.539,
-          "mean_ms": 607.6864,
-          "p95_ms": 654.6036,
-          "min_ms": 495.1044,
-          "max_ms": 654.6036,
-          "stdev_ms": 43.9361
+          "p50_ms": 610.527,
+          "mean_ms": 602.2562,
+          "p95_ms": 634.0942,
+          "min_ms": 509.6386,
+          "max_ms": 634.0942,
+          "stdev_ms": 34.6603
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 335.4968,
-          "zfs_snap_ms": 10.1871,
-          "zfs_diff_ms": 262.0005
+          "exec_wall_ms": 341.8625,
+          "zfs_snap_ms": 9.8881,
+          "zfs_diff_ms": 250.503
         },
         "tracking": {
           "write_keys_count": 0,
@@ -447,17 +447,17 @@
       "c_multi_file_build": {
         "wall": {
           "n": 10,
-          "p50_ms": 402.3389,
-          "mean_ms": 400.8144,
-          "p95_ms": 416.122,
-          "min_ms": 374.7919,
-          "max_ms": 416.122,
-          "stdev_ms": 12.8953
+          "p50_ms": 415.1453,
+          "mean_ms": 416.5565,
+          "p95_ms": 434.9162,
+          "min_ms": 396.6826,
+          "max_ms": 434.9162,
+          "stdev_ms": 14.8588
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 308.8576,
-          "zfs_snap_ms": 10.9173,
-          "zfs_diff_ms": 81.0374
+          "exec_wall_ms": 314.9284,
+          "zfs_snap_ms": 13.3784,
+          "zfs_diff_ms": 88.2475
         },
         "tracking": {
           "write_keys_count": 1,
@@ -471,21 +471,21 @@
       "noop_exec": {
         "wall": {
           "n": 30,
-          "p50_ms": 18.4084,
-          "mean_ms": 18.425,
-          "p95_ms": 24.5449,
-          "min_ms": 10.9818,
-          "max_ms": 32.93,
-          "stdev_ms": 5.0543
+          "p50_ms": 19.9434,
+          "mean_ms": 20.6176,
+          "p95_ms": 29.1244,
+          "min_ms": 11.6314,
+          "max_ms": 30.0593,
+          "stdev_ms": 5.9644
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 17.2155,
-          "begin_ms": 0.4732,
-          "end_ms": 0.2428,
+          "exec_wall_ms": 19.3078,
+          "begin_ms": 0.5053,
+          "end_ms": 0.2608,
           "zfs_snap_ms": 0.0,
           "zfs_diff_ms": 0.0
         },
-        "raw_events_mean": 1.0,
+        "raw_events_mean": 10.23,
         "ringbuf_drops_total": 0,
         "tracking": {
           "rw_sets_backend": "btf_vfs",
@@ -508,21 +508,21 @@
       "git_status_diff": {
         "wall": {
           "n": 25,
-          "p50_ms": 26.5477,
-          "mean_ms": 27.3872,
-          "p95_ms": 33.1986,
-          "min_ms": 21.8634,
-          "max_ms": 33.479,
-          "stdev_ms": 3.6027
+          "p50_ms": 31.5225,
+          "mean_ms": 32.679,
+          "p95_ms": 39.6502,
+          "min_ms": 27.4422,
+          "max_ms": 40.3406,
+          "stdev_ms": 3.852
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 25.9467,
-          "begin_ms": 0.4841,
-          "end_ms": 0.4376,
+          "exec_wall_ms": 28.6573,
+          "begin_ms": 0.5632,
+          "end_ms": 2.8794,
           "zfs_snap_ms": 0.0,
           "zfs_diff_ms": 0.0
         },
-        "raw_events_mean": 73.0,
+        "raw_events_mean": 721.0,
         "ringbuf_drops_total": 0,
         "tracking": {
           "rw_sets_backend": "btf_vfs",
@@ -531,9 +531,9 @@
           ],
           "all_trials_exact": true,
           "any_trial_truncated": false,
-          "read_keys_count": 12,
-          "read_keys_count_min": 12,
-          "read_keys_count_max": 12,
+          "read_keys_count": 486,
+          "read_keys_count_min": 486,
+          "read_keys_count_max": 486,
           "write_keys_count": 0,
           "write_keys_count_min": 0,
           "write_keys_count_max": 0,
@@ -545,21 +545,21 @@
       "tree_grep_scan": {
         "wall": {
           "n": 25,
-          "p50_ms": 30.3243,
-          "mean_ms": 31.2378,
-          "p95_ms": 39.701,
-          "min_ms": 22.3791,
-          "max_ms": 61.55,
-          "stdev_ms": 7.6605
+          "p50_ms": 30.3778,
+          "mean_ms": 29.9436,
+          "p95_ms": 34.3415,
+          "min_ms": 24.955,
+          "max_ms": 37.8818,
+          "stdev_ms": 3.4234
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 28.1244,
-          "begin_ms": 0.5243,
-          "end_ms": 2.0732,
+          "exec_wall_ms": 26.3368,
+          "begin_ms": 0.5539,
+          "end_ms": 2.4872,
           "zfs_snap_ms": 0.0,
           "zfs_diff_ms": 0.0
         },
-        "raw_events_mean": 464.0,
+        "raw_events_mean": 541.0,
         "ringbuf_drops_total": 0,
         "tracking": {
           "rw_sets_backend": "btf_vfs",
@@ -568,9 +568,9 @@
           ],
           "all_trials_exact": true,
           "any_trial_truncated": false,
-          "read_keys_count": 421,
-          "read_keys_count_min": 421,
-          "read_keys_count_max": 421,
+          "read_keys_count": 442,
+          "read_keys_count_min": 442,
+          "read_keys_count_max": 442,
           "write_keys_count": 0,
           "write_keys_count_min": 0,
           "write_keys_count_max": 0,
@@ -582,21 +582,21 @@
       "large_io_burst": {
         "wall": {
           "n": 10,
-          "p50_ms": 125.1855,
-          "mean_ms": 126.0073,
-          "p95_ms": 134.5997,
-          "min_ms": 120.4247,
-          "max_ms": 134.5997,
-          "stdev_ms": 4.4457
+          "p50_ms": 133.7317,
+          "mean_ms": 132.8401,
+          "p95_ms": 137.7697,
+          "min_ms": 125.1381,
+          "max_ms": 137.7697,
+          "stdev_ms": 4.0068
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 124.5857,
-          "begin_ms": 0.5889,
-          "end_ms": 0.2928,
+          "exec_wall_ms": 131.3172,
+          "begin_ms": 0.6473,
+          "end_ms": 0.3131,
           "zfs_snap_ms": 0.0,
           "zfs_diff_ms": 0.0
         },
-        "raw_events_mean": 611.0,
+        "raw_events_mean": 661.1,
         "ringbuf_drops_total": 0,
         "tracking": {
           "rw_sets_backend": "btf_vfs",
@@ -605,9 +605,9 @@
           ],
           "all_trials_exact": true,
           "any_trial_truncated": false,
-          "read_keys_count": 2,
-          "read_keys_count_min": 2,
-          "read_keys_count_max": 2,
+          "read_keys_count": 3,
+          "read_keys_count_min": 3,
+          "read_keys_count_max": 3,
           "write_keys_count": 1,
           "write_keys_count_min": 1,
           "write_keys_count_max": 1,
@@ -619,21 +619,21 @@
       "pytest_suite": {
         "wall": {
           "n": 10,
-          "p50_ms": 332.9556,
-          "mean_ms": 335.422,
-          "p95_ms": 351.0018,
-          "min_ms": 323.2599,
-          "max_ms": 351.0018,
-          "stdev_ms": 10.2162
+          "p50_ms": 345.5848,
+          "mean_ms": 347.5353,
+          "p95_ms": 357.7308,
+          "min_ms": 342.556,
+          "max_ms": 357.7308,
+          "stdev_ms": 4.996
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 333.7114,
-          "begin_ms": 0.4967,
-          "end_ms": 0.6426,
+          "exec_wall_ms": 345.249,
+          "begin_ms": 0.5033,
+          "end_ms": 1.2316,
           "zfs_snap_ms": 0.0,
           "zfs_diff_ms": 0.0
         },
-        "raw_events_mean": 177.9,
+        "raw_events_mean": 894.8,
         "ringbuf_drops_total": 0,
         "tracking": {
           "rw_sets_backend": "btf_vfs",
@@ -642,9 +642,9 @@
           ],
           "all_trials_exact": true,
           "any_trial_truncated": false,
-          "read_keys_count": 73,
-          "read_keys_count_min": 73,
-          "read_keys_count_max": 73,
+          "read_keys_count": 81,
+          "read_keys_count_min": 81,
+          "read_keys_count_max": 81,
           "write_keys_count": 0,
           "write_keys_count_min": 0,
           "write_keys_count_max": 0,
@@ -656,21 +656,21 @@
       "c_multi_file_build": {
         "wall": {
           "n": 10,
-          "p50_ms": 309.1119,
-          "mean_ms": 310.4385,
-          "p95_ms": 320.3445,
-          "min_ms": 301.1919,
-          "max_ms": 320.3445,
-          "stdev_ms": 5.9528
+          "p50_ms": 322.0288,
+          "mean_ms": 319.1138,
+          "p95_ms": 325.2479,
+          "min_ms": 306.936,
+          "max_ms": 325.2479,
+          "stdev_ms": 6.6038
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 308.8945,
-          "begin_ms": 0.6321,
-          "end_ms": 0.3547,
+          "exec_wall_ms": 317.44,
+          "begin_ms": 0.5971,
+          "end_ms": 0.542,
           "zfs_snap_ms": 0.0,
           "zfs_diff_ms": 0.0
         },
-        "raw_events_mean": 24.0,
+        "raw_events_mean": 2615.3,
         "ringbuf_drops_total": 0,
         "tracking": {
           "rw_sets_backend": "btf_vfs",
@@ -679,9 +679,9 @@
           ],
           "all_trials_exact": true,
           "any_trial_truncated": false,
-          "read_keys_count": 18,
-          "read_keys_count_min": 18,
-          "read_keys_count_max": 18,
+          "read_keys_count": 20,
+          "read_keys_count_min": 20,
+          "read_keys_count_max": 20,
           "write_keys_count": 1,
           "write_keys_count_min": 1,
           "write_keys_count_max": 1,
@@ -695,19 +695,19 @@
       "noop_exec": {
         "wall": {
           "n": 30,
-          "p50_ms": 54.6692,
-          "mean_ms": 57.7606,
-          "p95_ms": 87.287,
-          "min_ms": 47.6959,
-          "max_ms": 106.1429,
-          "stdev_ms": 11.7999
+          "p50_ms": 55.8948,
+          "mean_ms": 58.6917,
+          "p95_ms": 69.1293,
+          "min_ms": 46.4804,
+          "max_ms": 157.4368,
+          "stdev_ms": 19.3319
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 22.2149,
-          "begin_ms": 10.3211,
-          "end_ms": 24.6228,
-          "zfs_snap_ms": 9.6458,
-          "zfs_diff_ms": 24.3591
+          "exec_wall_ms": 22.857,
+          "begin_ms": 10.0992,
+          "end_ms": 25.2166,
+          "zfs_snap_ms": 9.4177,
+          "zfs_diff_ms": 24.9563
         },
         "raw_events_mean": 15.0,
         "ringbuf_drops_total": 0,
@@ -732,19 +732,19 @@
       "git_status_diff": {
         "wall": {
           "n": 25,
-          "p50_ms": 95.3298,
-          "mean_ms": 96.8786,
-          "p95_ms": 123.8103,
-          "min_ms": 79.2354,
-          "max_ms": 127.9192,
-          "stdev_ms": 11.6753
+          "p50_ms": 88.4105,
+          "mean_ms": 91.3936,
+          "p95_ms": 102.846,
+          "min_ms": 81.3623,
+          "max_ms": 110.6212,
+          "stdev_ms": 7.3997
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 27.2673,
-          "begin_ms": 11.4637,
-          "end_ms": 57.6427,
-          "zfs_snap_ms": 10.8058,
-          "zfs_diff_ms": 57.1104
+          "exec_wall_ms": 27.9536,
+          "begin_ms": 9.4118,
+          "end_ms": 53.5001,
+          "zfs_snap_ms": 8.7324,
+          "zfs_diff_ms": 52.9466
         },
         "raw_events_mean": 122.0,
         "ringbuf_drops_total": 0,
@@ -761,27 +761,27 @@
           "write_keys_count": 0,
           "write_keys_count_min": 0,
           "write_keys_count_max": 0,
-          "dir_scan_keys_count": 19,
+          "dir_scan_keys_count": 23,
           "dir_scan_keys_count_min": 15,
-          "dir_scan_keys_count_max": 24
+          "dir_scan_keys_count_max": 25
         }
       },
       "tree_grep_scan": {
         "wall": {
           "n": 25,
-          "p50_ms": 62.3911,
-          "mean_ms": 62.0089,
-          "p95_ms": 71.3771,
-          "min_ms": 53.3783,
-          "max_ms": 81.7,
-          "stdev_ms": 6.035
+          "p50_ms": 63.8324,
+          "mean_ms": 66.926,
+          "p95_ms": 70.3502,
+          "min_ms": 57.9824,
+          "max_ms": 140.4674,
+          "stdev_ms": 15.5945
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 25.9757,
-          "begin_ms": 9.7529,
-          "end_ms": 25.7796,
-          "zfs_snap_ms": 9.0857,
-          "zfs_diff_ms": 23.7003
+          "exec_wall_ms": 29.6511,
+          "begin_ms": 9.6704,
+          "end_ms": 27.0149,
+          "zfs_snap_ms": 8.9139,
+          "zfs_diff_ms": 24.5907
         },
         "raw_events_mean": 484.0,
         "ringbuf_drops_total": 0,
@@ -792,33 +792,33 @@
           ],
           "all_trials_exact": false,
           "any_trial_truncated": false,
-          "read_keys_count": 433,
-          "read_keys_count_min": 426,
-          "read_keys_count_max": 438,
+          "read_keys_count": 431,
+          "read_keys_count_min": 423,
+          "read_keys_count_max": 435,
           "write_keys_count": 0,
           "write_keys_count_min": 0,
           "write_keys_count_max": 0,
-          "dir_scan_keys_count": 16,
-          "dir_scan_keys_count_min": 9,
+          "dir_scan_keys_count": 17,
+          "dir_scan_keys_count_min": 10,
           "dir_scan_keys_count_max": 20
         }
       },
       "large_io_burst": {
         "wall": {
           "n": 10,
-          "p50_ms": 205.2998,
-          "mean_ms": 205.8558,
-          "p95_ms": 228.2477,
-          "min_ms": 193.7287,
-          "max_ms": 228.2477,
-          "stdev_ms": 10.2479
+          "p50_ms": 201.9928,
+          "mean_ms": 204.4633,
+          "p95_ms": 214.3537,
+          "min_ms": 197.4942,
+          "max_ms": 214.3537,
+          "stdev_ms": 5.9277
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 133.2353,
-          "begin_ms": 13.4143,
-          "end_ms": 58.7071,
-          "zfs_snap_ms": 12.73,
-          "zfs_diff_ms": 57.2151
+          "exec_wall_ms": 133.4863,
+          "begin_ms": 11.6254,
+          "end_ms": 58.7232,
+          "zfs_snap_ms": 10.8477,
+          "zfs_diff_ms": 57.1606
         },
         "raw_events_mean": 468.0,
         "ringbuf_drops_total": 0,
@@ -843,19 +843,19 @@
       "pytest_suite": {
         "wall": {
           "n": 10,
-          "p50_ms": 632.0548,
-          "mean_ms": 626.5749,
-          "p95_ms": 698.3257,
-          "min_ms": 508.1767,
-          "max_ms": 698.3257,
-          "stdev_ms": 53.9389
+          "p50_ms": 599.8339,
+          "mean_ms": 590.6856,
+          "p95_ms": 616.4308,
+          "min_ms": 486.4408,
+          "max_ms": 616.4308,
+          "stdev_ms": 37.6007
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 336.4196,
-          "begin_ms": 22.8182,
-          "end_ms": 266.7869,
-          "zfs_snap_ms": 22.1151,
-          "zfs_diff_ms": 266.153
+          "exec_wall_ms": 337.6137,
+          "begin_ms": 9.7777,
+          "end_ms": 242.7091,
+          "zfs_snap_ms": 9.0255,
+          "zfs_diff_ms": 242.025
         },
         "raw_events_mean": 769.7,
         "ringbuf_drops_total": 0,
@@ -872,7 +872,7 @@
           "write_keys_count": 0,
           "write_keys_count_min": 0,
           "write_keys_count_max": 0,
-          "dir_scan_keys_count": 1,
+          "dir_scan_keys_count": 0,
           "dir_scan_keys_count_min": 0,
           "dir_scan_keys_count_max": 2
         }
@@ -880,19 +880,19 @@
       "c_multi_file_build": {
         "wall": {
           "n": 10,
-          "p50_ms": 410.563,
-          "mean_ms": 411.5268,
-          "p95_ms": 438.6,
-          "min_ms": 390.9225,
-          "max_ms": 438.6,
-          "stdev_ms": 13.384
+          "p50_ms": 420.2763,
+          "mean_ms": 421.3627,
+          "p95_ms": 439.9799,
+          "min_ms": 403.8487,
+          "max_ms": 439.9799,
+          "stdev_ms": 11.9118
         },
         "breakdown_mean_ms": {
-          "exec_wall_ms": 311.8214,
-          "begin_ms": 13.8842,
-          "end_ms": 85.2832,
-          "zfs_snap_ms": 13.1776,
-          "zfs_diff_ms": 84.932
+          "exec_wall_ms": 327.1671,
+          "begin_ms": 14.378,
+          "end_ms": 79.2332,
+          "zfs_snap_ms": 13.6607,
+          "zfs_diff_ms": 78.8376
         },
         "raw_events_mean": 925.0,
         "ringbuf_drops_total": 0,

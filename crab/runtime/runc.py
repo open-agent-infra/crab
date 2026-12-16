@@ -28,7 +28,12 @@ from .base import CommandResult, CommandRunner, SubprocessCommandRunner
 from .btrfs_provider import BtrfsProvider
 from .fs_provider import FilesystemProvider
 from .overlay_provider import OverlayProvider
-from .rw_sets import kernel_mkdev, normalize_exec_rw_sets, parse_max_rw_keys
+from .rw_sets import (
+    kernel_mkdev,
+    normalize_exec_rw_sets_full,
+    normalize_workspace_root,
+    parse_max_rw_keys,
+)
 from .zfs_provider import ZfsProvider
 
 logger = logging.getLogger(__name__)
@@ -2581,6 +2586,7 @@ class RuncRuntime(Runtime):
         max_rw_keys: int | str | None = 1024,
         verify_writes_with_zfs: bool = False,
         force_rw_backend: str = "auto",
+        include_tmp_writes: bool = False,
     ) -> SandboxExecResult:
         rw_req_backend = (force_rw_backend or "auto").strip().lower()
         if rw_req_backend not in {"auto", "btf_vfs", "tracepoint_fallback"}:
@@ -2588,12 +2594,13 @@ class RuncRuntime(Runtime):
         parsed_max_rw_keys = parse_max_rw_keys(max_rw_keys) if track_rw_sets else None
 
         scope = self._prepare_exec_scope(sandbox_id, timeout_s=timeout_s)
-        ws_dir = str(workspace_dir or cwd or "/work")
+        ws_dir = normalize_workspace_root(workspace_dir or cwd or "/work")
         rw_exec_id: int | None = None
         rw_ended = False
         rw_defer_begin_pid = False
         rw_deferred_devices: tuple[int, int, int, str] = (0, 0, 0, "")
         rw_device_uncertain = False
+        rw_schema_version = 0
         rw_begin_ms = 0.0
         rw_end_ms = 0.0
         zfs_snap_ms = 0.0
@@ -2609,6 +2616,7 @@ class RuncRuntime(Runtime):
                 caps = self.rw_tracking_capabilities()
                 btf_avail = bool(caps.get("btf_vfs_available", False))
                 helper_running = bool(caps.get("helper_running", False))
+                rw_schema_version = int(caps.get("rw_schema_version", 0) or 0)
                 if helper_running and btf_avail and rw_req_backend in {"auto", "btf_vfs"}:
                     rw_backend_expected = "btf_vfs"
                 elif helper_running:
@@ -2656,6 +2664,7 @@ class RuncRuntime(Runtime):
                                 workspace_dir=ws_dir,
                                 max_keys=int(parsed_max_rw_keys or 0),
                                 backend=rw_req_backend,
+                                include_tmp_writes=bool(include_tmp_writes),
                             )
                             if begin_reply.get("ok"):
                                 rw_exec_id = int(begin_reply["exec_id"])
@@ -2765,6 +2774,7 @@ class RuncRuntime(Runtime):
                     workspace_dir=ws_dir,
                     max_keys=int(parsed_max_rw_keys or 0),
                     backend=rw_req_backend,
+                    include_tmp_writes=bool(include_tmp_writes),
                 )
                 if begin_reply.get("ok"):
                     rw_exec_id = int(begin_reply["exec_id"])
@@ -2780,6 +2790,7 @@ class RuncRuntime(Runtime):
         net_read_keys: tuple[str, ...] | None = None
         net_write_keys: tuple[str, ...] | None = None
         dir_scan_keys: tuple[str, ...] | None = None
+        neg_read_keys: tuple[str, ...] | None = None
         rw_sets_truncated = False
         rw_sets_backend: str | None = None
         rw_sets_exact = False
@@ -2868,31 +2879,48 @@ class RuncRuntime(Runtime):
                         ringbuf_drops = int(end_reply.get("ringbuf_drops", 0) or 0)
                         uncertain_events = int(end_reply.get("uncertain_events", 0) or 0)
                         rw_raw_events = int(end_reply.get("raw_events", 0) or 0)
-                        r_keys, w_keys, d_keys, norm_trunc = normalize_exec_rw_sets(
+                        r_keys, w_keys, d_keys, neg_keys, norm_trunc = normalize_exec_rw_sets_full(
                             end_reply.get("reads") or (),  # type: ignore[arg-type]
                             end_reply.get("writes") or (),  # type: ignore[arg-type]
                             end_reply.get("dirs") or (),  # type: ignore[arg-type]
+                            end_reply.get("neg_reads") or (),  # type: ignore[arg-type]
                             workspace_dir=ws_dir,
                             max_keys=parsed_max_rw_keys,
+                            include_tmp_writes=bool(include_tmp_writes),
                         )
                         if rw_sets_backend == "btf_vfs":
-                            if ringbuf_drops > 0 or uncertain_events > 0 or norm_trunc or rw_defer_begin_pid or rw_device_uncertain:
+                            schema_compatible = (
+                                rw_schema_version >= 2
+                                and "neg_reads" in end_reply
+                                and end_reply.get("has_neg_reads", True) is not False
+                            )
+                            if (
+                                ringbuf_drops > 0
+                                or uncertain_events > 0
+                                or norm_trunc
+                                or rw_defer_begin_pid
+                                or rw_device_uncertain
+                                or not schema_compatible
+                            ):
                                 rw_sets_truncated = bool(ringbuf_drops > 0 or uncertain_events > 0 or norm_trunc)
                                 rw_sets_exact = False
                                 if rw_sets_truncated:
                                     net_read_keys = ()
                                     net_write_keys = ()
                                     dir_scan_keys = ()
+                                    neg_read_keys = ()
                                 else:
                                     net_read_keys = tuple(r_keys)
                                     net_write_keys = tuple(w_keys)
                                     dir_scan_keys = tuple(d_keys)
+                                    neg_read_keys = tuple(neg_keys) if schema_compatible else ()
                             else:
                                 rw_sets_truncated = False
                                 rw_sets_exact = True
                                 net_read_keys = tuple(r_keys)
                                 net_write_keys = tuple(w_keys)
                                 dir_scan_keys = tuple(d_keys)
+                                neg_read_keys = tuple(neg_keys)
                             if snap_id is not None:
                                 t_zd0 = time.perf_counter()
                                 zfs_keys, zfs_trunc = self.finish_exec_write_tracking(
@@ -2901,6 +2929,7 @@ class RuncRuntime(Runtime):
                                     workspace_dir=ws_dir,
                                     max_keys=parsed_max_rw_keys,
                                     collect_diff=True,
+                                    include_tmp_writes=bool(include_tmp_writes),
                                 )
                                 zfs_diff_ms = (time.perf_counter() - t_zd0) * 1000.0
                                 snap_id = None
@@ -2932,6 +2961,7 @@ class RuncRuntime(Runtime):
                                     workspace_dir=ws_dir,
                                     max_keys=parsed_max_rw_keys,
                                     collect_diff=True,
+                                    include_tmp_writes=bool(include_tmp_writes),
                                 )
                                 zfs_diff_ms = (time.perf_counter() - t_zd0) * 1000.0
                                 snap_id = None
@@ -2939,6 +2969,7 @@ class RuncRuntime(Runtime):
                                 norm_trunc or zfs_trunc or ringbuf_drops > 0 or uncertain_events > 0
                             )
                             rw_sets_exact = False
+                            neg_read_keys = ()
                             if rw_sets_truncated:
                                 net_read_keys = ()
                                 net_write_keys = () if zfs_trunc else tuple(zfs_keys)
@@ -2953,6 +2984,7 @@ class RuncRuntime(Runtime):
                         rw_sets_truncated = True
                         net_read_keys = ()
                         dir_scan_keys = ()
+                        neg_read_keys = ()
                         if snap_id is not None:
                             t_zd0 = time.perf_counter()
                             zfs_keys, zfs_trunc = self.finish_exec_write_tracking(
@@ -2961,6 +2993,7 @@ class RuncRuntime(Runtime):
                                 workspace_dir=ws_dir,
                                 max_keys=parsed_max_rw_keys,
                                 collect_diff=True,
+                                include_tmp_writes=bool(include_tmp_writes),
                             )
                             zfs_diff_ms = (time.perf_counter() - t_zd0) * 1000.0
                             snap_id = None
@@ -3111,6 +3144,7 @@ class RuncRuntime(Runtime):
             net_read_keys=net_read_keys,
             net_write_keys=net_write_keys,
             dir_scan_keys=dir_scan_keys,
+            neg_read_keys=neg_read_keys,
             rw_sets_truncated=rw_sets_truncated,
             rw_sets_backend=rw_sets_backend,
             rw_sets_exact=rw_sets_exact,
@@ -3131,6 +3165,7 @@ class RuncRuntime(Runtime):
         workspace_dir: str = "/work",
         max_keys: int | None = 1024,
         collect_diff: bool = True,
+        include_tmp_writes: bool = False,
     ) -> tuple[list[str], bool]:
         return self._fs.finish_exec_write_tracking(
             sandbox_id,
@@ -3138,6 +3173,7 @@ class RuncRuntime(Runtime):
             workspace_dir=workspace_dir,
             max_keys=max_keys,
             collect_diff=collect_diff,
+            include_tmp_writes=include_tmp_writes,
         )
 
     def stream_exec(

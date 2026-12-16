@@ -275,8 +275,9 @@ class FilesystemProvider(ABC):
         workspace_dir: str = "/work",
         max_keys: int | None = 1024,
         collect_diff: bool = True,
+        include_tmp_writes: bool = False,
     ) -> tuple[list[str], bool]:
         """Compute changed deliverable paths since ``snapshot_id`` and always
         destroy the transient snapshot. Returns ``(write_keys, truncated)``."""
-        _ = (sandbox_id, snapshot_id, workspace_dir, max_keys, collect_diff)
+        _ = (sandbox_id, snapshot_id, workspace_dir, max_keys, collect_diff, include_tmp_writes)
         return ([], True)

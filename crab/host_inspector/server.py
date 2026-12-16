@@ -192,6 +192,65 @@ class HostInspectorDaemon:
     def stop(self) -> None:
         self._fs_monitor.stop()
 
+    def capabilities(self) -> dict[str, object]:
+        if hasattr(self._fs_monitor, "capabilities"):
+            return dict(self._fs_monitor.capabilities())
+        return {"btf_vfs_available": False, "helper_running": False}
+
+    def begin_exec_rw(
+        self,
+        *,
+        sandbox_id: str,
+        exec_cgroup_id: int = 0,
+        root_pid: int = 0,
+        rootfs_s_dev: int = 0,
+        workspace_s_dev: int = 0,
+        workspace_root_ino: int = 0,
+        rootfs_mountpoint: str = "",
+        workspace_dir: str = "/work",
+        max_keys: int = 0,
+        backend: str = "auto",
+        include_tmp_writes: bool = False,
+    ) -> dict[str, object]:
+        if not hasattr(self._fs_monitor, "begin_exec_rw"):
+            return {"ok": False, "exec_id": 0, "backend": "unavailable"}
+        return dict(
+            self._fs_monitor.begin_exec_rw(
+                sandbox_id=sandbox_id,
+                exec_cgroup_id=exec_cgroup_id,
+                root_pid=root_pid,
+                rootfs_s_dev=rootfs_s_dev,
+                workspace_s_dev=workspace_s_dev,
+                workspace_root_ino=workspace_root_ino,
+                rootfs_mountpoint=rootfs_mountpoint,
+                workspace_dir=workspace_dir,
+                max_keys=max_keys,
+                backend=backend,
+                include_tmp_writes=include_tmp_writes,
+            )
+        )
+
+    def end_exec_rw(
+        self,
+        exec_id: int,
+        *,
+        collect: bool = True,
+    ) -> dict[str, object]:
+        if not hasattr(self._fs_monitor, "end_exec_rw"):
+            return {
+                "ok": False,
+                "exec_id": int(exec_id),
+                "backend": "unavailable",
+                "ringbuf_drops": 0,
+                "uncertain_events": 1,
+                "raw_events": 0,
+                "reads": [],
+                "writes": [],
+                "dirs": [],
+                "neg_reads": [],
+            }
+        return dict(self._fs_monitor.end_exec_rw(int(exec_id), collect=collect))
+
     def register(
         self,
         sandbox_id: str,
@@ -210,7 +269,9 @@ class HostInspectorDaemon:
             with self._records_lock:
                 previous = self._records.get(sandbox_id)
         all_current_pids = list_cgroup_pids(resolved.cgroup_path)
-        tracked_pids, ignored_pids, fs_ignored_pids = self._split_pids(all_current_pids, parsed_ignore_rules)
+        tracked_pids, ignored_pids, fs_ignored_pids = self._split_pids(
+            all_current_pids, parsed_ignore_rules, init_pid=resolved.init_pid
+        )
         record = SandboxRecord(
             sandbox_id=sandbox_id,
             runtime=runtime,
@@ -329,7 +390,7 @@ class HostInspectorDaemon:
             resolved = self._resolver.resolve(record.runtime, record.object_id)
             all_current_pids = list_cgroup_pids(resolved.cgroup_path)
             tracked_pids, ignored_pids, fs_ignored_pids = self._split_pids(
-                all_current_pids, parsed_ignore_rules
+                all_current_pids, parsed_ignore_rules, init_pid=resolved.init_pid
             )
             # Drop any baseline entries that are now ignored under the new
             # rules; otherwise `tracked_pids != baseline_pids` would latch
@@ -375,6 +436,47 @@ class HostInspectorDaemon:
             len(ignored_pids),
         )
         return response
+
+    def mark_filesystem_changed(
+        self,
+        sandbox_id: str,
+        *,
+        reason: str,
+    ) -> dict[str, object]:
+        """Latch a conservative dirty marker until the next reset.
+
+        The kernel monitor keys filesystem events by the task's current
+        cgroup ID.  A timeout-isolated exec runs in a child cgroup, so its
+        events cannot be matched to the sandbox's registered parent cgroup.
+        Recording one synthetic unresolved event avoids a false-clean result;
+        the authoritative backend diff still determines the actual changes.
+        """
+
+        when = utc_now()
+        marker = {
+            "kind": "conservative_invalidation",
+            "counts_as_change": True,
+            "reason": str(reason),
+            "timestamp": when.isoformat(),
+        }
+        sandbox_lock = self._sandbox_lock(sandbox_id)
+        with sandbox_lock:
+            with self._records_lock:
+                existing = self._records.get(sandbox_id)
+                if existing is None:
+                    raise KeyError(sandbox_id)
+            unresolved = [*existing.unreconciled_fs_events, marker]
+            if len(unresolved) > _RECENT_EVENT_LIMIT:
+                unresolved = unresolved[-_RECENT_EVENT_LIMIT:]
+            updated = replace(
+                existing,
+                filesystem_changed=True,
+                observed_at=max(existing.observed_at or when, when),
+                unreconciled_fs_events=unresolved,
+            )
+            with self._records_lock:
+                self._records[sandbox_id] = updated
+            return self._record_to_response(updated)
 
     def status(self, sandbox_id: str) -> dict[str, object]:
         # Drain in-flight BPF events before reading state. Under load the
@@ -445,7 +547,9 @@ class HostInspectorDaemon:
             resolved = self._resolver.resolve(record.runtime, record.object_id)
             resolve_ms = (time.monotonic() - resolve_start) * 1000.0
             all_current_pids = list_cgroup_pids(resolved.cgroup_path)
-            tracked_pids, ignored_pids, fs_ignored_pids = self._split_pids(all_current_pids, record.ignore_process_rules)
+            tracked_pids, ignored_pids, fs_ignored_pids = self._split_pids(
+                all_current_pids, record.ignore_process_rules, init_pid=resolved.init_pid
+            )
             dirty = dirty_pids(tracked_pids)
             live_dirty_entries = self._reconcile_live_dirty_entries(record.live_dirty_entries, resolved.init_pid)
             filesystem_changed = bool(live_dirty_entries) or any(
@@ -594,9 +698,18 @@ class HostInspectorDaemon:
             resolved = self._resolver.resolve(existing.runtime, existing.object_id)
             resolve_ms = (time.monotonic() - resolve_start) * 1000.0
             all_current_pids = list_cgroup_pids(resolved.cgroup_path)
-            tracked_pids, ignored_pids, fs_ignored_pids = self._split_pids(all_current_pids, existing.ignore_process_rules)
+            tracked_pids, ignored_pids, fs_ignored_pids = self._split_pids(
+                all_current_pids, existing.ignore_process_rules, init_pid=resolved.init_pid
+            )
             soft_dirty_start = time.monotonic()
-            baseline_pids = reset_soft_dirty_for_pids(tracked_pids)
+            # When this reset follows a full process checkpoint, CRIU dumped
+            # the tasks with --leave-running; its parasite/resume writes can
+            # leave a few residual soft-dirty pages that land around this
+            # clear. Stabilize (re-clear until clean or attempts exhausted) so
+            # an otherwise idle checkpointed sandbox does not latch a false
+            # process_changed=True. Genuinely busy processes keep re-dirtying
+            # and are still reported by the next status() poll.
+            baseline_pids = reset_soft_dirty_for_pids(tracked_pids, stabilize=captures_process)
             soft_dirty_ms = (time.monotonic() - soft_dirty_start) * 1000.0
 
             # When this reset follows a full process checkpoint, snapshot
@@ -1288,6 +1401,8 @@ class HostInspectorDaemon:
         self,
         pids: set[int],
         ignore_process_rules,
+        *,
+        init_pid: int | None = None,
     ) -> tuple[set[int], set[int], set[int]]:
         """Split `pids` into (tracked, ignored, fs_ignored).
 
@@ -1308,7 +1423,10 @@ class HostInspectorDaemon:
             return tracked, ignored, fs_ignored
         for pid in sorted(pids):
             matched_any, matched_fs = classify_pid_against_rules(
-                pid, ignore_process_rules, cache=self._pid_identity_cache,
+                pid,
+                ignore_process_rules,
+                init_pid=init_pid,
+                cache=self._pid_identity_cache,
             )
             if matched_any:
                 ignored.add(pid)
@@ -1403,6 +1521,9 @@ class HostInspectorServer:
                     if self.path == "/healthz":
                         self._write_json(HTTPStatus.OK, {"ok": True})
                         return
+                    if self.path == "/capabilities":
+                        self._write_json(HTTPStatus.OK, {"ok": True, **daemon.capabilities()})
+                        return
                     self._write_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
                 except _ClientDisconnectedError:
                     logger.debug("Host inspector client disconnected during GET response")
@@ -1439,6 +1560,16 @@ class HostInspectorServer:
                         logger.debug(f"host-inspector: reset {payload=} {result=}")
                         self._write_json(HTTPStatus.OK, {"ok": True, "status": result})
                         return
+                    if self.path == "/mark_filesystem_changed":
+                        payload = self._read_json()
+                        result = daemon.mark_filesystem_changed(
+                            str(payload["sandbox_id"]),
+                            reason=str(payload.get("reason") or "external"),
+                        )
+                        self._write_json(
+                            HTTPStatus.OK, {"ok": True, "status": result}
+                        )
+                        return
                     if self.path == "/unregister":
                         payload = self._read_json()
                         result = daemon.unregister(str(payload["sandbox_id"]))
@@ -1454,6 +1585,31 @@ class HostInspectorServer:
                         )
                         logger.debug(f"host-inspector: update_filters {payload=} {result=}")
                         self._write_json(HTTPStatus.OK, {"ok": True, "status": result})
+                        return
+                    if self.path == "/exec_rw/begin":
+                        payload = self._read_json()
+                        result = daemon.begin_exec_rw(
+                            sandbox_id=str(payload.get("sandbox_id") or ""),
+                            exec_cgroup_id=int(payload.get("exec_cgroup_id") or 0),
+                            root_pid=int(payload.get("root_pid") or 0),
+                            rootfs_s_dev=int(payload.get("rootfs_s_dev") or 0),
+                            workspace_s_dev=int(payload.get("workspace_s_dev") or 0),
+                            workspace_root_ino=int(payload.get("workspace_root_ino") or 0),
+                            rootfs_mountpoint=str(payload.get("rootfs_mountpoint") or ""),
+                            workspace_dir=str(payload.get("workspace_dir") or "/work"),
+                            max_keys=int(payload.get("max_keys") or 0),
+                            backend=str(payload.get("backend") or "auto"),
+                            include_tmp_writes=bool(payload.get("include_tmp_writes", False)),
+                        )
+                        self._write_json(HTTPStatus.OK, result)
+                        return
+                    if self.path == "/exec_rw/end":
+                        payload = self._read_json()
+                        result = daemon.end_exec_rw(
+                            int(payload["exec_id"]),
+                            collect=bool(payload.get("collect", True)),
+                        )
+                        self._write_json(HTTPStatus.OK, result)
                         return
                     self._write_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
                 except KeyError as exc:

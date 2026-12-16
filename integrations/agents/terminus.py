@@ -12,6 +12,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from crab.runtime.init_binary import (
+    CRAB_INIT_ARGS,
+    CRAB_INIT_CONTAINER_PATH,
+    crab_init_ignore_rules,
+    ensure_crab_init_binary,
+    install_crab_init_into_rootfs,
+    sleep_infinity_ignore_rules,
+)
 from integrations.sandboxes.runtime import bundle as sandbox_bundle
 
 from .base import BaseAgent, TaskConfig, TaskDescription
@@ -978,6 +986,12 @@ class TerminusAgent(BaseAgent):
                 "{'terminus_trace_replay', 'terminus_spec_trace_replay'}"
             )
 
+    def _resolve_init_binary(self) -> Path | None:
+        if not getattr(self, "_crab_init_binary_resolved", False):
+            self._crab_init_binary = ensure_crab_init_binary()
+            self._crab_init_binary_resolved = True
+        return getattr(self, "_crab_init_binary", None)
+
     def configure_bundle(self) -> None:
         config_path = self.sandbox.bundle_dir / "config.json"
         if not config_path.exists():
@@ -1006,7 +1020,14 @@ class TerminusAgent(BaseAgent):
             env_overrides.insert(
                 1, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
             )
-        process["args"] = ["/bin/sh", "-c", "exec /bin/sleep infinity >/dev/null 2>&1"]
+        init_bin = self._resolve_init_binary()
+        if init_bin is not None:
+            rootfs_dir = self.sandbox.bundle_dir / "rootfs"
+            if rootfs_dir.is_dir():
+                install_crab_init_into_rootfs(init_bin, rootfs_dir)
+            process["args"] = list(CRAB_INIT_ARGS)
+        else:
+            process["args"] = ["/bin/sh", "-c", "exec /bin/sleep infinity >/dev/null 2>&1"]
         process["terminal"] = False
         if not isinstance(process.get("cwd"), str) or not process["cwd"].strip():
             process["cwd"] = "/app"
@@ -1020,9 +1041,15 @@ class TerminusAgent(BaseAgent):
         return dirs
 
     def extra_launch_metadata(self) -> dict[str, object]:
-        return {
+        init_bin = self._resolve_init_binary()
+        init_rules = (
+            crab_init_ignore_rules()
+            if init_bin is not None
+            else sleep_infinity_ignore_rules()
+        )
+        metadata: dict[str, object] = {
             "host_inspector_ignore_process_rules": [
-                {"executable_basename": "sleep"},
+                *init_rules,
                 # Persistent tmux server (and any short-lived `tmux send-keys`
                 # client) forks/respawns on every tool call. The rule below
                 # uses scope="all" because tmux's own filesystem activity
@@ -1133,6 +1160,15 @@ class TerminusAgent(BaseAgent):
                 # {"executable_basename": "cc1",  "ancestor_executable_basename": "tmux", "scope": "process_only"},
             ]
         }
+        if init_bin is not None:
+            metadata["rootfs_copy_paths"] = [
+                {
+                    "source": str(init_bin),
+                    "destination": CRAB_INIT_CONTAINER_PATH,
+                    "replace": True,
+                }
+            ]
+        return metadata
 
     def perform_task(self) -> None:
         if self.runtime is None:

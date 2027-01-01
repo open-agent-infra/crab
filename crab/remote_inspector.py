@@ -28,6 +28,7 @@ class HostInspectorServiceClient:
     # bound, a sync that legitimately completes just under 5s still
     # races the client into a TimeoutError.
     timeout_s: float = 15.0
+    local_daemon: object | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -36,8 +37,80 @@ class HostInspectorServiceClient:
             ThreadLocalHttpClient(self.base_url, timeout_seconds=self.timeout_s),
         )
 
+    def _get(self, path: str) -> dict[str, object]:
+        return self._http_client.get_json(path)
+
     def _post(self, path: str, payload: dict[str, object]) -> dict[str, object]:
         return self._http_client.post_json(path, payload)
+
+    def capabilities(self) -> dict[str, object]:
+        if self.local_daemon is not None and hasattr(self.local_daemon, "capabilities"):
+            return dict(self.local_daemon.capabilities())  # type: ignore[union-attr]
+        return self._get("/capabilities")
+
+    def begin_exec_rw(
+        self,
+        *,
+        sandbox_id: SandboxId | str,
+        exec_cgroup_id: int = 0,
+        root_pid: int = 0,
+        rootfs_s_dev: int = 0,
+        workspace_s_dev: int = 0,
+        workspace_root_ino: int = 0,
+        rootfs_mountpoint: str = "",
+        workspace_dir: str = "/work",
+        max_keys: int = 0,
+        backend: str = "auto",
+        include_tmp_writes: bool = False,
+    ) -> dict[str, object]:
+        if self.local_daemon is not None and hasattr(self.local_daemon, "begin_exec_rw"):
+            return dict(
+                self.local_daemon.begin_exec_rw(  # type: ignore[union-attr]
+                    sandbox_id=str(sandbox_id),
+                    exec_cgroup_id=int(exec_cgroup_id),
+                    root_pid=int(root_pid),
+                    rootfs_s_dev=int(rootfs_s_dev),
+                    workspace_s_dev=int(workspace_s_dev),
+                    workspace_root_ino=int(workspace_root_ino),
+                    rootfs_mountpoint=rootfs_mountpoint,
+                    workspace_dir=workspace_dir,
+                    max_keys=int(max_keys) if max_keys and int(max_keys) > 0 else 0,
+                    backend=backend,
+                    include_tmp_writes=bool(include_tmp_writes),
+                )
+            )
+        return self._post(
+            "/exec_rw/begin",
+            {
+                "sandbox_id": str(sandbox_id),
+                "exec_cgroup_id": int(exec_cgroup_id),
+                "root_pid": int(root_pid),
+                "rootfs_s_dev": int(rootfs_s_dev),
+                "workspace_s_dev": int(workspace_s_dev),
+                "workspace_root_ino": int(workspace_root_ino),
+                "rootfs_mountpoint": rootfs_mountpoint,
+                "workspace_dir": workspace_dir,
+                "max_keys": int(max_keys) if max_keys and int(max_keys) > 0 else 0,
+                "backend": backend,
+                "include_tmp_writes": bool(include_tmp_writes),
+            },
+        )
+
+    def end_exec_rw(
+        self,
+        exec_id: int,
+        *,
+        collect: bool = True,
+    ) -> dict[str, object]:
+        if self.local_daemon is not None and hasattr(self.local_daemon, "end_exec_rw"):
+            return dict(self.local_daemon.end_exec_rw(int(exec_id), collect=collect))  # type: ignore[union-attr]
+        return self._post(
+            "/exec_rw/end",
+            {
+                "exec_id": int(exec_id),
+                "collect": bool(collect),
+            },
+        )
 
     def register_sandbox(
         self,
@@ -56,7 +129,20 @@ class HostInspectorServiceClient:
         return self._post("/register", payload)
 
     def unregister_sandbox(self, sandbox_id: SandboxId) -> dict[str, object]:
-        return self._post("/unregister", {"sandbox_id": str(sandbox_id)})
+        try:
+            return self._post("/unregister", {"sandbox_id": str(sandbox_id)})
+        except HttpStatusError as exc:
+            if exc.status_code != 404:
+                raise
+            # Teardown and create rollback are deliberately idempotent.  A
+            # missing registration means the desired postcondition already
+            # holds (including failures that happen before register()).
+            return {
+                "ok": True,
+                "sandbox_id": str(sandbox_id),
+                "unregistered": False,
+                "already_absent": True,
+            }
 
     def update_filters(
         self,
@@ -94,6 +180,31 @@ class HostInspectorServiceClient:
         if captures_process:
             payload["captures_process"] = True
         return self._post("/reset", payload)
+
+    def mark_filesystem_changed(
+        self,
+        sandbox_id: SandboxId,
+        *,
+        reason: str,
+    ) -> dict[str, object]:
+        """Conservatively invalidate the filesystem-clean baseline.
+
+        This is used when a command intentionally runs in a descendant
+        cgroup that the eBPF monitor cannot attribute to the sandbox's
+        registered parent cgroup.  The marker is cleared by the same reset
+        that clears ordinary filesystem events after a checkpoint.
+        """
+        if self.local_daemon is not None and hasattr(self.local_daemon, "mark_filesystem_changed"):
+            return dict(
+                self.local_daemon.mark_filesystem_changed(  # type: ignore[union-attr]
+                    str(sandbox_id),
+                    reason=str(reason),
+                )
+            )
+        return self._post(
+            "/mark_filesystem_changed",
+            {"sandbox_id": str(sandbox_id), "reason": str(reason)},
+        )
 
     def close(self) -> None:
         self._http_client.close()

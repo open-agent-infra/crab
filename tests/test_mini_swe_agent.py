@@ -411,7 +411,14 @@ class MiniSweAgentTests(unittest.TestCase):
 
             payload = json.loads((bundle_dir / "config.json").read_text(encoding="utf-8"))
             process = payload["process"]
-            self.assertEqual(process["args"], ["/bin/sh", "-c", "exec /bin/sleep infinity >/dev/null 2>&1"])
+            init_bin = agent._resolve_init_binary()
+            if init_bin is not None:
+                self.assertEqual(process["args"], ["/.crab-init"])
+            else:
+                self.assertEqual(
+                    process["args"],
+                    ["/bin/sh", "-c", "exec /bin/sleep infinity >/dev/null 2>&1"],
+                )
             self.assertEqual(process["cwd"], "/testbed")
             self.assertFalse(process["terminal"])
             env = process["env"]
@@ -423,10 +430,40 @@ class MiniSweAgentTests(unittest.TestCase):
             )
             self.assertIn("TZ=Etc/UTC", env)
             self.assertIn("testbed", agent.rootfs_init_dirs())
-            self.assertEqual(
-                agent.extra_launch_metadata(),
-                {"host_inspector_ignore_process_rules": [{"executable_basename": "sleep"}]},
-            )
+            if init_bin is not None:
+                self.assertEqual(
+                    agent.extra_launch_metadata(),
+                    {
+                        "rootfs_copy_paths": [
+                            {
+                                "source": str(init_bin),
+                                "destination": "/.crab-init",
+                                "replace": True,
+                            }
+                        ],
+                        "host_inspector_ignore_process_rules": [
+                            {
+                                "executable_basename": ".crab-init",
+                                "scope": "process_only",
+                                "init_only": True,
+                            }
+                        ],
+                    },
+                )
+            else:
+                self.assertEqual(
+                    agent.extra_launch_metadata(),
+                    {
+                        "host_inspector_ignore_process_rules": [
+                            {"cmdline_contains": ["sleep infinity"], "scope": "process_only"},
+                            {
+                                "executable_basename": "sleep",
+                                "cmdline_contains": ["infinity"],
+                                "scope": "process_only",
+                            },
+                        ]
+                    },
+                )
 
     def test_configure_bundle_sets_default_path_when_bundle_env_has_no_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

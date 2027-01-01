@@ -1,0 +1,2335 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Crab 沙箱命令执行与内核 eBPF 读写追踪性能报告</title>
+  <style>
+    /* =====================================================================
+       1. Self-Contained Design System Tokens (Light & Dark Themes)
+       Zero external CDN or Antigravity host CSS variable dependencies.
+       ===================================================================== */
+    :root,
+    [data-theme="light"] {
+      --bg: #f4f6fb;
+      --card: #ffffff;
+      --surface: #f8fafc;
+      --thead: #f1f5f9;
+      --border: #dce3ee;
+      --border-soft: #e8edf5;
+      --fg: #0f172a;
+      --muted: #526075;
+      --code-bg: #eef2f8;
+      --code-fg: #1d4ed8;
+
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --primary-soft: rgba(37, 99, 235, 0.10);
+      --primary-ring: rgba(37, 99, 235, 0.28);
+
+      --success: #059669;
+      --success-soft: rgba(5, 150, 105, 0.12);
+      --warning: #d97706;
+      --warning-soft: rgba(217, 119, 6, 0.14);
+      --error: #dc2626;
+      --error-soft: rgba(220, 38, 38, 0.12);
+      --accent: #7c3aed;
+      --accent-soft: rgba(124, 58, 237, 0.12);
+
+      /* 6 vivid, colorblind-friendly chart series */
+      --chart-1: #64748b; /* 裸机直跑（无容器） */
+      --chart-2: #0284c7; /* 普通沙箱（改造前） */
+      --chart-3: #0d9488; /* 普通沙箱（改造后·关追踪） */
+      --chart-4: #d97706; /* 旧方案：ZFS 快照（仅记写） */
+      --chart-5: #059669; /* ★ 新方案：eBPF 实时追踪 */
+      --chart-6: #e11d48; /* 兼容兜底：无 BTF 回退 */
+
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 6px 20px rgba(15, 23, 42, 0.07);
+      --tooltip-bg: #0f172a;
+      --tooltip-fg: #f8fafc;
+    }
+
+    [data-theme="dark"] {
+      --bg: #0b1120;
+      --card: #111827;
+      --surface: #172033;
+      --thead: #1e293b;
+      --border: #27354d;
+      --border-soft: #1f2b40;
+      --fg: #f1f5f9;
+      --muted: #94a3b8;
+      --code-bg: #0f172a;
+      --code-fg: #93c5fd;
+
+      --primary: #3b82f6;
+      --primary-fg: #ffffff;
+      --primary-soft: rgba(59, 130, 246, 0.16);
+      --primary-ring: rgba(59, 130, 246, 0.40);
+
+      --success: #34d399;
+      --success-soft: rgba(52, 211, 153, 0.15);
+      --warning: #fbbf24;
+      --warning-soft: rgba(251, 191, 36, 0.16);
+      --error: #f87171;
+      --error-soft: rgba(248, 113, 113, 0.15);
+      --accent: #a78bfa;
+      --accent-soft: rgba(167, 139, 250, 0.16);
+
+      --chart-1: #94a3b8;
+      --chart-2: #38bdf8;
+      --chart-3: #2dd4bf;
+      --chart-4: #fbbf24;
+      --chart-5: #10b981;
+      --chart-6: #fb7185;
+
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+      --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42);
+      --tooltip-bg: #f8fafc;
+      --tooltip-fg: #0f172a;
+    }
+
+    /* =====================================================================
+       2. Base Reset & Typography
+       ===================================================================== */
+    *, *::before, *::after { box-sizing: border-box; }
+    html { font-size: 14px; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Inter, Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    code, .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    .inline-code {
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--code-bg);
+      color: var(--code-fg);
+      font-size: 12px;
+      border: 1px solid var(--border-soft);
+    }
+    .code-block {
+      display: block;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--code-bg);
+      color: var(--code-fg);
+      border: 1px solid var(--border-soft);
+      font-size: 12px;
+      word-break: break-all;
+      white-space: pre-wrap;
+    }
+    h1, h2, h3, p { margin: 0; }
+    button, input, select { font-family: inherit; color: inherit; }
+
+    /* =====================================================================
+       3. Layout Primitives
+       ===================================================================== */
+    .container {
+      max-width: 1360px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: var(--shadow-sm);
+    }
+    .card-pad { padding: 20px; }
+    .surface-box {
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border-soft);
+      margin-bottom: 16px;
+    }
+    .section-title { font-size: 17px; font-weight: 700; letter-spacing: -0.01em; }
+    .section-sub { font-size: 12.5px; color: var(--muted); margin-top: 3px; }
+    .sub-title { font-size: 14.5px; font-weight: 700; margin-bottom: 10px; }
+
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    .grid-5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+    .grid-6 { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .grid-2-1 { display: grid; grid-template-columns: minmax(0, 1.95fr) minmax(0, 1.05fr); gap: 16px; align-items: start; }
+    .grid-3-2 { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+
+    .stack-sm { display: flex; flex-direction: column; gap: 8px; }
+    .stack-md { display: flex; flex-direction: column; gap: 14px; }
+    .row-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .row-between { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    .scroll-x { overflow-x: auto; width: 100%; }
+    .hidden { display: none !important; }
+
+    /* =====================================================================
+       4. Header, Guide Panel, Badges, KPI Cards, Tabs & Controls
+       ===================================================================== */
+    .hero-header {
+      background: linear-gradient(135deg, var(--card) 0%, var(--surface) 100%);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px 24px;
+      box-shadow: var(--shadow-md);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .hero-title { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.25; }
+    .hero-desc { font-size: 13.5px; color: var(--muted); max-width: 960px; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .badge-success { background: var(--success-soft); color: var(--success); border-color: color-mix(in srgb, var(--success) 30%, transparent); }
+    .badge-primary { background: var(--primary-soft); color: var(--primary); border-color: color-mix(in srgb, var(--primary) 28%, transparent); }
+    .badge-warning { background: var(--warning-soft); color: var(--warning); border-color: color-mix(in srgb, var(--warning) 30%, transparent); }
+    .badge-accent  { background: var(--accent-soft);  color: var(--accent);  border-color: color-mix(in srgb, var(--accent) 30%, transparent); }
+    .badge-neutral { background: var(--surface);      color: var(--muted);   border-color: var(--border); }
+
+    .meta-tile {
+      background: var(--card);
+      border: 1px solid var(--border-soft);
+      border-radius: 10px;
+      padding: 9px 12px;
+      min-width: 0;
+    }
+    .meta-label { font-size: 12px; color: var(--muted); }
+    .meta-val { font-size: 12.5px; font-weight: 600; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .kpi-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 18px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      position: relative;
+      overflow: hidden;
+    }
+    .kpi-card::before {
+      content: "";
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      height: 3px;
+      background: var(--kpi-accent, var(--primary));
+    }
+    .kpi-value { font-size: 25px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.15; }
+    .kpi-note { font-size: 12px; color: var(--muted); line-height: 1.55; }
+
+    /* Guide details card */
+    details.guide-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: var(--shadow-sm);
+      overflow: hidden;
+    }
+    details.guide-card summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 15px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-weight: 700;
+      font-size: 15px;
+      background: var(--surface);
+      border-bottom: 1px solid transparent;
+      user-select: none;
+    }
+    details.guide-card[open] summary {
+      border-bottom-color: var(--border-soft);
+    }
+    details.guide-card summary::-webkit-details-marker { display: none; }
+    .guide-toggle-hint { font-size: 12px; font-weight: 500; color: var(--primary); }
+    .guide-body { padding: 18px 20px; display: flex; flex-direction: column; gap: 16px; }
+    .mode-card {
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: 10px;
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .mode-card-hero {
+      border-color: color-mix(in srgb, var(--success) 45%, var(--border));
+      background: color-mix(in srgb, var(--success-soft) 55%, var(--surface));
+    }
+
+    /* Waterfall ablation visual */
+    .wf-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(80px, 1.15fr) 78px;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+    }
+    .wf-track {
+      height: 14px;
+      background: var(--border-soft);
+      border-radius: 4px;
+      overflow: hidden;
+      position: relative;
+    }
+    .wf-bar {
+      height: 100%;
+      border-radius: 4px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--fg);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+    .btn:hover { border-color: var(--primary); background: var(--primary-soft); }
+    .btn-active {
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-color: var(--primary);
+      font-weight: 600;
+    }
+    .btn-active:hover { background: var(--primary); opacity: 0.92; }
+    .btn-sm { padding: 4px 10px; }
+
+    .tab-bar {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0 12px;
+      display: flex;
+      gap: 4px;
+      overflow-x: auto;
+      white-space: nowrap;
+      box-shadow: var(--shadow-sm);
+    }
+    .tab-btn {
+      background: transparent;
+      border: none;
+      border-bottom: 3px solid transparent;
+      padding: 13px 14px 11px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--muted);
+      cursor: pointer;
+      transition: color 0.15s ease, border-color 0.15s ease;
+    }
+    .tab-btn:hover { color: var(--fg); }
+    .tab-btn.active {
+      color: var(--primary);
+      border-bottom-color: var(--primary);
+      font-weight: 700;
+    }
+
+    .mode-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 12px;
+      cursor: pointer;
+      transition: opacity 0.15s ease, border-color 0.15s ease;
+    }
+    .mode-pill.off { opacity: 0.42; background: transparent; }
+    .swatch { width: 11px; height: 11px; border-radius: 3px; display: inline-block; flex-shrink: 0; }
+
+    .pipe-node {
+      text-align: left;
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .pipe-node:hover { border-color: var(--primary); transform: translateY(-1px); }
+    .pipe-node.active {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+      box-shadow: 0 0 0 3px var(--primary-ring);
+    }
+
+    .input, .select {
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--fg);
+      font-size: 12.5px;
+      outline: none;
+    }
+    .input:focus, .select:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-ring); }
+
+    /* =====================================================================
+       5. Tables
+       ===================================================================== */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--card);
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    thead { background: var(--thead); color: var(--muted); }
+    th {
+      padding: 10px 12px;
+      font-weight: 600;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    td {
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border-soft);
+      vertical-align: middle;
+    }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover { background: var(--surface); }
+    tbody tr.row-selected { background: var(--primary-soft); }
+    .ta-left { text-align: left; }
+    .ta-right { text-align: right; }
+    .ta-center { text-align: center; }
+    .sortable { cursor: pointer; user-select: none; }
+    .sortable:hover { color: var(--fg); }
+
+    /* =====================================================================
+       6. Metric Tiles, Callouts, Tooltip & SVG
+       ===================================================================== */
+    .mini-stat {
+      background: var(--card);
+      border: 1px solid var(--border-soft);
+      border-radius: 10px;
+      padding: 11px 13px;
+    }
+    .mini-stat-label { font-size: 12px; color: var(--muted); }
+    .mini-stat-val { font-size: 14px; font-weight: 700; margin-top: 2px; }
+
+    .callout-warn {
+      background: var(--warning-soft);
+      border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+      border-radius: 10px;
+      padding: 11px 13px;
+      font-size: 12.5px;
+    }
+    .callout-info {
+      background: var(--primary-soft);
+      border: 1px solid color-mix(in srgb, var(--primary) 30%, transparent);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 12.5px;
+    }
+    .callout-success {
+      background: var(--success-soft);
+      border: 1px solid color-mix(in srgb, var(--success) 32%, transparent);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 12.5px;
+    }
+    .gate-tile {
+      border-radius: 10px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+    }
+    .gate-ok { background: var(--success-soft); border-color: color-mix(in srgb, var(--success) 32%, transparent); }
+    .gate-info { background: var(--primary-soft); border-color: color-mix(in srgb, var(--primary) 30%, transparent); }
+
+    .txt-success { color: var(--success); }
+    .txt-warning { color: var(--warning); }
+    .txt-primary { color: var(--primary); }
+    .txt-muted   { color: var(--muted); }
+    .fw-bold     { font-weight: 700; }
+
+    #chartTooltip {
+      position: fixed;
+      z-index: 9999;
+      pointer-events: none;
+      background: var(--tooltip-bg);
+      color: var(--tooltip-fg);
+      padding: 9px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      line-height: 1.5;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.28);
+      max-width: 320px;
+      opacity: 0;
+      transition: opacity 0.1s ease;
+    }
+    svg text { user-select: none; }
+    .svg-hoverable { cursor: pointer; transition: opacity 0.12s ease; }
+    .svg-hoverable:hover { opacity: 1 !important; filter: brightness(1.06); }
+
+    footer {
+      text-align: center;
+      font-size: 12px;
+      color: var(--muted);
+      padding: 8px 0 20px;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    /* =====================================================================
+       7. Responsive Breakpoints & Print Styles
+       ===================================================================== */
+    @media (max-width: 1120px) {
+      .grid-2-1, .grid-3-2 { grid-template-columns: 1fr; }
+      .grid-6 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    @media (max-width: 960px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 860px) {
+      .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 680px) {
+      .hero-top { flex-direction: column; align-items: stretch !important; }
+    }
+    @media (max-width: 560px) {
+      body { padding: 12px; }
+      .hero-header, .card-pad { padding: 14px; }
+      .hero-title { font-size: 19px; }
+      .grid-4, .grid-3, .grid-6 { grid-template-columns: 1fr; }
+      .grid-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .wf-row { grid-template-columns: 1fr; gap: 4px; }
+    }
+    @media print {
+      body { background: #ffffff; padding: 0; }
+      .no-print { display: none !important; }
+      .report-section { display: block !important; break-inside: avoid; margin-bottom: 16px; }
+      .card, .hero-header { box-shadow: none; }
+    }
+  </style>
+</head>
+<body>
+  <div id="chartTooltip"></div>
+
+  <div class="container">
+    <!-- Hero Header -->
+    <header class="hero-header">
+      <div class="row-between hero-top" style="align-items:flex-start;">
+        <div class="stack-sm" style="min-width:0; flex:1 1 320px;">
+          <div class="row-wrap">
+            <span class="badge badge-success">✓ 64 路并发零丢包验收通过</span>
+            <span class="badge badge-primary">内核实时文件读写追踪评测</span>
+            <span class="badge badge-neutral mono">实测日期：2026-12-16</span>
+          </div>
+          <h1 class="hero-title">Crab 沙箱命令执行与内核 eBPF 读写追踪性能报告</h1>
+          <p class="hero-desc">
+            本报告全面评估 Crab 沙箱全新上线的 <strong>Linux 内核 eBPF 实时文件读写追踪方案</strong>。我们把新方案与裸机直跑、不开启追踪的普通沙箱、以及过去使用的“ZFS 每次拍快照比对”旧方案放在 6 类真实开发负载与 1~64 路高并发压测中逐项对比，完整拆解耗时来源、追踪精度与系统资源占用。
+          </p>
+        </div>
+
+        <div class="row-wrap no-print" style="flex-shrink:0;">
+          <button id="btnTheme" type="button" class="btn" title="切换浅色 / 深色主题">☾ 深色模式</button>
+          <button id="btnViewTabs" type="button" class="btn btn-active">分栏交互视图</button>
+          <button id="btnViewAll" type="button" class="btn">展开全部章节</button>
+        </div>
+      </div>
+
+      <!-- Testbed Metadata -->
+      <div class="grid-4">
+        <div class="meta-tile">
+          <div class="meta-label">实测服务器规格</div>
+          <div class="meta-val">8 核 Xeon 6982P-C · 15.62 GiB 内存</div>
+        </div>
+        <div class="meta-tile">
+          <div class="meta-label">Linux 内核环境</div>
+          <div class="meta-val">Linux 6.8.0 (x86_64 · 支持内核 BTF 类型信息)</div>
+        </div>
+        <div class="meta-tile">
+          <div class="meta-label">存储与沙箱镜像</div>
+          <div class="meta-val">OpenZFS 2.2.2 · 纯净 Ubuntu 24.04 (Python 3.12.3)</div>
+        </div>
+        <div class="meta-tile">
+          <div class="meta-label">实测样本总量</div>
+          <div class="meta-val">660 次串行 + 1,160 次并发组（含 40 次 1 路基线与 1,120 次 16–64 路并发）</div>
+        </div>
+      </div>
+    </header>
+
+    <!-- 4 Executive KPI Cards -->
+    <section class="grid-4">
+      <div class="kpi-card" style="--kpi-accent: var(--success);">
+        <div class="row-between">
+          <span class="meta-label">比旧 ZFS 快照方案提速（中位数）</span>
+          <span class="badge badge-success">6 / 6 项全胜</span>
+        </div>
+        <div class="kpi-value mono txt-success">快 1.29× – 2.84×</div>
+        <p class="kpi-note">
+          每条命令直接省下 <strong class="mono">27.56 – 264.94 ms</strong>；同时追踪能力从“仅知道改了哪些文件”升级为精确记录<strong>读文件、找不存在路径、改文件、扫目录</strong>全部四类信息。
+        </p>
+      </div>
+
+      <div class="kpi-card" style="--kpi-accent: var(--primary);">
+        <div class="row-between">
+          <span class="meta-label">平时不开追踪时的后台损耗</span>
+          <span class="badge badge-primary">几乎为零</span>
+        </div>
+        <div class="kpi-value mono">-7.7% ~ +0.1%</div>
+        <p class="kpi-note">
+          当前没有命令开启追踪时，内核探针首行直接短路返回；普通命令平均耗时变化仅 <strong class="mono">-7.08 ~ +0.02 ms</strong>，完全落在单次容器启动正常波动（<span class="mono">3.45–22.07 ms</span>）之内。
+        </p>
+      </div>
+
+      <div class="kpi-card" style="--kpi-accent: var(--accent);">
+        <div class="row-between">
+          <span class="meta-label">真实编译 / 测试开启追踪额外开销</span>
+          <span class="badge badge-accent">100% 精确</span>
+        </div>
+        <div class="kpi-value mono">+3.4% / +5.5%</div>
+        <p class="kpi-note">
+          C 项目多文件编译仅多花 <strong class="mono">+10.55 ms</strong>，Python 单元测试多花 <strong class="mono">+17.88 ms</strong>；大文件吞吐场景因内核去重反而比普通沙箱<strong class="txt-success">快 26.1%</strong>。
+        </p>
+      </div>
+
+      <div class="kpi-card" style="--kpi-accent: var(--chart-2);">
+        <div class="row-between">
+          <span class="meta-label">64 路高并发压测结果</span>
+          <span class="badge badge-success">0 丢包</span>
+        </div>
+        <div class="kpi-value mono">193.14 次/秒</div>
+        <p class="kpi-note">
+          峰值同时追踪 <strong class="mono">57–58</strong> 条并发命令，16–64 路并发下后台监控进程仅占单核 CPU <strong class="mono">8.65–10.75%</strong>（64 路为 <strong class="mono">9.53–10.26%</strong>），内存平稳停在 <strong class="mono">77.38 MiB</strong>。
+        </p>
+      </div>
+    </section>
+
+    <!-- Upfront Plain-Language Reading Guide -->
+    <details class="guide-card" open>
+      <summary>
+        <span>📖 读前指南：一分钟看懂“我们在测什么”以及 6 种对比模式</span>
+        <span class="guide-toggle-hint no-print">点击可折叠 / 展开</span>
+      </summary>
+      <div class="guide-body">
+        <div class="grid-3">
+          <div class="surface-box stack-sm" style="gap:6px;">
+            <div class="fw-bold" style="font-size:13.5px;">1. 为什么要记录每条命令“读/写了哪些文件”？</div>
+            <p class="txt-muted" style="font-size:12.5px;">
+              当多个 AI Agent 在沙箱中并行跑命令（乐观并发控制），或系统做增量缓存、审计回滚时，光知道命令“改了哪些文件”是不够的——如果命令 A <strong>读了</strong>某文件（或探测某文件不存在、或扫描了某目录），而并行的命令 B 修改了它，就会产生隐藏冲突。因此系统必须精确拿到每条命令的四类访问记录：<strong>读过的文件、找过但不存在的路径、改过的文件、遍历过的目录</strong>。
+            </p>
+          </div>
+          <div class="surface-box stack-sm" style="gap:6px;">
+            <div class="fw-bold" style="font-size:13.5px;">2. 旧方案 vs 新方案有什么本质区别？</div>
+            <p class="txt-muted" style="font-size:12.5px;">
+              <strong>旧方案（ZFS 快照比对）</strong>：每执行一条命令前拍一张 ZFS 存储快照，命令跑完再对比差异并删掉快照。缺点是极慢（白花 30–265 ms），而且文件系统快照<strong>只能看到写入改动，完全看不到读取行为</strong>。<br/>
+              <strong>新方案（eBPF 内核实时追踪）</strong>：直接把轻量探针挂进 Linux 内核虚拟文件系统层（VFS），命令一边跑、内核一边记，零快照开销，并在命令结束瞬间自动抵消它自己建了又删的临时文件。
+            </p>
+          </div>
+          <div class="surface-box stack-sm" style="gap:6px;">
+            <div class="fw-bold" style="font-size:13.5px;">3. 读懂图表里的常用统计词</div>
+            <p class="txt-muted" style="font-size:12.5px;">
+              • <strong>中位数 (p50)</strong>：最能代表典型单次体验的耗时（一半比它快，一半比它慢）。<br/>
+              • <strong>95% 慢尾 (p95)</strong>：95% 的命令都在这个时间以内完成，用来观察偶发卡顿。<br/>
+              • <strong>±标准差 (±1σ)</strong>：多次重复运行的自然波动幅度。<br/>
+              • <strong>BTF</strong>：Linux 内核自带的“数据结构说明书”，有它就能高效精准读取内核路径；没有它则自动切到兼容兜底模式。
+            </p>
+          </div>
+        </div>
+
+        <div class="stack-sm">
+          <div class="fw-bold" style="font-size:13.5px;">本次对比的 6 种运行模式（全报告图表颜色一一对应）</div>
+          <div class="grid-3">
+            <div class="mode-card">
+              <div class="row-wrap"><span class="swatch" style="background:var(--chart-1)"></span><strong style="font-size:13px;">裸机直跑（无容器）</strong></div>
+              <p class="txt-muted" style="font-size:12px;">不进沙箱容器，直接在 Linux 宿主机上跑命令，用来衡量硬件与系统的理论最快底线。</p>
+            </div>
+            <div class="mode-card">
+              <div class="row-wrap"><span class="swatch" style="background:var(--chart-2)"></span><strong style="font-size:13px;">普通沙箱（改造前）</strong></div>
+              <p class="txt-muted" style="font-size:12px;">本次功能上线前的老版本 Crab 沙箱，只运行命令，不记录任何文件读写。</p>
+            </div>
+            <div class="mode-card">
+              <div class="row-wrap"><span class="swatch" style="background:var(--chart-3)"></span><strong style="font-size:13px;">普通沙箱（改造后·关追踪）</strong></div>
+              <p class="txt-muted" style="font-size:12px;">上线新代码后，后台已挂载内核 eBPF 探针，但当前命令不开启读写追踪——用来检验“不开功能时是否会拖慢平时执行”。</p>
+            </div>
+            <div class="mode-card">
+              <div class="row-wrap"><span class="swatch" style="background:var(--chart-4)"></span><strong style="font-size:13px;">旧方案：ZFS 快照（仅记写）</strong></div>
+              <p class="txt-muted" style="font-size:12px;">上线前的老追踪方案：每条命令前后拍 ZFS 快照再做差异比对，只能记录写入的文件。</p>
+            </div>
+            <div class="mode-card mode-card-hero">
+              <div class="row-wrap"><span class="swatch" style="background:var(--chart-5)"></span><strong style="font-size:13px;" class="txt-success">★ 新方案：eBPF 实时追踪</strong></div>
+              <p class="txt-muted" style="font-size:12px;">本次上线的主力方案：在支持 BTF 的 Linux 内核上零快照运行，100% 精确捕获读、找不存在路径、写、扫目录四类集合。</p>
+            </div>
+            <div class="mode-card">
+              <div class="row-wrap"><span class="swatch" style="background:var(--chart-6)"></span><strong style="font-size:13px;">兼容兜底：无 BTF 回退</strong></div>
+              <p class="txt-muted" style="font-size:12px;">在裁剪掉 BTF 的旧/定制内核上自动降级的保底模式（系统调用追踪 + ZFS 快照），耗时高且诚实标记为“非精确”。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </details>
+
+    <!-- Primary Tab Bar -->
+    <nav id="tabBar" class="tab-bar no-print">
+      <button data-tab="serial" class="tab-btn active">1. 单命令耗时总览（6 模式 × 6 场景）</button>
+      <button data-tab="breakdown" class="tab-btn">2. 时间去哪了与追踪准确度</button>
+      <button data-tab="concurrency" class="tab-btn">3. 1~64 路高并发压测与资源消耗</button>
+      <button data-tab="architecture" class="tab-btn">4. 实现原理与并行冲突判定规则</button>
+      <button data-tab="raw" class="tab-btn">5. 全部 44 组原始数据明细</button>
+    </nav>
+
+    <!-- SECTION 1: SERIAL 6x6 -->
+    <section id="sec-serial" class="report-section">
+      <div class="card card-pad stack-md">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">1. 单条命令端到端耗时对比（6 种运行模式 × 6 类开发场景）</h2>
+            <p class="section-sub">可自由切换统计指标与隐藏指定模式；鼠标悬停在任意柱状条上查看完整数据，点击任意测试场景进入精确毫秒刻度视图。</p>
+          </div>
+          <div class="row-wrap no-print">
+            <span class="txt-muted" style="font-size:12px;">统计维度：</span>
+            <button data-metric="p50_ms" class="serial-metric-btn btn btn-sm btn-active">中位数 (p50)</button>
+            <button data-metric="mean_ms" class="serial-metric-btn btn btn-sm">平均值</button>
+            <button data-metric="p95_ms" class="serial-metric-btn btn btn-sm">95% 慢尾 (p95)</button>
+            <button data-metric="dist" class="serial-metric-btn btn btn-sm">波动区间 (±标准差)</button>
+          </div>
+        </div>
+
+        <div class="stack-sm">
+          <div class="meta-label">点击下方标签可单独显示 / 隐藏某一种运行模式：</div>
+          <div id="modeFilterBar" class="row-wrap"></div>
+        </div>
+
+        <div id="workloadSelector" class="row-wrap no-print"></div>
+
+        <div class="grid-2-1">
+          <div class="surface-box scroll-x">
+            <div id="serialChartTitle" style="font-size:13px; font-weight:700; margin-bottom:10px;"></div>
+            <div id="serialChartHost" style="min-width:600px;"></div>
+          </div>
+          <div id="serialInspector" class="surface-box stack-sm" style="font-size:12.5px;"></div>
+        </div>
+
+        <!-- Two Counter-Intuitive Phenomena Deep-Dive Card -->
+        <div class="stack-sm">
+          <h3 class="sub-title" style="margin-bottom:2px;">🔍 两大“反直觉”数据现象实测拆解</h3>
+          <div class="grid-2">
+            <!-- Phenomenon 1: pytest_suite bare_host slower than container -->
+            <div class="callout-info stack-sm">
+              <div class="fw-bold" style="font-size:13.5px; color:var(--fg);">
+                疑问一：为什么「Python 单元测试套件」里，裸机直跑（396.07 ms）反而比沙箱容器内（327.70 ~ 345.58 ms）慢？
+              </div>
+              <p style="font-size:12.5px; color:var(--fg);">
+                <strong>结论：容器并没有给 Python “加速”。这是宿主机与纯净容器之间的 Python 环境差异造成的假象</strong>（叠加命令启用了 <span class="inline-code">python3 -B</span> 禁止生成字节码缓存，放大了每次启动的导入开销）。我们在同一台实测机上对 60 个单元测试补做了一组独立控制变量消融实测（非基准 JSON 原始字段，用于根因验证），把 68 ms 倒挂拆解如下：
+              </p>
+              <div class="stack-sm" style="gap:6px; padding:8px 10px; background:var(--card); border-radius:8px; border:1px solid var(--border-soft);">
+                <div class="wf-row">
+                  <span class="fw-bold">① 默认裸机直跑（基准对照）</span>
+                  <div class="wf-track"><div class="wf-bar" style="width:100%; background:var(--chart-1);"></div></div>
+                  <span class="mono ta-right fw-bold">395.58 ms</span>
+                </div>
+                <div class="wf-row">
+                  <span>② 关掉宿主机 142 包扫描与 anyio 插件 <span class="txt-success fw-bold">(-87.81 ms)</span></span>
+                  <div class="wf-track"><div class="wf-bar" style="width:77.8%; background:var(--primary);"></div></div>
+                  <span class="mono ta-right">307.77 ms</span>
+                </div>
+                <div class="wf-row">
+                  <span>③ 对齐容器同版本 pytest 7.4.4 <span class="txt-success fw-bold">(-13.18 ms)</span></span>
+                  <div class="wf-track"><div class="wf-bar" style="width:74.5%; background:var(--primary);"></div></div>
+                  <span class="mono ta-right">294.59 ms</span>
+                </div>
+                <div class="wf-row">
+                  <span>④ 去掉宿主机开发安装 .pth 钩子 <span class="txt-success fw-bold">(-7.66 ms)</span></span>
+                  <div class="wf-track"><div class="wf-bar" style="width:72.5%; background:var(--success);"></div></div>
+                  <span class="mono ta-right fw-bold txt-success">286.93 ms</span>
+                </div>
+                <div style="border-top:1px dashed var(--border); margin:2px 0;"></div>
+                <div class="wf-row">
+                  <span class="txt-muted">⑤ 容器内纯进程（不含外部进容器）</span>
+                  <div class="wf-track"><div class="wf-bar" style="width:75.5%; background:var(--chart-3);"></div></div>
+                  <span class="mono ta-right">298.48 ms</span>
+                </div>
+                <div class="wf-row">
+                  <span class="txt-muted">⑥ 经 Crab 进普通沙箱 / 开 eBPF 追踪</span>
+                  <div class="wf-track"><div class="wf-bar" style="width:87.4%; background:var(--chart-5);"></div></div>
+                  <span class="mono ta-right">327.7 / 345.6</span>
+                </div>
+              </div>
+              <p class="txt-muted" style="font-size:12px;">
+                <strong>三层原因拆解：</strong>宿主机全局装了 <strong>142 个 Python 包</strong>（其中 <span class="inline-code">anyio</span> 注册了 pytest 插件），每次启动 pytest 都会扫遍 142 个包并现编译导入 anyio 插件（独吞 <strong>87.81 ms</strong>）；再加上宿主机是更重的 <strong>pytest 9.1.1</strong>（多 <strong>13.18 ms</strong>）和 <span class="inline-code">pip install -e</span> 留下的导入钩子（多 <strong>7.66 ms</strong>）。反观容器是只有 <strong>4 个包、0 个第三方插件、pytest 7.4.4</strong> 的纯净镜像。拉齐到完全相同的包环境后，真实耗时完全符合直觉：<strong>同环境裸机 286.93 ms &lt; 容器内纯进程 298.48 ms &lt; 普通沙箱 327.70 ms &lt; eBPF 追踪 345.58 ms</strong>。
+              </p>
+            </div>
+
+            <!-- Phenomenon 2: large_io_burst faster with eBPF than plain -->
+            <div class="callout-success stack-sm">
+              <div class="fw-bold" style="font-size:13.5px; color:var(--fg);">
+                疑问二：为什么「大文件吞吐与临时文件读写」开启新 eBPF 追踪（133.73 ms）反而比不开追踪的普通沙箱（181.08 ms）快了 26.1%？
+              </div>
+              <p style="font-size:12.5px; color:var(--fg);">
+                <strong>结论：新方案把“每次写文件都要跨进程查路径”优化成了“内核态只记一次、后续写入直接跳过”。</strong>
+              </p>
+              <div class="mini-stat stack-sm" style="gap:6px; font-size:12px;">
+                <div><strong>• 普通沙箱（不开新追踪）发生了什么？</strong><br/>
+                  <span class="txt-muted">普通模式下的命令仍运行在沙箱默认的旧监控组里。脚本连续执行 <strong>8,192 次 4 KB 块写入</strong>，旧监控机制会逐条捕获系统调用事件，并把每次写入都发给后台进程去查宿主机 <span class="inline-code">/proc/&lt;pid&gt;/fd</span> 解析路径，白白多花 ~47–58 ms。</span>
+                </div>
+                <div><strong>• 开启新 eBPF 实时追踪发生了什么？</strong><br/>
+                  <span class="txt-muted">命令切换到独立的新追踪分组。文件在刚打开（<span class="inline-code">O_CREAT</span>）时，内核里的去重缓存就已经记下“这个文件被写过了”，随后的全部 <strong>8,192 次写入</strong>与 <strong>16,384 次读取</strong>都在内核里瞬间短路跳过，最终 24,576+ 次读写被压缩成单次平均仅 <strong>661.1 条</strong>内核事件，同时把 200 个创建后又删除的临时文件 100% 净抵消（最终精准输出：读 3 个文件、写 1 个文件）。</span>
+                </div>
+              </div>
+              <p class="txt-muted" style="font-size:12px;">
+                这也解释了为什么它既比不开启追踪的普通沙箱（181.08 ms）更快，又比每次命令拍快照的旧 ZFS 方案（283.96 ms）快了整整 <strong>2.12 倍</strong>。
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="stack-sm">
+          <h3 class="sub-title">各场景关键指标对比总表（点击任意行可聚焦查看上方详图）</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th class="ta-left">测试场景</th>
+                  <th class="ta-right">进入容器固定底座<br/>(普通沙箱 − 裸机中位数)</th>
+                  <th class="ta-right">不开追踪的后台损耗<br/>(改造后 vs 改造前均值)</th>
+                  <th class="ta-right">开启新追踪额外开销<br/>(中位数 / 平均值)</th>
+                  <th class="ta-right">比旧 ZFS 快照提速<br/>(倍数 / 单次节省)</th>
+                  <th class="ta-center">新方案精确捕获<br/>(读文件 / 改文件 / 扫目录)</th>
+                </tr>
+              </thead>
+              <tbody id="serialSummaryTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: STAGE BREAKDOWN & ACCURACY -->
+    <section id="sec-breakdown" class="report-section hidden">
+      <div class="card card-pad stack-md">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">2. 单次命令耗时拆解与追踪准确度对比</h2>
+            <p class="section-sub">把单条命令的耗时拆成“命令前准备”、“命令实际运行”、“命令后收尾”三段，直观看到新方案究竟把旧方案的哪部分开销彻底干掉了。</p>
+          </div>
+          <div id="breakdownWorkloadBtns" class="row-wrap no-print"></div>
+        </div>
+
+        <div class="grid-3-2">
+          <div class="surface-box scroll-x">
+            <div class="row-between" style="margin-bottom:12px; font-size:12px;">
+              <span class="fw-bold">平均总耗时阶段构成（单位：毫秒）</span>
+              <div class="row-wrap txt-muted">
+                <span class="row-wrap" style="gap:5px;"><span class="swatch" style="background:var(--chart-2)"></span>命令前准备（开追踪 / 拍快照）</span>
+                <span class="row-wrap" style="gap:5px;"><span class="swatch" style="background:var(--chart-1)"></span>命令实际运行</span>
+                <span class="row-wrap" style="gap:5px;"><span class="swatch" style="background:var(--chart-4)"></span>命令后收尾（归约 / 快照比对）</span>
+                <span class="row-wrap" style="gap:5px;"><span class="swatch" style="background:var(--chart-5)"></span>其他调度残差</span>
+              </div>
+            </div>
+            <div id="breakdownChartHost" style="min-width:520px;"></div>
+          </div>
+
+          <div class="surface-box stack-sm" style="font-size:12.5px;">
+            <h3 class="sub-title" style="margin-bottom:4px;">为什么新 eBPF 方案又快又准？</h3>
+            <div id="breakdownInsights" class="stack-sm"></div>
+          </div>
+        </div>
+
+        <div class="stack-sm">
+          <h3 class="sub-title">三种追踪方案的耗时与准确度逐项对比</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th class="ta-left">测试场景</th>
+                  <th class="ta-right">★ 新 eBPF 追踪<br/>前准备 / 后收尾均值</th>
+                  <th class="ta-right">★ 新 eBPF 追踪<br/>内核事件数 / 丢包数</th>
+                  <th class="ta-center">★ 新 eBPF 捕获结果<br/>读 / 改 / 扫目录（全轮稳定）</th>
+                  <th class="ta-right">旧 ZFS 快照方案<br/>拍快照 / 比对+销毁均值</th>
+                  <th class="ta-center">兼容兜底回退方案<br/>读 / 改 / 扫目录（波动）</th>
+                  <th class="ta-left">核心准确度差异解读</th>
+                </tr>
+              </thead>
+              <tbody id="accuracyTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3: 1 / 16 / 32 / 64 CONCURRENCY -->
+    <section id="sec-concurrency" class="report-section hidden">
+      <div class="card card-pad stack-md">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">3. 1 / 16 / 32 / 64 路高并发压测与系统资源消耗</h2>
+            <p class="section-sub">16 个独立沙箱共享单个后台监控进程与单个 16 MiB 内核环形事件缓冲区（64 路并发时每个沙箱同时跑 4 条命令），严格检验零丢包、100% 精确与跨沙箱零串扰。</p>
+          </div>
+          <div class="row-wrap no-print">
+            <button data-cwl="both" class="conc-wl-btn btn btn-sm btn-active">双并发场景对比</button>
+            <button data-cwl="concurrent_repo_scan_and_write" class="conc-wl-btn btn btn-sm">场景一：代码扫描 + 原子改写</button>
+            <button data-cwl="concurrent_ephemeral_io_burst" class="conc-wl-btn btn btn-sm">场景二：高频临时文件风暴</button>
+          </div>
+        </div>
+
+        <div class="grid-5">
+          <div class="gate-tile gate-ok">
+            <div class="meta-label">压测总执行次数</div>
+            <div class="mini-stat-val mono txt-success">1,160 / 1,160 通过</div>
+          </div>
+          <div class="gate-tile gate-ok">
+            <div class="meta-label">内核事件缓冲区丢包</div>
+            <div class="mini-stat-val mono txt-success">0 丢包（共 150,152 条）</div>
+          </div>
+          <div class="gate-tile gate-ok">
+            <div class="meta-label">追踪结果精确率</div>
+            <div class="mini-stat-val mono txt-success">100% 完全一致</div>
+          </div>
+          <div class="gate-tile gate-ok">
+            <div class="meta-label">多沙箱并行隔离性</div>
+            <div class="mini-stat-val mono txt-success">100% 零串扰</div>
+          </div>
+          <div class="gate-tile gate-info">
+            <div class="meta-label">64 路真实同时追踪峰值</div>
+            <div class="mini-stat-val mono txt-primary">57–58 条并发命令</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="surface-box scroll-x">
+            <div class="row-between" style="margin-bottom:8px; font-size:12px;">
+              <span class="fw-bold">A. 整体吞吐量（次/秒）与峰值同时追踪命令数</span>
+              <span class="txt-muted">8 核主机在 16 路起进入吞吐平台（165–193 次/秒）</span>
+            </div>
+            <div id="concThroughputChart" style="min-width:430px;"></div>
+          </div>
+
+          <div class="surface-box scroll-x">
+            <div class="row-between" style="margin-bottom:8px; font-size:12px;">
+              <span id="concLatencyTitle" class="fw-bold">B. 并发下各阶段耗时变化（单位：毫秒）</span>
+              <div class="row-wrap no-print" style="gap:4px;">
+                <button data-cstat="p50_ms" class="conc-stat-btn btn btn-sm btn-active">中位数 (p50)</button>
+                <button data-cstat="p95_ms" class="conc-stat-btn btn btn-sm">95% 慢尾 (p95)</button>
+              </div>
+            </div>
+            <div id="concLatencyChart" style="min-width:430px;"></div>
+          </div>
+
+          <div class="surface-box scroll-x">
+            <div class="row-between" style="margin-bottom:8px; font-size:12px;">
+              <span class="fw-bold">C. 监控守护进程单核 CPU 占用与单次命令 CPU 成本</span>
+              <span class="txt-muted">16–64 路最高占单核 10.75%（32 路峰值；64 路为 9.53–10.26%）</span>
+            </div>
+            <div id="concCpuChart" style="min-width:430px;"></div>
+          </div>
+
+          <div class="surface-box scroll-x">
+            <div class="row-between" style="margin-bottom:8px; font-size:12px;">
+              <span class="fw-bold">D. 监控守护进程物理内存占用曲线（单位：MiB）</span>
+              <span class="txt-muted">空闲 41.98 MiB → 压测期间稳定在 77.38 MiB 平台</span>
+            </div>
+            <div id="concRssChart" style="min-width:430px;"></div>
+          </div>
+        </div>
+
+        <div class="surface-box stack-sm">
+          <div class="row-between">
+            <h3 class="sub-title" style="margin:0;">按并发档位查看详细数据</h3>
+            <div class="row-wrap no-print">
+              <button data-ctier="1" class="conc-tier-btn btn btn-sm">1 路串行基线</button>
+              <button data-ctier="16" class="conc-tier-btn btn btn-sm">16 路并发</button>
+              <button data-ctier="32" class="conc-tier-btn btn btn-sm">32 路并发</button>
+              <button data-ctier="64" class="conc-tier-btn btn btn-sm btn-active">64 路并发</button>
+            </div>
+          </div>
+          <div id="concTierDetail" class="grid-2" style="font-size:12.5px;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: ARCHITECTURE & CONFLICT RULES -->
+    <section id="sec-architecture" class="report-section hidden">
+      <div class="card card-pad stack-md">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">4. 内核追踪实现原理、探针清单与并行冲突判定规则</h2>
+            <p class="section-sub">点击下方 6 个处理环节即可查看每一步是如何兼顾“低开销”与“不漏报”的；下方附带 Linux 6.8 内核探针清单和给上层并行调度器用的 6 条冲突判定规则。</p>
+          </div>
+        </div>
+
+        <div class="stack-sm">
+          <div id="pipelineNodes" class="grid-6"></div>
+          <div id="pipelineDetail" class="surface-box stack-sm" style="font-size:12.5px;"></div>
+        </div>
+
+        <div class="stack-sm">
+          <div class="row-between">
+            <h3 class="sub-title" style="margin:0;">内核挂载探针与“宁严勿漏”保守降级边界清单</h3>
+            <div id="probeCategoryBtns" class="row-wrap no-print"></div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th class="ta-left">能力分类</th>
+                  <th class="ta-left">监控的文件操作 / 内核挂载点</th>
+                  <th class="ta-left">写入哪类追踪结果</th>
+                  <th class="ta-left">工程关键点与安全兜底规则</th>
+                </tr>
+              </thead>
+              <tbody id="probeTbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="surface-box stack-sm">
+          <h3 class="sub-title" style="margin:0;">上层并行调度器如何用追踪结果判断“两条命令有没有冲突”？（6 条安全铁律）</h3>
+          <div class="grid-3" style="font-size:12.5px;">
+            <div class="mini-stat">
+              <div class="fw-bold" style="margin-bottom:4px;">1. 只要不精确，一律按“有冲突”处理</div>
+              <p class="txt-muted">如果任一条命令触发了保守降级或结果截断（未标记为 100% 精确），调度器一律保守回退为串行执行，绝不冒险放行。</p>
+            </div>
+            <div class="mini-stat">
+              <div class="fw-bold" style="margin-bottom:4px;">2. 改了工作区之外的系统目录，视为全局屏障</div>
+              <p class="txt-muted">如果命令修改了工作区以外的路径（如 <span class="inline-code">/etc</span>、<span class="inline-code">/usr/local</span>），可能影响整个容器环境，必须与同沙箱其他命令串行隔离。</p>
+            </div>
+            <div class="mini-stat">
+              <div class="fw-bold" style="margin-bottom:4px;">3. 写-写碰撞（不能同时改同一个文件）</div>
+              <p class="txt-muted">如果命令 A 和命令 B 修改了同一个文件路径，直接判冲突，防止后写覆盖先写、丢失改动。</p>
+            </div>
+            <div class="mini-stat">
+              <div class="fw-bold" style="margin-bottom:4px;">4. 读-写与“找不存在路径”-写碰撞</div>
+              <p class="txt-muted">如果命令 A 读过（或查找过但当时不存在）某个文件，而命令 B 创建或修改了它，判冲突，防止脏读或条件判断失效。</p>
+            </div>
+            <div class="mini-stat">
+              <div class="fw-bold" style="margin-bottom:4px;">5. 目录扫描与目录内新增/删除碰撞</div>
+              <p class="txt-muted">如果命令 A 列举过某个目录（如 <span class="inline-code">ls</span> / <span class="inline-code">glob</span> / Python 导包），而命令 B 在该目录下增删改文件，判冲突，防止漏扫新文件。</p>
+            </div>
+            <div class="mini-stat">
+              <div class="fw-bold" style="margin-bottom:4px;">6. 父目录与子路径结构碰撞</div>
+              <p class="txt-muted">如果一方修改的路径是另一方任意读写路径的上级或下级目录（例如一边删目录、一边在里面建文件），直接判冲突。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 5: RAW TELEMETRY -->
+    <section id="sec-raw" class="report-section hidden">
+      <div class="card card-pad stack-md">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">5. 全部 44 组原始实测数据明细（36 组串行 + 8 组并发）</h2>
+            <p class="section-sub">支持按中文名或英文代号搜索、点击任意表头排序，并可离线一键复制当前筛选结果为 CSV 或 JSON。</p>
+          </div>
+          <div class="row-wrap no-print">
+            <button id="btnRawSerial" type="button" class="btn btn-sm btn-active">串行测试 36 组 (6×6)</button>
+            <button id="btnRawConc" type="button" class="btn btn-sm">并发压测 8 组 (2×4)</button>
+            <button id="btnCopyCsv" type="button" class="btn btn-sm">复制为 CSV</button>
+            <button id="btnCopyJson" type="button" class="btn btn-sm">复制为 JSON</button>
+            <span id="copyToast" class="txt-success fw-bold hidden" style="font-size:12px;">✓ 已复制到剪贴板</span>
+          </div>
+        </div>
+
+        <div class="row-wrap no-print" style="width:100%;">
+          <input id="rawSearch" type="text" class="input" style="flex:1; min-width:240px;" placeholder="输入关键字筛选（例如：单元测试、编译、ZFS、eBPF、64）..." />
+          <select id="rawModeSelect" class="select"></select>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead id="rawThead"></thead>
+            <tbody id="rawTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      原始数据溯源：<span class="mono">profiling/results/ebpf_vfs_rw_sets_crab_vm_6.8.json</span> (2026-12-16T06:56:19Z) 与
+      <span class="mono">profiling/results/ebpf_vfs_concurrent_16_32_64_crab_vm_6.8.json</span> (2026-12-16T06:55:57Z) · 对应源码版本 <span class="mono">1282983</span>（对照基线 <span class="mono">90b81c9</span>）
+    </footer>
+  </div>
+
+  <script>
+    // =========================================================================
+    // 1. Verbatim Telemetry Data from crab-vm (Linux 6.8.0-136-generic, OpenZFS 2.2.2)
+    //    All benchmark numbers are preserved verbatim from the JSON artifacts.
+    // =========================================================================
+    const SERIAL_META = {
+      workloads: [
+        {
+          id: "noop_exec",
+          name: "空命令启动测试",
+          short: "仅运行 /bin/true，测进出容器的固定开销",
+          n: 30,
+          argv: "/bin/true",
+          insight: "裸机直跑仅需 0.41 ms，而进入容器运行即达 18.41 ms（约 98% 来自启动 runc 并切入容器命名空间的固定成本）。在此之上开启新 eBPF 实时追踪仅增加 +0.95 ms 中位数耗时（开追踪 0.51 ms + 收尾归约 0.26 ms），比旧 ZFS 快照方案快 2.72 倍（每次省 34.32 ms）。"
+        },
+        {
+          id: "git_status_diff",
+          name: "Git 状态与差异检查",
+          short: "400 文件代码仓执行 git status + git diff",
+          n: 25,
+          argv: "/bin/sh -c 'git status --porcelain >/dev/null && git diff --stat >/dev/null'",
+          insight: "新方案挂载的内核属性探针（security_inode_getattr）完整捕获了 git 检查过的全部 486 个文件与目录元数据读取，以及 29 次目录扫描（25 轮实测每次结果完全一致）。相比不开追踪的普通沙箱多花 +6.56 ms 中位数耗时，但依然比旧 ZFS 快照方案快 2.84 倍（每次省 58.00 ms）。"
+        },
+        {
+          id: "tree_grep_scan",
+          name: "400 文件源码全文搜索",
+          short: "递归 grep 扫描 20 个子目录共 400 个源码文件",
+          n: 25,
+          argv: "/bin/sh -c 'grep -rl CRAB_NEEDLE_MATCH src >/dev/null'",
+          insight: "新 eBPF 方案 25 轮全部稳定捕获 442 个文件与目录读取和 21 个目录扫描，零丢包、零波动；而无 BTF 兼容回退模式因依赖异步查 /proc 文件描述符，出现明显漏记与抖动（目录数在 10–20 之间飘移、文件读在 423–435 之间波动）。新方案比旧 ZFS 快照快 1.91 倍（省 27.56 ms）。"
+        },
+        {
+          id: "large_io_burst",
+          name: "大文件吞吐与临时文件读写",
+          short: "64 MiB 读 + 64 MiB mmap + 32 MiB 写 + 200 临时文件生灭",
+          n: 10,
+          argv: "python3 -I scripts/io_burst.py",
+          insight: "反直觉亮点：开启新 eBPF 实时追踪（133.73 ms）反而比不开追踪的普通沙箱（181.08 ms）快了 26.1%！原因是普通沙箱仍受旧全局系统调用监控拖累，8,192 次小块写逐条触发跨进程查路径；新方案在内核态对同一文件写入去重，把 24,576+ 次读写压成单次平均 661.1 条事件，并 100% 自动抵消全部 200 个临时文件（精准输出：读 3 个、改 1 个）。"
+        },
+        {
+          id: "pytest_suite",
+          name: "Python 单元测试套件",
+          short: "无字节码缓存下运行 60 个 pytest 测试用例",
+          n: 10,
+          argv: "python3 -B -m pytest -q -o cache_dir=/tmp/pytest_cache_bench -p no:cacheprovider tests",
+          insight: "注：裸机直跑（396.07 ms）偏慢是因为宿主机装了 142 个全局 Python 包、自动加载 anyio 插件且运行更重的 pytest 9.1.1（独立补充消融实测显示，拉齐到纯净 4 包 pytest 7.4.4 环境后裸机仅 286.93 ms，详见下方拆解卡片）。在容器内同环境对比：新 eBPF 追踪（345.58 ms）比普通沙箱仅增加 +3.5%~+5.5%，比旧 ZFS 快照（610.53 ms）快 1.77 倍（单次省 264.94 ms），10 轮全部精确捕获读 81 个文件、扫 9 个目录。"
+        },
+        {
+          id: "c_multi_file_build",
+          name: "C 项目多文件编译链接",
+          short: "gcc -O2 编译 17 个 .c 源文件并链接运行",
+          n: 10,
+          argv: "/bin/sh -c 'gcc -O2 -Iinclude csrc/*.c -o build/bench_app && ./build/bench_app >/dev/null'",
+          insight: "在多进程频繁派生（cc1 / 汇编器 / 链接器）且单次平均产生 2,615.3 条内核事件的高强度编译场景中，新 eBPF 实时追踪仅增加 +3.4% 中位数耗时（+10.55 ms；平均值仅 +2.6%），命令后归约只花 0.54 ms，精准得出读 20 个文件、改 1 个目标文件、扫 1 个目录（所有中间 .s/.o 临时产物 100% 自动抵消），比旧 ZFS 快照快 1.29 倍（省 93.12 ms）。"
+        }
+      ],
+      modes: [
+        { id: "bare_host", label: "裸机直跑（无容器）", short: "裸机直跑", desc: "直接在宿主机跑命令，不经过容器", color: "var(--chart-1)" },
+        { id: "crab_before_pr_plain", label: "普通沙箱（改造前）", short: "改造前普通沙箱", desc: "升级前的普通容器执行，不开追踪", color: "var(--chart-2)" },
+        { id: "crab_after_pr_plain", label: "普通沙箱（改造后·关追踪）", short: "改造后关闭追踪", desc: "已加载 eBPF 但当前命令不开启追踪", color: "var(--chart-3)" },
+        { id: "crab_before_pr_zfs_write_keys", label: "旧方案：ZFS 快照（仅记写）", short: "旧 ZFS 快照方案", desc: "每次命令前后拍 ZFS 快照比对写文件", color: "var(--chart-4)" },
+        { id: "crab_after_pr_ebpf_btf_vfs", label: "★ 新方案：eBPF 实时追踪", short: "★ 新 eBPF 实时追踪", desc: "零快照实时精确记录读/写/扫目录", color: "var(--chart-5)" },
+        { id: "crab_after_pr_tracepoint_fallback", label: "兼容兜底：无 BTF 回退", short: "无 BTF 兼容回退", desc: "老旧/裁剪内核保底模式（非精确）", color: "var(--chart-6)" }
+      ],
+      data: {
+        bare_host: {
+          noop_exec:         { wall: { n:30, p50_ms:0.4111, mean_ms:0.4564, p95_ms:0.6340, min_ms:0.3582, max_ms:0.7352, stdev_ms:0.0933 }, bd: { exec_wall_ms:0.4564 } },
+          git_status_diff:   { wall: { n:25, p50_ms:10.3548, mean_ms:10.7845, p95_ms:12.6345, min_ms:9.6399, max_ms:20.2787, stdev_ms:2.0642 }, bd: { exec_wall_ms:10.7845 } },
+          tree_grep_scan:    { wall: { n:25, p50_ms:4.2227, mean_ms:4.2442, p95_ms:4.5682, min_ms:3.8710, max_ms:5.2720, stdev_ms:0.2734 }, bd: { exec_wall_ms:4.2442 } },
+          large_io_burst:    { wall: { n:10, p50_ms:103.4398, mean_ms:103.1777, p95_ms:106.7104, min_ms:99.0665, max_ms:106.7104, stdev_ms:2.9406 }, bd: { exec_wall_ms:103.1777 } },
+          pytest_suite:      { wall: { n:10, p50_ms:396.0706, mean_ms:397.9028, p95_ms:420.9978, min_ms:381.2953, max_ms:420.9978, stdev_ms:13.3108 }, bd: { exec_wall_ms:397.9028 } },
+          c_multi_file_build:{ wall: { n:10, p50_ms:296.1108, mean_ms:297.4827, p95_ms:314.7563, min_ms:284.3821, max_ms:314.7563, stdev_ms:8.6224 }, bd: { exec_wall_ms:297.4827 } }
+        },
+        crab_before_pr_plain: {
+          noop_exec:         { wall: { n:30, p50_ms:18.4067, mean_ms:18.4290, p95_ms:26.1300, min_ms:10.5093, max_ms:27.1887, stdev_ms:4.9026 }, bd: { exec_wall_ms:18.4290 } },
+          git_status_diff:   { wall: { n:25, p50_ms:27.6770, mean_ms:28.0799, p95_ms:35.9325, min_ms:17.8021, max_ms:38.5859, stdev_ms:4.6344 }, bd: { exec_wall_ms:28.0799 } },
+          tree_grep_scan:    { wall: { n:25, p50_ms:24.8644, mean_ms:25.1530, p95_ms:30.4573, min_ms:15.9725, max_ms:35.8214, stdev_ms:4.3947 }, bd: { exec_wall_ms:25.1530 } },
+          large_io_burst:    { wall: { n:10, p50_ms:192.2048, mean_ms:192.5941, p95_ms:204.3473, min_ms:178.3448, max_ms:204.3473, stdev_ms:9.2984 }, bd: { exec_wall_ms:192.5941 } },
+          pytest_suite:      { wall: { n:10, p50_ms:333.9012, mean_ms:331.3017, p95_ms:364.1736, min_ms:314.2925, max_ms:364.1736, stdev_ms:16.2075 }, bd: { exec_wall_ms:331.3017 } },
+          c_multi_file_build:{ wall: { n:10, p50_ms:312.6575, mean_ms:313.5725, p95_ms:322.5905, min_ms:307.0366, max_ms:322.5905, stdev_ms:4.5981 }, bd: { exec_wall_ms:313.5725 } }
+        },
+        crab_after_pr_plain: {
+          noop_exec:         { wall: { n:30, p50_ms:18.9955, mean_ms:18.4461, p95_ms:24.9057, min_ms:10.0002, max_ms:28.6561, stdev_ms:5.2698 }, bd: { exec_wall_ms:18.4461 } },
+          git_status_diff:   { wall: { n:25, p50_ms:24.9611, mean_ms:25.9070, p95_ms:31.5987, min_ms:19.8102, max_ms:32.3039, stdev_ms:3.4460 }, bd: { exec_wall_ms:25.9070 } },
+          tree_grep_scan:    { wall: { n:25, p50_ms:24.0783, mean_ms:23.8619, p95_ms:31.7043, min_ms:13.8950, max_ms:34.6507, stdev_ms:5.1002 }, bd: { exec_wall_ms:23.8619 } },
+          large_io_burst:    { wall: { n:10, p50_ms:181.0802, mean_ms:185.5144, p95_ms:224.0695, min_ms:158.3345, max_ms:224.0695, stdev_ms:22.0713 }, bd: { exec_wall_ms:185.5144 } },
+          pytest_suite:      { wall: { n:10, p50_ms:327.7016, mean_ms:324.5285, p95_ms:340.7249, min_ms:292.8549, max_ms:340.7249, stdev_ms:14.3482 }, bd: { exec_wall_ms:324.5285 } },
+          c_multi_file_build:{ wall: { n:10, p50_ms:311.4793, mean_ms:310.9824, p95_ms:330.0500, min_ms:297.4337, max_ms:330.0500, stdev_ms:9.4789 }, bd: { exec_wall_ms:310.9824 } }
+        },
+        crab_before_pr_zfs_write_keys: {
+          noop_exec:         { wall: { n:30, p50_ms:54.2657, mean_ms:54.2783, p95_ms:62.9316, min_ms:45.6109, max_ms:63.5243, stdev_ms:4.5881 }, bd: { exec_wall_ms:22.7278, zfs_snap_ms:8.7065, zfs_diff_ms:22.8420 }, tr: { w:0, wmin:0, wmax:0 } },
+          git_status_diff:   { wall: { n:25, p50_ms:89.5178, mean_ms:90.8238, p95_ms:99.9086, min_ms:81.4450, max_ms:102.7919, stdev_ms:5.4737 }, bd: { exec_wall_ms:28.2955, zfs_snap_ms:8.7022, zfs_diff_ms:53.8242 }, tr: { w:0, wmin:0, wmax:0 } },
+          tree_grep_scan:    { wall: { n:25, p50_ms:57.9344, mean_ms:58.4128, p95_ms:63.3446, min_ms:53.7277, max_ms:64.0010, stdev_ms:3.1399 }, bd: { exec_wall_ms:26.7721, zfs_snap_ms:8.7588, zfs_diff_ms:22.8799 }, tr: { w:0, wmin:0, wmax:0 } },
+          large_io_burst:    { wall: { n:10, p50_ms:283.9628, mean_ms:284.8997, p95_ms:301.2369, min_ms:273.5716, max_ms:301.2369, stdev_ms:6.8203 }, bd: { exec_wall_ms:193.9130, zfs_snap_ms:10.7597, zfs_diff_ms:80.2244 }, tr: { w:1, wmin:1, wmax:1 } },
+          pytest_suite:      { wall: { n:10, p50_ms:610.5270, mean_ms:602.2562, p95_ms:634.0942, min_ms:509.6386, max_ms:634.0942, stdev_ms:34.6603 }, bd: { exec_wall_ms:341.8625, zfs_snap_ms:9.8881, zfs_diff_ms:250.5030 }, tr: { w:0, wmin:0, wmax:0 } },
+          c_multi_file_build:{ wall: { n:10, p50_ms:415.1453, mean_ms:416.5565, p95_ms:434.9162, min_ms:396.6826, max_ms:434.9162, stdev_ms:14.8588 }, bd: { exec_wall_ms:314.9284, zfs_snap_ms:13.3784, zfs_diff_ms:88.2475 }, tr: { w:1, wmin:1, wmax:1 } }
+        },
+        crab_after_pr_ebpf_btf_vfs: {
+          noop_exec:         { wall: { n:30, p50_ms:19.9434, mean_ms:20.6176, p95_ms:29.1244, min_ms:11.6314, max_ms:30.0593, stdev_ms:5.9644 }, bd: { exec_wall_ms:19.3078, begin_ms:0.5053, end_ms:0.2608, zfs_snap_ms:0, zfs_diff_ms:0 }, raw:10.23, drops:0, tr: { exact:true, r:0, rmin:0, rmax:0, w:0, wmin:0, wmax:0, d:0, dmin:0, dmax:0 } },
+          git_status_diff:   { wall: { n:25, p50_ms:31.5225, mean_ms:32.6790, p95_ms:39.6502, min_ms:27.4422, max_ms:40.3406, stdev_ms:3.8520 }, bd: { exec_wall_ms:28.6573, begin_ms:0.5632, end_ms:2.8794, zfs_snap_ms:0, zfs_diff_ms:0 }, raw:721.0, drops:0, tr: { exact:true, r:486, rmin:486, rmax:486, w:0, wmin:0, wmax:0, d:29, dmin:29, dmax:29 } },
+          tree_grep_scan:    { wall: { n:25, p50_ms:30.3778, mean_ms:29.9436, p95_ms:34.3415, min_ms:24.9550, max_ms:37.8818, stdev_ms:3.4234 }, bd: { exec_wall_ms:26.3368, begin_ms:0.5539, end_ms:2.4872, zfs_snap_ms:0, zfs_diff_ms:0 }, raw:541.0, drops:0, tr: { exact:true, r:442, rmin:442, rmax:442, w:0, wmin:0, wmax:0, d:21, dmin:21, dmax:21 } },
+          large_io_burst:    { wall: { n:10, p50_ms:133.7317, mean_ms:132.8401, p95_ms:137.7697, min_ms:125.1381, max_ms:137.7697, stdev_ms:4.0068 }, bd: { exec_wall_ms:131.3172, begin_ms:0.6473, end_ms:0.3131, zfs_snap_ms:0, zfs_diff_ms:0 }, raw:661.1, drops:0, tr: { exact:true, r:3, rmin:3, rmax:3, w:1, wmin:1, wmax:1, d:0, dmin:0, dmax:0 } },
+          pytest_suite:      { wall: { n:10, p50_ms:345.5848, mean_ms:347.5353, p95_ms:357.7308, min_ms:342.5560, max_ms:357.7308, stdev_ms:4.9960 }, bd: { exec_wall_ms:345.2490, begin_ms:0.5033, end_ms:1.2316, zfs_snap_ms:0, zfs_diff_ms:0 }, raw:894.8, drops:0, tr: { exact:true, r:81, rmin:81, rmax:81, w:0, wmin:0, wmax:0, d:9, dmin:9, dmax:9 } },
+          c_multi_file_build:{ wall: { n:10, p50_ms:322.0288, mean_ms:319.1138, p95_ms:325.2479, min_ms:306.9360, max_ms:325.2479, stdev_ms:6.6038 }, bd: { exec_wall_ms:317.4400, begin_ms:0.5971, end_ms:0.5420, zfs_snap_ms:0, zfs_diff_ms:0 }, raw:2615.3, drops:0, tr: { exact:true, r:20, rmin:20, rmax:20, w:1, wmin:1, wmax:1, d:1, dmin:1, dmax:1 } }
+        },
+        crab_after_pr_tracepoint_fallback: {
+          noop_exec:         { wall: { n:30, p50_ms:55.8948, mean_ms:58.6917, p95_ms:69.1293, min_ms:46.4804, max_ms:157.4368, stdev_ms:19.3319 }, bd: { exec_wall_ms:22.8570, begin_ms:10.0992, end_ms:25.2166, zfs_snap_ms:9.4177, zfs_diff_ms:24.9563 }, raw:15.0, drops:0, tr: { exact:false, r:1, rmin:1, rmax:1, w:0, wmin:0, wmax:0, d:0, dmin:0, dmax:0 } },
+          git_status_diff:   { wall: { n:25, p50_ms:88.4105, mean_ms:91.3936, p95_ms:102.8460, min_ms:81.3623, max_ms:110.6212, stdev_ms:7.3997 }, bd: { exec_wall_ms:27.9536, begin_ms:9.4118, end_ms:53.5001, zfs_snap_ms:8.7324, zfs_diff_ms:52.9466 }, raw:122.0, drops:0, tr: { exact:false, r:41, rmin:41, rmax:41, w:0, wmin:0, wmax:0, d:23, dmin:15, dmax:25 } },
+          tree_grep_scan:    { wall: { n:25, p50_ms:63.8324, mean_ms:66.9260, p95_ms:70.3502, min_ms:57.9824, max_ms:140.4674, stdev_ms:15.5945 }, bd: { exec_wall_ms:29.6511, begin_ms:9.6704, end_ms:27.0149, zfs_snap_ms:8.9139, zfs_diff_ms:24.5907 }, raw:484.0, drops:0, tr: { exact:false, r:431, rmin:423, rmax:435, w:0, wmin:0, wmax:0, d:17, dmin:10, dmax:20 } },
+          large_io_burst:    { wall: { n:10, p50_ms:201.9928, mean_ms:204.4633, p95_ms:214.3537, min_ms:197.4942, max_ms:214.3537, stdev_ms:5.9277 }, bd: { exec_wall_ms:133.4863, begin_ms:11.6254, end_ms:58.7232, zfs_snap_ms:10.8477, zfs_diff_ms:57.1606 }, raw:468.0, drops:0, tr: { exact:false, r:203, rmin:203, rmax:203, w:1, wmin:1, wmax:1, d:0, dmin:0, dmax:0 } },
+          pytest_suite:      { wall: { n:10, p50_ms:599.8339, mean_ms:590.6856, p95_ms:616.4308, min_ms:486.4408, max_ms:616.4308, stdev_ms:37.6007 }, bd: { exec_wall_ms:337.6137, begin_ms:9.7777, end_ms:242.7091, zfs_snap_ms:9.0255, zfs_diff_ms:242.0250 }, raw:769.7, drops:0, tr: { exact:false, r:82, rmin:82, rmax:82, w:0, wmin:0, wmax:0, d:0, dmin:0, dmax:2 } },
+          c_multi_file_build:{ wall: { n:10, p50_ms:420.2763, mean_ms:421.3627, p95_ms:439.9799, min_ms:403.8487, max_ms:439.9799, stdev_ms:11.9118 }, bd: { exec_wall_ms:327.1671, begin_ms:14.3780, end_ms:79.2332, zfs_snap_ms:13.6607, zfs_diff_ms:78.8376 }, raw:925.0, drops:0, tr: { exact:false, r:20, rmin:20, rmax:20, w:1, wmin:1, wmax:1, d:0, dmin:0, dmax:1 } }
+        }
+      }
+    };
+
+    const CONC_DATA = {
+      baseline: { pid: 2425796, rss_mib: 41.98, hwm_mib: 47.75 },
+      tiers: [1, 16, 32, 64],
+      workloads: {
+        concurrent_repo_scan_and_write: {
+          id: "concurrent_repo_scan_and_write",
+          name: "场景一：多沙箱代码扫描 + 原子改写",
+          short: "场景一：代码扫描 + 原子改写",
+          desc: "每个并发任务执行 20 次文件状态检查 + 5 次不存在路径探测 + 10 次文件读取 + 通过临时文件重命名原子写回；逐任务校验捕获到的读/负查找/写集合 100% 精确且互不串扰。",
+          color: "var(--chart-2)",
+          tiers: {
+            1:  { c:1,  peak_exec:1,  peak_bpf:1,  total:20,  tput:29.55,  wall:{p50_ms:32.3663,mean_ms:33.4812,p95_ms:39.7799,max_ms:45.2491}, begin:{p50_ms:0.5755,p95_ms:0.6529}, exec_wall:{p50_ms:30.8960,p95_ms:38.0036}, end:{p50_ms:0.4055,p95_ms:0.4589,max_ms:0.6750}, raw:1500,  drops:0, exact:true, iso:true, cpu_pct:2.95,  cpu_ms:1.0000, rss:68.79 },
+            16: { c:16, peak_exec:16, peak_bpf:16, total:80,  tput:173.05, wall:{p50_ms:76.7589,mean_ms:75.2847,p95_ms:87.0578,max_ms:90.9555}, begin:{p50_ms:12.8634,p95_ms:26.5584}, exec_wall:{p50_ms:53.8874,p95_ms:69.5273}, end:{p50_ms:1.2719,p95_ms:5.8226,max_ms:8.7359}, raw:6798,  drops:0, exact:true, iso:true, cpu_pct:8.65,  cpu_ms:0.5000, rss:70.34 },
+            32: { c:32, peak_exec:32, peak_bpf:32, total:160, tput:182.73, wall:{p50_ms:140.6613,mean_ms:136.3746,p95_ms:181.7106,max_ms:189.0873}, begin:{p50_ms:35.2732,p95_ms:69.3048}, exec_wall:{p50_ms:82.2651,p95_ms:118.8348}, end:{p50_ms:3.8043,p95_ms:15.4463,max_ms:37.3771}, raw:13581, drops:0, exact:true, iso:true, cpu_pct:10.28, cpu_ms:0.5625, rss:73.62 },
+            64: { c:64, peak_exec:64, peak_bpf:58, total:320, tput:193.14, wall:{p50_ms:284.8032,mean_ms:275.2185,p95_ms:318.2981,max_ms:326.1719}, begin:{p50_ms:79.1934,p95_ms:157.3747}, exec_wall:{p50_ms:144.1266,p95_ms:198.3019}, end:{p50_ms:7.2852,p95_ms:52.3629,max_ms:106.6755}, raw:27076, drops:0, exact:true, iso:true, cpu_pct:10.26, cpu_ms:0.5313, rss:77.36 }
+          }
+        },
+        concurrent_ephemeral_io_burst: {
+          id: "concurrent_ephemeral_io_burst",
+          name: "场景二：多沙箱高频临时文件风暴",
+          short: "场景二：高频临时文件风暴",
+          desc: "每个并发任务读取 4 MiB 文件 + 3 次不存在路径探测 + 创建/写入/读取/删除 40 个临时文件 + 保留 1 个最终输出文件（64 路单波次瞬时制造 2,560 次临时文件生灭）。",
+          color: "var(--chart-5)",
+          tiers: {
+            1:  { c:1,  peak_exec:1,  peak_bpf:1,  total:20,  tput:25.43,  wall:{p50_ms:39.3549,mean_ms:38.9782,p95_ms:45.3252,max_ms:45.7825}, begin:{p50_ms:0.5938,p95_ms:0.7378}, exec_wall:{p50_ms:37.5922,p95_ms:43.9978}, end:{p50_ms:0.2917,p95_ms:0.3525,max_ms:0.3880}, raw:3480,  drops:0, exact:true, iso:true, cpu_pct:2.54,  cpu_ms:1.0000, rss:77.36 },
+            16: { c:16, peak_exec:16, peak_bpf:16, total:80,  tput:164.90, wall:{p50_ms:82.1057,mean_ms:79.1553,p95_ms:92.4492,max_ms:95.7725}, begin:{p50_ms:12.2311,p95_ms:23.9744}, exec_wall:{p50_ms:62.9428,p95_ms:74.2903}, end:{p50_ms:1.0141,p95_ms:4.8047,max_ms:10.4620}, raw:13969, drops:0, exact:true, iso:true, cpu_pct:10.31, cpu_ms:0.6250, rss:77.36 },
+            32: { c:32, peak_exec:32, peak_bpf:32, total:160, tput:172.04, wall:{p50_ms:155.1801,mean_ms:149.8690,p95_ms:191.7716,max_ms:195.2467}, begin:{p50_ms:26.8750,p95_ms:74.7689}, exec_wall:{p50_ms:101.5846,p95_ms:134.5371}, end:{p50_ms:2.7470,p95_ms:16.8088,max_ms:32.8654}, raw:27947, drops:0, exact:true, iso:true, cpu_pct:10.75, cpu_ms:0.6250, rss:77.36 },
+            64: { c:64, peak_exec:64, peak_bpf:57, total:320, tput:169.43, wall:{p50_ms:323.6916,mean_ms:308.9748,p95_ms:390.9570,max_ms:394.5576}, begin:{p50_ms:90.8977,p95_ms:180.1421}, exec_wall:{p50_ms:166.8091,p95_ms:241.6616}, end:{p50_ms:5.7402,p95_ms:84.6482,max_ms:207.6062}, raw:55801, drops:0, exact:true, iso:true, cpu_pct:9.53,  cpu_ms:0.5625, rss:77.38 }
+          }
+        }
+      }
+    };
+
+    const PIPELINE_STAGES = [
+      {
+        id: "cgroup",
+        step: "01",
+        title: "独立进程分组隔离",
+        sub: "每条命令独享 cgroup v2",
+        body: "每次开启追踪时，系统先为这条命令建一个独立的 Linux cgroup v2 进程分组，并在命令真正启动前把分组号注册到内核；命令衍生出的所有子进程（例如编译时的多层子进程）都会自动继承同一个追踪编号，从而彻底把同一沙箱内并行运行的其他命令和后台服务隔离开，互不串扰。",
+        pitfall: "如果老环境不支持按命令建独立分组、只能事后按进程号补挂，就存在漏采命令最初几毫秒文件访问的风险——系统会自动把结果标为“非精确”，绝不误报精确。"
+      },
+      {
+        id: "gate",
+        step: "02",
+        title: "不开追踪零损耗开关",
+        sub: "无活跃任务首行短路返回",
+        body: "所有内核探针入口的第一条指令都会先读一个全局计数器：当整台机器上没有任何正在开启追踪的命令时，探针立刻直接返回，不做任何路径读取或内存分配。这就是为什么“改造后关闭追踪的普通沙箱”与升级前的耗时几乎完全一致。",
+        pitfall: "此外，系统库目录（如 /usr、/lib、/bin、/sbin）下的常规只读动态库加载会在内核态直接过滤，大幅减少无意义事件。"
+      },
+      {
+        id: "probes",
+        step: "03",
+        title: "26+ 内核文件探针",
+        sub: "全覆盖读/写/元数据/权限",
+        body: "利用 Linux 内核自带的 BTF 类型信息，直接挂载在虚拟文件系统（VFS）与安全钩子层，完整覆盖打开文件、读取属性（stat）、读软链接、权限探测、查找不存在文件、目录遍历、写入/截断、零拷贝复制、共享内存映射（mmap/mprotect）、修改权限与扩展属性（xattr/ACL）等全部路径。",
+        pitfall: "在 Linux 6.8 内核上实测踩平了三大隐蔽陷阱：① 编译器把 vfs_getattr 内联进了 statx，必须直接挂 security_inode_getattr；② POSIX ACL 权限查询会绕过普通 xattr 直接进 vfs_*_acl；③ 创建已存在目录/链接时在进入主函数前就会提前返回“已存在”错误，已全部针对性直挂探针补齐。"
+      },
+      {
+        id: "dedup",
+        step: "04",
+        title: "内核态高频读写去重",
+        sub: "万次循环读写压成百条事件",
+        body: "同一条命令往往会对同一个文件连续读写成千上万次（比如大文件 4 KB 分块写入）。内核探针内部维护了一张小型去重缓存表：对普通单链接文件的重复读、重复写或重复扫目录，只在第一次上报一条事件，后续上万次直接短路跳过，把 24,576+ 次读写压到仅 661 条事件。",
+        pitfall: "遇到硬链接文件（多个路径指向同一份文件数据）时永不跳过打开绑定，避免漏掉别名路径；同时用目录类型判断把“天然链接数 >= 2 的普通目录”与真正的多链接文件严格区分开。"
+      },
+      {
+        id: "ringbuf",
+        step: "05",
+        title: "共享缓冲区的精确排空",
+        sub: "逐任务计数，彻底消灭假超时",
+        body: "整台机器上所有沙箱共享一个 16 MiB 内核环形事件缓冲区和单个后台守护进程。内核每次往缓冲区提交事件前，都会给对应命令的专属计数器加 1，并立即唤醒后台消费线程。命令结束后，收尾阶段只需等到收齐该命令提交的全部条数即可立刻返回。",
+        pitfall: "旧做法是盯着“全局缓冲区安静几百微秒”，在 64 路高并发下会被别人的流量一直打断而误判超时。升级为“按单条命令精准核对已提交条数 + 50 毫秒超时底线”后，64 路并发下的收尾中位数压低到 5.74–7.29 ms，且实现 0 丢包、0 误降级。"
+      },
+      {
+        id: "reducer",
+        step: "06",
+        title: "净效果归约与软链解析",
+        sub: "自动抵消临时文件，输出四集合",
+        body: "后台守护进程把收集到的内核事件在内存状态机里做“净效果归约”：如果一条命令自己新建了一个临时文件、读写之后又自己删掉（比如编译器产生的 .o 文件或测试临时文件），它对工作区没有留下净影响，系统会自动抵消；同时按 POSIX 规范从左到右解析软链接与上级目录引用，输出最终的精确四集合。",
+        pitfall: "对已被删除的文件名仅在内核明确标记“已移出目录树”时才去掉“ (deleted)”后缀，如果用户真的建了一个名字里带空格和 (deleted) 的普通文件，也能原封不动准确保留。"
+      }
+    ];
+
+    const PROBES_MATRIX = [
+      { cat: "read", catLabel: "读取与属性查询", hook: "打开文件（security_file_open）", sets: "读文件 / 改文件 / 目录绑定", detail: "精准区分只读打开、读写打开但未真正写（仅记入读集合）、新建文件、截断清空；多链接硬链接文件跳过打开去重。" },
+      { cat: "read", catLabel: "读取与属性查询", hook: "查文件与目录属性（security_inode_getattr）", sets: "读文件集合（含目录 stat）", detail: "绕过 Linux 6.8 编译器内联陷阱，直接捕获全部 stat/lstat 查询，使 Git 状态检查完整记录全部 486 项文件与目录。" },
+      { cat: "read", catLabel: "读取与属性查询", hook: "读取/穿越软链接（security_inode_follow_link, readlink）", sets: "读文件集合（软链接本身）", detail: "确保经过工作区软链接或主动读软链接目标时，软链接条目本身也被记录为读依赖。" },
+      { cat: "read", catLabel: "读取与属性查询", hook: "检查文件权限（do_faccessat）", sets: "读文件 / 找不存在路径", detail: "权限检查成功记入读文件集合；若文件不存在（-ENOENT）则记入“找不存在路径”集合。" },
+      { cat: "read", catLabel: "读取与属性查询", hook: "读扩展属性与 ACL 权限（vfs_getxattr / listxattr / vfs_get_acl）", sets: "读文件集合", detail: "覆盖 Linux 6.8 的 POSIX ACL 直派通道以及“属性不存在”的存在性探测。" },
+      { cat: "read", catLabel: "读取与属性查询", hook: "列举目录内容（iterate_dir）", sets: "扫目录集合", detail: "仅当命令真正读取目录项列表（如 ls / glob / 导包）时才记入扫目录集合，单纯把目录当作相对路径句柄打开不会造成误污染。" },
+      { cat: "neg", catLabel: "探测不存在 / 已存在", hook: "路径查找失败（filename_lookup）", sets: "找不存在路径集合", detail: "捕获 stat / access / open 找不到目标时的负查找，并安全解析工作区外指向工作区内的跨树软链接。" },
+      { cat: "neg", catLabel: "探测不存在 / 已存在", hook: "创建目标已存在（filename_create）", sets: "读文件集合（-EEXIST）", detail: "捕获 mkdir / symlink / link / mknod 因目标已存在而失败时的存在性探测依赖。" },
+      { cat: "neg", catLabel: "探测不存在 / 已存在", hook: "路径句柄与独占创建（do_filp_open）", sets: "读文件 / 找不存在路径", detail: "覆盖 O_PATH 纯路径探查、独占创建冲突（-EEXIST）以及打开不存在文件（-ENOENT）。" },
+      { cat: "write", catLabel: "文件内容修改", hook: "普通写、截断与预分配（vfs_write / writev / truncate / fallocate）", sets: "改文件集合", detail: "配合内核态去重与截断优化，既保证零漏记又让大文件连续写几乎零额外事件。" },
+      { cat: "write", catLabel: "文件内容修改", hook: "零拷贝传输与克隆（copy_file_range / splice / clone_file_range）", sets: "读文件 + 改文件集合", detail: "完整覆盖 sendfile、splice、copy_file_range 以及文件系统写时复制克隆，同时记录源文件读与目标文件写。" },
+      { cat: "write", catLabel: "文件内容修改", hook: "共享内存映射写（security_mmap_file / security_file_mprotect）", sets: "改文件集合", detail: "既捕获直接以可写共享方式映射文件，也捕获先只读映射、后续通过 mprotect 升级为可写的隐蔽改写。" },
+      { cat: "write", catLabel: "文件内容修改", hook: "修改权限/时间/属性/ACL（notify_change / vfs_setxattr / vfs_*_acl）", sets: "改文件集合（改目录则降级）", detail: "统一捕获 chmod / chown / touch / xattr / POSIX ACL 改动；即使文件刚被删掉仍在写入，也能通过 inode 追踪。" },
+      { cat: "ns", catLabel: "目录结构与链接变更", hook: "删除、建目录、重命名与建链接（unlink / rmdir / mkdir / symlink / rename / link）", sets: "净效果状态机", detail: "精确抵消命令内生内灭的临时文件，支持原子替换重命名（rename）与双文件互换（RENAME_EXCHANGE）。" },
+      { cat: "downgrade", catLabel: "保守降级边界", hook: "异步 I/O 引擎（io_uring_create）", sets: "标记为“非精确”", detail: "一旦发现命令创建了 io_uring 异步通道（可能绕过同步任务挂钩），立刻保守降级，交由上层串行执行。" },
+      { cat: "downgrade", catLabel: "保守降级边界", hook: "改已有目录元数据 / 重命名已有目录 / 存在未观测硬链接别名", sets: "标记为“非精确”", detail: "遇到改动目录本身权限、重命名整个既有目录树，或文件存在未被当前命令看到的其他硬链接路径时，一律保守降级。" },
+      { cat: "downgrade", catLabel: "保守降级边界", hook: "软链瞬时竞态 / 独立设备挂载负查找 / 缓冲区排空超时或丢包", sets: "标记为“非精确”", detail: "遇到悬空软链接在收尾前被删改、软链跳转超 40 层、50 ms 内未排空或发生任何 1 条丢包，全部严格 fail-closed 降级。" }
+    ];
+
+    // =========================================================================
+    // 2. State, Helpers & Theme Management
+    // =========================================================================
+    const state = {
+      theme: (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light",
+      viewMode: "tabs",
+      activeTab: "serial",
+      serialMetric: "p50_ms",
+      serialWorkload: "all",
+      visibleModes: new Set(SERIAL_META.modes.map(m => m.id)),
+      breakdownWorkload: "all",
+      concWorkload: "both",
+      concStat: "p50_ms",
+      concTier: 64,
+      activePipeStage: "probes",
+      probeCat: "all",
+      rawDataset: "serial",
+      rawSortCol: "p50",
+      rawSortDir: "asc",
+      rawSearch: "",
+      rawModeFilter: "all"
+    };
+
+    const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v)) ? "—" : Number(v).toFixed(d);
+    const fmtSign = (v, d = 2) => (v >= 0 ? "+" : "") + Number(v).toFixed(d);
+    const fmtInt = (v) => Number(v).toLocaleString("en-US");
+    const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+    function applyTheme() {
+      document.documentElement.setAttribute("data-theme", state.theme);
+      document.getElementById("btnTheme").textContent = state.theme === "dark" ? "☀ 浅色模式" : "☾ 深色模式";
+    }
+
+    // Floating Tooltip
+    const tooltipEl = document.getElementById("chartTooltip");
+    function hideTooltip() {
+      tooltipEl.style.opacity = "0";
+    }
+    function bindTooltips(container) {
+      container.querySelectorAll("[data-tip]").forEach(el => {
+        el.addEventListener("mouseenter", e => {
+          tooltipEl.innerHTML = el.getAttribute("data-tip");
+          tooltipEl.style.opacity = "1";
+          moveTip(e);
+        });
+        el.addEventListener("mousemove", moveTip);
+        el.addEventListener("mouseleave", hideTooltip);
+      });
+    }
+    function moveTip(e) {
+      const pad = 14;
+      let x = e.clientX + pad;
+      let y = e.clientY + pad;
+      const r = tooltipEl.getBoundingClientRect();
+      if (x + r.width > window.innerWidth - 8) x = e.clientX - r.width - pad;
+      if (y + r.height > window.innerHeight - 8) y = e.clientY - r.height - pad;
+      tooltipEl.style.left = Math.max(8, x) + "px";
+      tooltipEl.style.top = Math.max(8, y) + "px";
+    }
+
+    // =========================================================================
+    // 3. Layout Switching
+    // =========================================================================
+    function syncViewLayout() {
+      hideTooltip();
+      const tabBar = document.getElementById("tabBar");
+      const btnTabs = document.getElementById("btnViewTabs");
+      const btnAll = document.getElementById("btnViewAll");
+      const sections = document.querySelectorAll(".report-section");
+
+      if (state.viewMode === "all") {
+        tabBar.classList.add("hidden");
+        btnTabs.classList.remove("btn-active");
+        btnAll.classList.add("btn-active");
+        sections.forEach(s => s.classList.remove("hidden"));
+      } else {
+        tabBar.classList.remove("hidden");
+        btnTabs.classList.add("btn-active");
+        btnAll.classList.remove("btn-active");
+        sections.forEach(s => s.classList.toggle("hidden", s.id !== "sec-" + state.activeTab));
+      }
+      document.querySelectorAll(".tab-btn").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.tab === state.activeTab);
+      });
+    }
+
+    // =========================================================================
+    // 4. Section 1: Serial Latency Explorer
+    // =========================================================================
+    function renderModeFilters() {
+      const host = document.getElementById("modeFilterBar");
+      host.innerHTML = SERIAL_META.modes.map(m => {
+        const on = state.visibleModes.has(m.id);
+        return `<button type="button" data-mode="${m.id}" class="mode-pill ${on ? "" : "off"}" title="${esc(m.desc)}">
+          <span class="swatch" style="background:${m.color}"></span>
+          <span class="fw-bold">${m.label}</span>
+        </button>`;
+      }).join("");
+      host.querySelectorAll("[data-mode]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const id = btn.dataset.mode;
+          if (state.visibleModes.has(id)) {
+            if (state.visibleModes.size > 1) state.visibleModes.delete(id);
+          } else {
+            state.visibleModes.add(id);
+          }
+          renderSerialSection();
+        });
+      });
+    }
+
+    function renderWorkloadSelector() {
+      const host = document.getElementById("workloadSelector");
+      const items = [{ id: "all", label: "全部 6 个场景总览（按比例缩放）" }, ...SERIAL_META.workloads.map(w => ({ id: w.id, label: w.name }))];
+      host.innerHTML = items.map(it =>
+        `<button type="button" data-wl="${it.id}" class="btn btn-sm ${state.serialWorkload === it.id ? "btn-active" : ""}">${it.label}</button>`
+      ).join("");
+      host.querySelectorAll("[data-wl]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.serialWorkload = btn.dataset.wl;
+          renderSerialSection();
+        });
+      });
+    }
+
+    function renderSerialChart() {
+      const titleEl = document.getElementById("serialChartTitle");
+      const host = document.getElementById("serialChartHost");
+      const activeModes = SERIAL_META.modes.filter(m => state.visibleModes.has(m.id));
+      const metric = state.serialMetric;
+      const metricName = metric === "p50_ms" ? "中位数耗时 (p50)" : metric === "mean_ms" ? "平均耗时 (mean)" : metric === "p95_ms" ? "95% 慢尾耗时 (p95)" : "平均值 ±1 标准差与最小–最大区间";
+
+      if (state.serialWorkload === "all") {
+        titleEl.textContent = `6 个测试场景 × ${activeModes.length} 种模式相对耗时对比 — ${metricName}（每个场景以最慢模式为 100%，点击任意场景行看精确毫秒刻度）`;
+        const rowH = activeModes.length * 18 + 28;
+        const svgW = 780, padL = 192, padR = 96, padT = 10, padB = 26;
+        const plotW = svgW - padL - padR;
+        const svgH = padT + SERIAL_META.workloads.length * rowH + padB;
+        const statKey = metric === "dist" ? "mean_ms" : metric;
+
+        let parts = [`<svg viewBox="0 0 ${svgW} ${svgH}" style="display:block; width:100%; height:auto;">`];
+        [0, 0.25, 0.5, 0.75, 1].forEach(f => {
+          const x = padL + f * plotW;
+          parts.push(`<line x1="${x}" y1="${padT}" x2="${x}" y2="${svgH - padB}" stroke="var(--border-soft)" stroke-dasharray="${f === 0 ? "" : "3,3"}" />`);
+          parts.push(`<text x="${x}" y="${svgH - 6}" text-anchor="middle" font-size="12" fill="var(--muted)">${Math.round(f * 100)}%</text>`);
+        });
+
+        SERIAL_META.workloads.forEach((wl, wIdx) => {
+          const y0 = padT + wIdx * rowH;
+          const vals = activeModes.map(m => {
+            const w = SERIAL_META.data[m.id][wl.id].wall;
+            return metric === "dist" ? w.max_ms : w[statKey];
+          });
+          const maxVal = Math.max(...vals, 0.001);
+
+          parts.push(`<g data-focus-wl="${wl.id}" style="cursor:pointer;">`);
+          parts.push(`<rect x="0" y="${y0}" width="${svgW}" height="${rowH - 6}" rx="6" fill="transparent" />`);
+          parts.push(`<text x="${padL - 12}" y="${y0 + 20}" text-anchor="end" font-size="12.5" font-weight="700" fill="var(--fg)">${wl.name}</text>`);
+          parts.push(`<text x="${padL - 12}" y="${y0 + 36}" text-anchor="end" font-size="11.5" fill="var(--muted)">实测 ${wl.n} 轮${wl.id === "pytest_suite" ? " · 见下方说明" : ""}</text>`);
+
+          activeModes.forEach((m, mIdx) => {
+            const w = SERIAL_META.data[m.id][wl.id].wall;
+            const y = y0 + 6 + mIdx * 18;
+            const val = w[statKey];
+            const barW = Math.max(3, (val / maxVal) * plotW);
+            const isBtf = m.id === "crab_after_pr_ebpf_btf_vfs";
+            const tip = esc(`<b>${wl.name} · ${m.label}</b><br/>中位数 (p50): ${fmt(w.p50_ms)} ms ｜ 平均: ${fmt(w.mean_ms)} ms<br/>95% 慢尾 (p95): ${fmt(w.p95_ms)} ms ｜ 波动 ±1σ: ${fmt(w.stdev_ms)} ms<br/>最小–最大: ${fmt(w.min_ms)}–${fmt(w.max_ms)} ms（共 ${w.n} 轮）`);
+
+            if (metric === "dist") {
+              const xMin = padL + (w.min_ms / maxVal) * plotW;
+              const xMax = padL + (w.max_ms / maxVal) * plotW;
+              const xLo = padL + (Math.max(0, w.mean_ms - w.stdev_ms) / maxVal) * plotW;
+              const xHi = padL + (Math.min(maxVal, w.mean_ms + w.stdev_ms) / maxVal) * plotW;
+              const xMean = padL + (w.mean_ms / maxVal) * plotW;
+              parts.push(`<g class="svg-hoverable" data-tip="${tip}">`);
+              parts.push(`<line x1="${xMin}" y1="${y + 6}" x2="${xMax}" y2="${y + 6}" stroke="${m.color}" stroke-width="2" opacity="0.65" />`);
+              parts.push(`<rect x="${xLo}" y="${y + 2}" width="${Math.max(4, xHi - xLo)}" height="9" rx="2" fill="${m.color}" opacity="0.92" />`);
+              parts.push(`<circle cx="${xMean}" cy="${y + 6}" r="3.2" fill="var(--fg)" />`);
+              parts.push(`<text x="${xMax + 6}" y="${y + 10}" font-size="11.5" fill="${isBtf ? "var(--fg)" : "var(--muted)"}" font-weight="${isBtf ? "700" : "400"}">${fmt(w.mean_ms, 1)}±${fmt(w.stdev_ms, 1)}</text>`);
+              parts.push(`</g>`);
+            } else {
+              parts.push(`<g class="svg-hoverable" data-tip="${tip}">`);
+              parts.push(`<rect x="${padL}" y="${y + 1}" width="${barW}" height="12.5" rx="3" fill="${m.color}" opacity="${isBtf ? "1" : "0.86"}" />`);
+              parts.push(`<text x="${padL + barW + 6}" y="${y + 11}" font-size="11.5" fill="${isBtf ? "var(--fg)" : "var(--muted)"}" font-weight="${isBtf ? "700" : "400"}">${fmt(val, 2)} ms</text>`);
+              parts.push(`</g>`);
+            }
+          });
+          parts.push(`</g>`);
+        });
+        parts.push(`</svg>`);
+        host.innerHTML = parts.join("");
+        host.querySelectorAll("[data-focus-wl]").forEach(g => {
+          g.addEventListener("click", () => {
+            state.serialWorkload = g.getAttribute("data-focus-wl");
+            renderSerialSection();
+          });
+        });
+      } else {
+        const wl = SERIAL_META.workloads.find(w => w.id === state.serialWorkload);
+        const legendHint = metric === "dist"
+          ? "（圆点为均值，色块为 ±1 标准差，细线为最小–最大区间）"
+          : "（菱形为 95% 慢尾，细横线为 ±1 标准差）";
+        titleEl.textContent = `${wl.name}（实测 ${wl.n} 轮）— 精确毫秒刻度 · ${metricName}${legendHint}`;
+        const svgW = 780, padL = 198, padR = 148, padT = 16, padB = 30, rowH = 48;
+        const plotW = svgW - padL - padR;
+        const svgH = padT + activeModes.length * rowH + padB;
+        const maxVal = Math.max(...activeModes.map(m => {
+          const w = SERIAL_META.data[m.id][wl.id].wall;
+          return Math.max(w.p95_ms, w.mean_ms + w.stdev_ms, metric === "dist" ? w.max_ms : w[metric]);
+        }), 0.001) * 1.08;
+
+        let parts = [`<svg viewBox="0 0 ${svgW} ${svgH}" style="display:block; width:100%; height:auto;">`];
+        for (let i = 0; i <= 4; i++) {
+          const v = (maxVal * i) / 4;
+          const x = padL + (i / 4) * plotW;
+          parts.push(`<line x1="${x}" y1="${padT}" x2="${x}" y2="${svgH - padB}" stroke="var(--border-soft)" stroke-dasharray="${i === 0 ? "" : "3,3"}" />`);
+          parts.push(`<text x="${x}" y="${svgH - 8}" text-anchor="middle" font-size="12" fill="var(--muted)">${fmt(v, v < 10 ? 1 : 0)} ms</text>`);
+        }
+
+        activeModes.forEach((m, idx) => {
+          const w = SERIAL_META.data[m.id][wl.id].wall;
+          const y = padT + idx * rowH;
+          const isBtf = m.id === "crab_after_pr_ebpf_btf_vfs";
+          const val = metric === "dist" ? w.mean_ms : w[metric];
+          const barW = Math.max(3, (val / maxVal) * plotW);
+          const xP95 = padL + (w.p95_ms / maxVal) * plotW;
+          const xLo = padL + (Math.max(0, w.mean_ms - w.stdev_ms) / maxVal) * plotW;
+          const xHi = padL + (Math.min(maxVal, w.mean_ms + w.stdev_ms) / maxVal) * plotW;
+          const xMin = padL + (w.min_ms / maxVal) * plotW;
+          const xMax = padL + (w.max_ms / maxVal) * plotW;
+          const tip = esc(`<b>${wl.name} · ${m.label}</b><br/>中位数 (p50): ${fmt(w.p50_ms)} ms ｜ 平均: ${fmt(w.mean_ms)} ms<br/>95% 慢尾 (p95): ${fmt(w.p95_ms)} ms ｜ 波动 ±1σ: ${fmt(w.stdev_ms)} ms<br/>最小–最大: ${fmt(w.min_ms)}–${fmt(w.max_ms)} ms`);
+
+          parts.push(`<g class="svg-hoverable" data-tip="${tip}">`);
+          parts.push(`<text x="${padL - 12}" y="${y + 21}" text-anchor="end" font-size="12" font-weight="${isBtf ? "700" : "500"}" fill="var(--fg)">${m.label}</text>`);
+          parts.push(`<text x="${padL - 12}" y="${y + 37}" text-anchor="end" font-size="11" fill="var(--muted)">实测 ${w.n} 轮</text>`);
+
+          if (metric === "dist") {
+            parts.push(`<line x1="${xMin}" y1="${y + 22}" x2="${xMax}" y2="${y + 22}" stroke="${m.color}" stroke-width="2" opacity="0.6" />`);
+            parts.push(`<line x1="${xMin}" y1="${y + 15}" x2="${xMin}" y2="${y + 29}" stroke="${m.color}" stroke-width="2" />`);
+            parts.push(`<line x1="${xMax}" y1="${y + 15}" x2="${xMax}" y2="${y + 29}" stroke="${m.color}" stroke-width="2" />`);
+            parts.push(`<rect x="${xLo}" y="${y + 14}" width="${Math.max(5, xHi - xLo)}" height="16" rx="3" fill="${m.color}" opacity="0.92" />`);
+            parts.push(`<circle cx="${padL + barW}" cy="${y + 22}" r="4" fill="var(--fg)" />`);
+            parts.push(`<text x="${xMax + 8}" y="${y + 26}" font-size="12" fill="var(--fg)">${fmt(w.mean_ms, 2)} ± ${fmt(w.stdev_ms, 2)} ms</text>`);
+          } else {
+            parts.push(`<rect x="${padL}" y="${y + 10}" width="${barW}" height="22" rx="4" fill="${m.color}" opacity="${isBtf ? "1" : "0.86"}" />`);
+            parts.push(`<line x1="${xLo}" y1="${y + 21}" x2="${xHi}" y2="${y + 21}" stroke="var(--fg)" stroke-width="1.6" opacity="0.72" />`);
+            parts.push(`<polygon points="${xP95},${y + 15} ${xP95 + 5},${y + 21} ${xP95},${y + 27} ${xP95 - 5},${y + 21}" fill="var(--fg)" opacity="0.88" />`);
+            const labelX = Math.max(padL + barW, xP95, xHi) + 8;
+            parts.push(`<text x="${labelX}" y="${y + 25}" font-size="12" font-weight="${isBtf ? "700" : "400"}" fill="var(--fg)">${fmt(val, 2)} ms (p95 ${fmt(w.p95_ms, 1)})</text>`);
+          }
+          parts.push(`</g>`);
+        });
+        parts.push(`</svg>`);
+        host.innerHTML = parts.join("");
+      }
+      bindTooltips(host);
+    }
+
+    function renderSerialInspector() {
+      const host = document.getElementById("serialInspector");
+      const wl = state.serialWorkload === "all"
+        ? SERIAL_META.workloads[1]
+        : SERIAL_META.workloads.find(w => w.id === state.serialWorkload);
+
+      const bh = SERIAL_META.data.bare_host[wl.id].wall;
+      const bp = SERIAL_META.data.crab_before_pr_plain[wl.id].wall;
+      const ap = SERIAL_META.data.crab_after_pr_plain[wl.id].wall;
+      const bz = SERIAL_META.data.crab_before_pr_zfs_write_keys[wl.id].wall;
+      const ebObj = SERIAL_META.data.crab_after_pr_ebpf_btf_vfs[wl.id];
+      const eb = ebObj.wall;
+
+      const floor = bp.p50_ms - bh.p50_ms;
+      const passD = ap.mean_ms - bp.mean_ms;
+      const passPct = (passD / bp.mean_ms) * 100;
+      const btfD = eb.p50_ms - ap.p50_ms;
+      const btfPct = (btfD / ap.p50_ms) * 100;
+      const speedup = bz.p50_ms / eb.p50_ms;
+      const saved = bz.p50_ms - eb.p50_ms;
+
+      host.innerHTML = `
+        <div class="row-between" style="padding-bottom:10px; border-bottom:1px solid var(--border-soft);">
+          <div>
+            <div class="meta-label">${state.serialWorkload === "all" ? "场景焦点解读（点击左侧任意场景切换）" : "当前聚焦场景"}</div>
+            <div class="fw-bold" style="font-size:15px;">${wl.name}</div>
+            <div class="txt-muted" style="font-size:12px;">${wl.short}</div>
+          </div>
+          <span class="badge badge-success mono">比旧方案快 ${fmt(speedup, 2)}×</span>
+        </div>
+        <div class="stack-sm" style="gap:4px;">
+          <div class="meta-label">实测执行命令</div>
+          <code class="code-block">${esc(wl.argv)}</code>
+        </div>
+        <div class="grid-2" style="gap:8px;">
+          <div class="mini-stat">
+            <div class="mini-stat-label">进入容器固定底座</div>
+            <div class="mini-stat-val mono">${wl.id === "pytest_suite" ? "见下方拆解*" : fmtSign(floor) + " ms"}</div>
+          </div>
+          <div class="mini-stat">
+            <div class="mini-stat-label">关闭追踪后台损耗</div>
+            <div class="mini-stat-val mono">${fmtSign(passPct, 1)}% (${fmtSign(passD)} ms)</div>
+          </div>
+          <div class="mini-stat">
+            <div class="mini-stat-label">开启新追踪增量 (p50)</div>
+            <div class="mini-stat-val mono ${btfD < 0 ? "txt-success" : ""}">${fmtSign(btfPct, 1)}% (${fmtSign(btfD)} ms)</div>
+          </div>
+          <div class="mini-stat">
+            <div class="mini-stat-label">比旧 ZFS 单次节省</div>
+            <div class="mini-stat-val mono txt-success">-${fmt(saved)} ms</div>
+          </div>
+        </div>
+        <div class="mini-stat stack-sm" style="gap:5px; font-size:12px;">
+          <div class="row-between"><span class="txt-muted">精确捕获（读文件 / 改文件 / 扫目录）</span><span class="mono fw-bold">${ebObj.tr.r} / ${ebObj.tr.w} / ${ebObj.tr.d}</span></div>
+          <div class="row-between"><span class="txt-muted">平均内核事件数 / 丢包数</span><span class="mono">${fmt(ebObj.raw, 1)} 条 / <strong class="txt-success">0 丢包</strong></span></div>
+          <div class="row-between"><span class="txt-muted">开追踪准备 / 结束归约平均耗时</span><span class="mono">${fmt(ebObj.bd.begin_ms)} ms / ${fmt(ebObj.bd.end_ms)} ms</span></div>
+        </div>
+        <p class="txt-muted" style="line-height:1.65;">${wl.insight}</p>
+      `;
+    }
+
+    function renderSerialSummaryTable() {
+      const tbody = document.getElementById("serialSummaryTbody");
+      tbody.innerHTML = SERIAL_META.workloads.map(wl => {
+        const bh = SERIAL_META.data.bare_host[wl.id].wall;
+        const bp = SERIAL_META.data.crab_before_pr_plain[wl.id].wall;
+        const ap = SERIAL_META.data.crab_after_pr_plain[wl.id].wall;
+        const bz = SERIAL_META.data.crab_before_pr_zfs_write_keys[wl.id].wall;
+        const ebObj = SERIAL_META.data.crab_after_pr_ebpf_btf_vfs[wl.id];
+        const eb = ebObj.wall;
+
+        const floor = bp.p50_ms - bh.p50_ms;
+        const pD = ap.mean_ms - bp.mean_ms;
+        const pPct = (pD / bp.mean_ms) * 100;
+        const eP50D = eb.p50_ms - ap.p50_ms;
+        const eP50Pct = (eP50D / ap.p50_ms) * 100;
+        const eMD = eb.mean_ms - ap.mean_ms;
+        const eMPct = (eMD / ap.mean_ms) * 100;
+        const sp = bz.p50_ms / eb.p50_ms;
+        const sav = bz.p50_ms - eb.p50_ms;
+        const selected = state.serialWorkload === wl.id;
+
+        return `<tr data-row-wl="${wl.id}" class="${selected ? "row-selected" : ""}" style="cursor:pointer;">
+          <td class="ta-left"><div class="fw-bold">${wl.name}</div><div class="txt-muted">${wl.short}</div></td>
+          <td class="ta-right mono">${wl.id === "pytest_suite" ? "环境不同*" : fmtSign(floor) + " ms"}</td>
+          <td class="ta-right mono">${fmtSign(pPct, 1)}%<div class="txt-muted">${fmtSign(pD)} ms (波动 ±${fmt(ap.stdev_ms)})</div></td>
+          <td class="ta-right mono ${eP50D < 0 ? "txt-success fw-bold" : ""}">${fmtSign(eP50Pct, 1)}% / ${fmtSign(eMPct, 1)}%<div class="txt-muted" style="font-weight:400;">${fmtSign(eP50D)} / ${fmtSign(eMD)} ms</div></td>
+          <td class="ta-right mono fw-bold txt-success">快 ${fmt(sp, 2)}×<div style="font-weight:400;">省 ${fmt(sav)} ms</div></td>
+          <td class="ta-center mono">${ebObj.tr.r} 读 / ${ebObj.tr.w} 改 / ${ebObj.tr.d} 目录<div class="txt-success fw-bold">100% 精确</div></td>
+        </tr>`;
+      }).join("");
+      tbody.querySelectorAll("[data-row-wl]").forEach(tr => {
+        tr.addEventListener("click", () => {
+          state.serialWorkload = tr.getAttribute("data-row-wl");
+          renderSerialSection();
+        });
+      });
+    }
+
+    function renderSerialSection() {
+      hideTooltip();
+      document.querySelectorAll(".serial-metric-btn").forEach(btn => {
+        btn.classList.toggle("btn-active", btn.dataset.metric === state.serialMetric);
+      });
+      renderModeFilters();
+      renderWorkloadSelector();
+      renderSerialChart();
+      renderSerialInspector();
+      renderSerialSummaryTable();
+    }
+
+    // =========================================================================
+    // 5. Section 2: Stage Breakdown & Accuracy
+    // =========================================================================
+    function renderBreakdownSection() {
+      hideTooltip();
+      const btnHost = document.getElementById("breakdownWorkloadBtns");
+      const opts = [{ id: "all", label: "全部 6 个场景" }, ...SERIAL_META.workloads.map(w => ({ id: w.id, label: w.name }))];
+      btnHost.innerHTML = opts.map(o =>
+        `<button type="button" data-bwl="${o.id}" class="btn btn-sm ${state.breakdownWorkload === o.id ? "btn-active" : ""}">${o.label}</button>`
+      ).join("");
+      btnHost.querySelectorAll("[data-bwl]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.breakdownWorkload = btn.dataset.bwl;
+          renderBreakdownSection();
+        });
+      });
+
+      const targetWls = state.breakdownWorkload === "all"
+        ? SERIAL_META.workloads
+        : SERIAL_META.workloads.filter(w => w.id === state.breakdownWorkload);
+
+      const trackModes = [
+        { id: "crab_before_pr_zfs_write_keys", label: "旧方案：ZFS 快照" },
+        { id: "crab_after_pr_ebpf_btf_vfs", label: "★ 新方案：eBPF 追踪" },
+        { id: "crab_after_pr_tracepoint_fallback", label: "兼容兜底：无 BTF 回退" }
+      ];
+
+      const svgW = 720, padL = 176, padR = 88, padT = 8, padB = 14, rowH = 82;
+      const plotW = svgW - padL - padR;
+      const svgH = padT + targetWls.length * rowH + padB;
+
+      let parts = [`<svg viewBox="0 0 ${svgW} ${svgH}" style="display:block; width:100%; height:auto;">`];
+      targetWls.forEach((wl, wIdx) => {
+        const y0 = padT + wIdx * rowH;
+        const maxMean = Math.max(...trackModes.map(tm => SERIAL_META.data[tm.id][wl.id].wall.mean_ms), 1);
+
+        parts.push(`<text x="4" y="${y0 + 16}" font-size="12.5" font-weight="700" fill="var(--fg)">${wl.name}</text>`);
+        parts.push(`<line x1="${padL}" y1="${y0 + rowH - 6}" x2="${svgW - padR}" y2="${y0 + rowH - 6}" stroke="var(--border-soft)" />`);
+
+        trackModes.forEach((tm, mIdx) => {
+          const rec = SERIAL_META.data[tm.id][wl.id];
+          const total = rec.wall.mean_ms;
+          const b = rec.bd;
+          const segBegin = tm.id === "crab_before_pr_zfs_write_keys" ? b.zfs_snap_ms : b.begin_ms;
+          const segExec = b.exec_wall_ms;
+          const segEnd = tm.id === "crab_before_pr_zfs_write_keys" ? b.zfs_diff_ms : b.end_ms;
+          const segRest = Math.max(0, total - segBegin - segExec - segEnd);
+          const y = y0 + 23 + mIdx * 18;
+          const isBtf = tm.id === "crab_after_pr_ebpf_btf_vfs";
+          const tip = esc(`<b>${wl.name} · ${tm.label}</b><br/>总平均耗时: ${fmt(total)} ms<br/>命令前准备: ${fmt(segBegin)} ms<br/>命令实际运行: ${fmt(segExec)} ms<br/>命令后收尾: ${fmt(segEnd)} ms`);
+
+          parts.push(`<g class="svg-hoverable" data-tip="${tip}">`);
+          parts.push(`<text x="${padL - 10}" y="${y + 11}" text-anchor="end" font-size="11.5" font-weight="${isBtf ? "700" : "400"}" fill="${isBtf ? "var(--fg)" : "var(--muted)"}">${tm.label}</text>`);
+          let x = padL;
+          [
+            { v: segBegin, c: "var(--chart-2)" },
+            { v: segExec,  c: "var(--chart-1)" },
+            { v: segEnd,   c: "var(--chart-4)" },
+            { v: segRest,  c: "var(--chart-5)" }
+          ].forEach(s => {
+            const w = (s.v / maxMean) * plotW;
+            if (w > 0.5) {
+              parts.push(`<rect x="${x}" y="${y + 1}" width="${w}" height="12.5" fill="${s.c}" opacity="${isBtf ? "0.98" : "0.82"}" />`);
+              x += w;
+            }
+          });
+          parts.push(`<text x="${x + 6}" y="${y + 11}" font-size="12" font-weight="${isBtf ? "700" : "400"}" fill="var(--fg)">${fmt(total, 1)} ms</text>`);
+          parts.push(`</g>`);
+        });
+      });
+      parts.push(`</svg>`);
+      const bdHost = document.getElementById("breakdownChartHost");
+      bdHost.innerHTML = parts.join("");
+      bindTooltips(bdHost);
+
+      document.getElementById("breakdownInsights").innerHTML = `
+        <div class="mini-stat">
+          <div class="fw-bold" style="margin-bottom:4px;">1. 彻底免除每次命令 31–260 ms 的 ZFS 快照税</div>
+          <p class="txt-muted">旧方案每跑一条命令都得先拍一张 ZFS 快照（固定花 <strong>8.70–13.38 ms</strong>），跑完再执行快照差异比对并销毁快照（花 <strong>22.84–250.50 ms</strong>）。新 eBPF 方案把这两项彻底归零，命令前准备仅 <strong>0.50–0.65 ms</strong>，结束后归约仅 <strong>0.26–2.88 ms</strong>。</p>
+        </div>
+        <div class="mini-stat">
+          <div class="fw-bold" style="margin-bottom:4px;">2. 为什么“无 BTF 兼容回退模式”永远不标精确？</div>
+          <p class="txt-muted">在裁剪了 BTF 类型信息的老内核上，回退方案只能等后台去异步查 <span class="inline-code">/proc</span> 里的进程文件句柄，遇到短命文件必然来不及查：例如单元测试漏掉 7–9 个扫描目录（只捕到 0–2 个，真实应为 9 个），大文件读写没能抵消 200 个临时文件（多报成 203 个读），Git 检查只看到 41 个文件（真实为 486 个）。因此系统诚实标记它为“非精确”。</p>
+        </div>
+        <div class="mini-stat">
+          <div class="fw-bold" style="margin-bottom:4px;">3. 跨轮次 100% 确定性一致、零丢包</div>
+          <p class="txt-muted">在全部 6 个场景共 110 轮新 eBPF 实测中，内核事件缓冲区累计 <strong>0 丢包</strong>，且每个场景捕获到的“读文件 / 改文件 / 扫目录”数量在每一轮重复测试中都<strong>分毫不差（最小值 == 最大值）</strong>。</p>
+        </div>
+      `;
+
+      const notes = {
+        noop_exec: "纯控制面基线：前准备 + 后收尾合计仅 0.77 ms；兼容回退模式多混入 1 条噪声读。",
+        git_status_diff: "新方案捕全 486 项文件与目录状态读取；兼容回退漏掉 91.6% 读取，且目录数在 15–25 间抖动。",
+        tree_grep_scan: "新方案 25 轮稳定捕获 442 读 + 21 目录；兼容回退文件读（423–435）和目录数（10–20）均不稳定。",
+        large_io_burst: "24,576+ 次读写压成 661 条事件，200 个临时文件 100% 自动抵消；兼容回退泄漏成 203 个读文件。",
+        pytest_suite: "10 轮全部稳定捕获 81 个读文件 + 9 个目录；兼容回退漏掉 7–9 个扫描目录（仅捕到 0–2 个）。",
+        c_multi_file_build: "17 文件多进程编译单次平均产生 2,615.3 条内核事件且零丢包，全部中间 .s/.o 临时文件 100% 净抵消。"
+      };
+
+      document.getElementById("accuracyTbody").innerHTML = SERIAL_META.workloads.map(wl => {
+        const eb = SERIAL_META.data.crab_after_pr_ebpf_btf_vfs[wl.id];
+        const lz = SERIAL_META.data.crab_before_pr_zfs_write_keys[wl.id];
+        const fb = SERIAL_META.data.crab_after_pr_tracepoint_fallback[wl.id];
+        const fbRange = (fb.tr.rmin !== fb.tr.rmax || fb.tr.dmin !== fb.tr.dmax)
+          ? `波动：读 ${fb.tr.rmin}–${fb.tr.rmax}，目录 ${fb.tr.dmin}–${fb.tr.dmax}`
+          : "固定但标记非精确";
+        return `<tr>
+          <td class="ta-left fw-bold">${wl.name}</td>
+          <td class="ta-right mono">${fmt(eb.bd.begin_ms)} / ${fmt(eb.bd.end_ms)} ms</td>
+          <td class="ta-right mono">${fmt(eb.raw, 1)} / <span class="txt-success fw-bold">0</span></td>
+          <td class="ta-center mono fw-bold txt-success">${eb.tr.r} / ${eb.tr.w} / ${eb.tr.d}</td>
+          <td class="ta-right mono">${fmt(lz.bd.zfs_snap_ms)} / ${fmt(lz.bd.zfs_diff_ms)} ms</td>
+          <td class="ta-center mono txt-warning">${fb.tr.r} / ${fb.tr.w} / ${fb.tr.d}<div class="txt-muted" style="font-family:inherit;">${fbRange}</div></td>
+          <td class="ta-left txt-muted">${notes[wl.id]}</td>
+        </tr>`;
+      }).join("");
+    }
+
+    // =========================================================================
+    // 6. Section 3: Concurrency Charts
+    // =========================================================================
+    function getConcSeriesList() {
+      if (state.concWorkload === "both") {
+        return [CONC_DATA.workloads.concurrent_repo_scan_and_write, CONC_DATA.workloads.concurrent_ephemeral_io_burst];
+      }
+      return [CONC_DATA.workloads[state.concWorkload]];
+    }
+
+    function renderConcThroughputChart() {
+      const series = getConcSeriesList();
+      const tiers = CONC_DATA.tiers;
+      const svgW = 540, svgH = 248, padL = 52, padR = 20, padT = 30, padB = 42;
+      const plotW = svgW - padL - padR, plotH = svgH - padT - padB, maxY = 220;
+
+      let p = [`<svg viewBox="0 0 ${svgW} ${svgH}" style="display:block; width:100%; height:auto;">`];
+      [0, 50, 100, 150, 200].forEach(v => {
+        const y = padT + plotH - (v / maxY) * plotH;
+        p.push(`<line x1="${padL}" y1="${y}" x2="${svgW - padR}" y2="${y}" stroke="var(--border-soft)" stroke-dasharray="${v === 0 ? "" : "3,3"}" />`);
+        p.push(`<text x="${padL - 8}" y="${y + 4}" text-anchor="end" font-size="12" fill="var(--muted)">${v}</text>`);
+      });
+
+      const stepX = plotW / tiers.length;
+      tiers.forEach((c, idx) => {
+        const cx = padL + idx * stepX + stepX / 2;
+        const barW = series.length === 2 ? 32 : 46;
+        series.forEach((s, sIdx) => {
+          const d = s.tiers[c];
+          const h = (d.tput / maxY) * plotH;
+          const x = series.length === 2 ? cx - barW - 3 + sIdx * (barW + 6) : cx - barW / 2;
+          const y = padT + plotH - h;
+          const tip = esc(`<b>${s.name} · ${c} 路并发</b><br/>整体吞吐: ${fmt(d.tput)} 次/秒（共 ${d.total} 次命令）<br/>内核同时追踪并发峰值: ${d.peak_bpf} 条命令<br/>内核采集事件: ${fmtInt(d.raw)} 条（0 丢包）`);
+          p.push(`<g class="svg-hoverable" data-tip="${tip}">`);
+          p.push(`<rect x="${x}" y="${y}" width="${barW}" height="${h}" rx="4" fill="${s.color}" opacity="0.92" />`);
+          p.push(`<text x="${x + barW / 2}" y="${y - 6}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">${fmt(d.tput, 0)}</text>`);
+          p.push(`</g>`);
+        });
+        const bpfLabel = series.map(s => s.tiers[c].peak_bpf).join("/");
+        p.push(`<text x="${cx}" y="${svgH - 20}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">${c} 路并发</text>`);
+        p.push(`<text x="${cx}" y="${svgH - 4}" text-anchor="middle" font-size="11" fill="var(--muted)">追踪峰值:${bpfLabel}</text>`);
+      });
+
+      series.forEach((s, i) => {
+        const lx = padL + i * 225;
+        p.push(`<rect x="${lx}" y="5" width="11" height="11" rx="2" fill="${s.color}" />`);
+        p.push(`<text x="${lx + 16}" y="15" font-size="12" fill="var(--muted)">${s.short}</text>`);
+      });
+      p.push(`</svg>`);
+      const host = document.getElementById("concThroughputChart");
+      host.innerHTML = p.join("");
+      bindTooltips(host);
+    }
+
+    function renderConcLatencyChart() {
+      const targetWl = state.concWorkload === "both"
+        ? CONC_DATA.workloads.concurrent_repo_scan_and_write
+        : CONC_DATA.workloads[state.concWorkload];
+      const titleNode = document.getElementById("concLatencyTitle");
+      if (titleNode) {
+        titleNode.textContent = state.concWorkload === "both"
+          ? "B. 并发下各阶段耗时变化（当前示：场景一，可切顶部按钮看场景二）"
+          : `B. 并发下各阶段耗时变化（${targetWl.short}，单位：毫秒）`;
+      }
+      const tiers = CONC_DATA.tiers;
+      const stat = state.concStat;
+      const statLabel = stat === "p50_ms" ? "中位数" : "95% 慢尾";
+      const svgW = 540, svgH = 248, padL = 52, padR = 44, padT = 30, padB = 32;
+      const plotW = svgW - padL - padR, plotH = svgH - padT - padB;
+      const maxY = Math.ceil(Math.max(...tiers.map(c => targetWl.tiers[c].wall[stat])) / 50) * 50 + 20;
+
+      const lines = [
+        { key: "wall",      label: "总耗时",     color: "var(--chart-6)" },
+        { key: "exec_wall", label: "命令实际运行", color: "var(--chart-2)" },
+        { key: "begin",     label: "开追踪准备",  color: "var(--chart-4)" },
+        { key: "end",       label: "收尾归约",   color: "var(--chart-5)" }
+      ];
+
+      let p = [`<svg viewBox="0 0 ${svgW} ${svgH}" style="display:block; width:100%; height:auto;">`];
+      for (let i = 0; i <= 4; i++) {
+        const v = (maxY * i) / 4;
+        const y = padT + plotH - (i / 4) * plotH;
+        p.push(`<line x1="${padL}" y1="${y}" x2="${svgW - padR}" y2="${y}" stroke="var(--border-soft)" stroke-dasharray="${i === 0 ? "" : "3,3"}" />`);
+        p.push(`<text x="${padL - 8}" y="${y + 4}" text-anchor="end" font-size="12" fill="var(--muted)">${fmt(v, 0)}</text>`);
+      }
+
+      const xPos = idx => padL + (idx / (tiers.length - 1)) * plotW;
+      lines.forEach((ln, lIdx) => {
+        const pts = tiers.map((c, idx) => {
+          const val = targetWl.tiers[c][ln.key][stat];
+          return { c, x: xPos(idx), y: padT + plotH - (val / maxY) * plotH, val };
+        });
+        const dPath = pts.map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(" ");
+        p.push(`<path d="${dPath}" fill="none" stroke="${ln.color}" stroke-width="2.6" />`);
+        pts.forEach((pt, i) => {
+          const tip = esc(`<b>${targetWl.short} · ${pt.c} 路并发</b><br/>${ln.label}（${statLabel}）: ${fmt(pt.val)} ms`);
+          p.push(`<circle class="svg-hoverable" data-tip="${tip}" cx="${pt.x}" cy="${pt.y}" r="4.5" fill="${ln.color}" stroke="var(--card)" stroke-width="1.5" />`);
+          if (i === pts.length - 1) {
+            p.push(`<text x="${pt.x - 8}" y="${pt.y - 8}" text-anchor="end" font-size="12" font-weight="700" fill="var(--fg)">${fmt(pt.val, 1)}</text>`);
+          }
+        });
+        const lx = padL + lIdx * 116;
+        p.push(`<rect x="${lx}" y="5" width="11" height="11" rx="2" fill="${ln.color}" />`);
+        p.push(`<text x="${lx + 15}" y="15" font-size="12" fill="var(--muted)">${ln.label}</text>`);
+      });
+
+      tiers.forEach((c, idx) => {
+        p.push(`<text x="${xPos(idx)}" y="${svgH - 8}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">${c} 路并发</text>`);
+      });
+      p.push(`</svg>`);
+      const host = document.getElementById("concLatencyChart");
+      host.innerHTML = p.join("");
+      bindTooltips(host);
+    }
+
+    function renderConcCpuChart() {
+      const series = getConcSeriesList();
+      const tiers = CONC_DATA.tiers;
+      const svgW = 540, svgH = 232, padL = 52, padR = 20, padT = 30, padB = 42;
+      const plotW = svgW - padL - padR, plotH = svgH - padT - padB, maxY = 14;
+
+      let p = [`<svg viewBox="0 0 ${svgW} ${svgH}" style="display:block; width:100%; height:auto;">`];
+      [0, 3, 6, 9, 12].forEach(v => {
+        const y = padT + plotH - (v / maxY) * plotH;
+        p.push(`<line x1="${padL}" y1="${y}" x2="${svgW - padR}" y2="${y}" stroke="var(--border-soft)" stroke-dasharray="${v === 0 ? "" : "3,3"}" />`);
+        p.push(`<text x="${padL - 8}" y="${y + 4}" text-anchor="end" font-size="12" fill="var(--muted)">${v}%</text>`);
+      });
+      const stepX = plotW / tiers.length;
+      tiers.forEach((c, idx) => {
+        const cx = padL + idx * stepX + stepX / 2;
+        const barW = series.length === 2 ? 32 : 46;
+        series.forEach((s, sIdx) => {
+          const d = s.tiers[c];
+          const h = (d.cpu_pct / maxY) * plotH;
+          const x = series.length === 2 ? cx - barW - 3 + sIdx * (barW + 6) : cx - barW / 2;
+          const y = padT + plotH - h;
+          const tip = esc(`<b>${s.name} · ${c} 路并发</b><br/>后台监控进程单核 CPU 占用: ${fmt(d.cpu_pct)}%<br/>摊到单条命令的 CPU 成本: ${fmt(d.cpu_ms, 3)} ms`);
+          p.push(`<g class="svg-hoverable" data-tip="${tip}">`);
+          p.push(`<rect x="${x}" y="${y}" width="${barW}" height="${h}" rx="4" fill="${s.color}" opacity="0.92" />`);
+          p.push(`<text x="${x + barW / 2}" y="${y - 6}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">${fmt(d.cpu_pct, 1)}%</text>`);
+          p.push(`</g>`);
+        });
+        const msLabel = series.map(s => fmt(s.tiers[c].cpu_ms, 2)).join("/");
+        p.push(`<text x="${cx}" y="${svgH - 20}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">${c} 路并发</text>`);
+        p.push(`<text x="${cx}" y="${svgH - 4}" text-anchor="middle" font-size="11" fill="var(--muted)">单次:${msLabel}ms</text>`);
+      });
+      series.forEach((s, i) => {
+        const lx = padL + i * 225;
+        p.push(`<rect x="${lx}" y="5" width="11" height="11" rx="2" fill="${s.color}" />`);
+        p.push(`<text x="${lx + 16}" y="15" font-size="12" fill="var(--muted)">${s.short}</text>`);
+      });
+      p.push(`</svg>`);
+      const host = document.getElementById("concCpuChart");
+      host.innerHTML = p.join("");
+      bindTooltips(host);
+    }
+
+    function renderConcRssChart() {
+      const allPoints = [
+        { wl: "base", label: "空闲基线", full: "压测前空闲基线", rss: CONC_DATA.baseline.rss_mib },
+        { wl: "concurrent_repo_scan_and_write", label: "场景一·1路", full: "场景一（代码扫描 + 原子改写）· 1 路", rss: 68.79 },
+        { wl: "concurrent_repo_scan_and_write", label: "场景一·16路", full: "场景一（代码扫描 + 原子改写）· 16 路", rss: 70.34 },
+        { wl: "concurrent_repo_scan_and_write", label: "场景一·32路", full: "场景一（代码扫描 + 原子改写）· 32 路", rss: 73.62 },
+        { wl: "concurrent_repo_scan_and_write", label: "场景一·64路", full: "场景一（代码扫描 + 原子改写）· 64 路", rss: 77.36 },
+        { wl: "concurrent_ephemeral_io_burst", label: "场景二·1路", full: "场景二（高频临时文件风暴）· 1 路", rss: 77.36 },
+        { wl: "concurrent_ephemeral_io_burst", label: "场景二·16路", full: "场景二（高频临时文件风暴）· 16 路", rss: 77.36 },
+        { wl: "concurrent_ephemeral_io_burst", label: "场景二·32路", full: "场景二（高频临时文件风暴）· 32 路", rss: 77.36 },
+        { wl: "concurrent_ephemeral_io_burst", label: "场景二·64路", full: "场景二（高频临时文件风暴）· 64 路", rss: 77.38 }
+      ];
+      const points = state.concWorkload === "both"
+        ? allPoints
+        : allPoints.filter(pt => pt.wl === "base" || pt.wl === state.concWorkload);
+      const svgW = 540, svgH = 232, padL = 52, padR = 40, padT = 24, padB = 36;
+      const plotW = svgW - padL - padR, plotH = svgH - padT - padB, maxY = 100;
+
+      let p = [`<svg viewBox="0 0 ${svgW} ${svgH}" style="display:block; width:100%; height:auto;">`];
+      [0, 25, 50, 75, 100].forEach(v => {
+        const y = padT + plotH - (v / maxY) * plotH;
+        p.push(`<line x1="${padL}" y1="${y}" x2="${svgW - padR}" y2="${y}" stroke="var(--border-soft)" stroke-dasharray="${v === 0 ? "" : "3,3"}" />`);
+        p.push(`<text x="${padL - 8}" y="${y + 4}" text-anchor="end" font-size="12" fill="var(--muted)">${v}</text>`);
+      });
+
+      const xPos = i => padL + (i / (points.length - 1)) * plotW;
+      const yPos = v => padT + plotH - (v / maxY) * plotH;
+      const areaPts = points.map((pt, i) => `${xPos(i).toFixed(1)},${yPos(pt.rss).toFixed(1)}`).join(" ");
+      p.push(`<polygon points="${padL},${padT + plotH} ${areaPts} ${svgW - padR},${padT + plotH}" fill="var(--chart-3)" opacity="0.16" />`);
+      p.push(`<polyline points="${areaPts}" fill="none" stroke="var(--chart-3)" stroke-width="2.6" />`);
+
+      points.forEach((pt, i) => {
+        const x = xPos(i), y = yPos(pt.rss);
+        const tip = esc(`<b>${pt.full}</b><br/>后台监控进程物理内存: ${fmt(pt.rss)} MiB`);
+        p.push(`<circle class="svg-hoverable" data-tip="${tip}" cx="${x}" cy="${y}" r="4.5" fill="var(--chart-3)" stroke="var(--card)" stroke-width="1.5" />`);
+        if (i === 0) {
+          p.push(`<text x="${x + 10}" y="${y + 4}" text-anchor="start" font-size="12" font-weight="700" fill="var(--fg)">${fmt(pt.rss, 1)}</text>`);
+        } else if (i === 1 || i === points.length - 1 || (points.length === 9 && i === 4)) {
+          p.push(`<text x="${x}" y="${y - 9}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">${fmt(pt.rss, 1)}</text>`);
+        }
+        if (points.length <= 5 || i === 0 || i === 2 || i === 4 || i === 6 || i === 8) {
+          p.push(`<text x="${x}" y="${svgH - 8}" text-anchor="middle" font-size="11" fill="var(--muted)">${pt.label}</text>`);
+        }
+      });
+      p.push(`</svg>`);
+      const host = document.getElementById("concRssChart");
+      host.innerHTML = p.join("");
+      bindTooltips(host);
+    }
+
+    function renderConcTierDetail() {
+      const c = state.concTier;
+      const wls = getConcSeriesList();
+      const detailEl = document.getElementById("concTierDetail");
+      detailEl.className = wls.length === 1 ? "stack-sm" : "grid-2";
+      detailEl.innerHTML = wls.map(wl => {
+        const d = wl.tiers[c];
+        return `<div class="mini-stat stack-sm">
+          <div class="row-between">
+            <span class="fw-bold" style="font-size:13.5px;">${wl.name}</span>
+            <span class="badge badge-success mono">${c} 路并发 · 峰值追踪 ${d.peak_bpf} 条</span>
+          </div>
+          <p class="txt-muted" style="font-size:12px;">${wl.desc}</p>
+          <div class="grid-3 mono" style="gap:8px; font-size:12px;">
+            <div><span class="meta-label" style="display:block;font-family:inherit;">总耗时 (p50 / p95)</span><strong>${fmt(d.wall.p50_ms)} / ${fmt(d.wall.p95_ms)} ms</strong></div>
+            <div><span class="meta-label" style="display:block;font-family:inherit;">开追踪准备 (p50 / p95)</span><strong>${fmt(d.begin.p50_ms)} / ${fmt(d.begin.p95_ms)} ms</strong></div>
+            <div><span class="meta-label" style="display:block;font-family:inherit;">收尾归约 (p50 / p95)</span><strong>${fmt(d.end.p50_ms)} / ${fmt(d.end.p95_ms)} ms</strong></div>
+            <div><span class="meta-label" style="display:block;font-family:inherit;">整体吞吐量</span><strong>${fmt(d.tput)} 次/秒</strong></div>
+            <div><span class="meta-label" style="display:block;font-family:inherit;">内核事件 / 丢包</span><strong>${fmtInt(d.raw)} / <span class="txt-success">0</span></strong></div>
+            <div><span class="meta-label" style="display:block;font-family:inherit;">监控单核 CPU / 内存</span><strong>${fmt(d.cpu_pct)}% / ${fmt(d.rss)} MiB</strong></div>
+          </div>
+        </div>`;
+      }).join("");
+    }
+
+    function renderConcurrencySection() {
+      hideTooltip();
+      document.querySelectorAll(".conc-wl-btn").forEach(b => b.classList.toggle("btn-active", b.dataset.cwl === state.concWorkload));
+      document.querySelectorAll(".conc-stat-btn").forEach(b => b.classList.toggle("btn-active", b.dataset.cstat === state.concStat));
+      document.querySelectorAll(".conc-tier-btn").forEach(b => b.classList.toggle("btn-active", Number(b.dataset.ctier) === state.concTier));
+      renderConcThroughputChart();
+      renderConcLatencyChart();
+      renderConcCpuChart();
+      renderConcRssChart();
+      renderConcTierDetail();
+    }
+
+    // =========================================================================
+    // 7. Section 4: Architecture & Probe Matrix
+    // =========================================================================
+    function renderArchitectureSection() {
+      const host = document.getElementById("pipelineNodes");
+      host.innerHTML = PIPELINE_STAGES.map(st => {
+        const on = st.id === state.activePipeStage;
+        return `<button type="button" data-pstage="${st.id}" class="pipe-node ${on ? "active" : ""}">
+          <span class="mono fw-bold txt-primary" style="font-size:11.5px;">第 ${st.step} 步</span>
+          <span class="fw-bold" style="font-size:13px;">${st.title}</span>
+          <span class="txt-muted" style="font-size:11.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; width:100%;">${st.sub}</span>
+        </button>`;
+      }).join("");
+      host.querySelectorAll("[data-pstage]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.activePipeStage = btn.getAttribute("data-pstage");
+          renderArchitectureSection();
+        });
+      });
+
+      const cur = PIPELINE_STAGES.find(s => s.id === state.activePipeStage);
+      document.getElementById("pipelineDetail").innerHTML = `
+        <div class="row-wrap">
+          <span class="badge badge-primary mono">第 ${cur.step} 步</span>
+          <span class="fw-bold" style="font-size:14.5px;">${cur.title}</span>
+          <span class="txt-muted">（${cur.sub}）</span>
+        </div>
+        <p style="line-height:1.7;">${cur.body}</p>
+        <div class="callout-warn"><strong>关键工程避坑与安全要点：</strong>${cur.pitfall}</div>
+      `;
+
+      const cats = [
+        { id: "all", label: "全部 (17)" },
+        { id: "read", label: "读取与属性查询" },
+        { id: "neg", label: "探测不存在 / 已存在" },
+        { id: "write", label: "文件内容修改" },
+        { id: "ns", label: "目录结构与链接变更" },
+        { id: "downgrade", label: "保守降级边界" }
+      ];
+      const catHost = document.getElementById("probeCategoryBtns");
+      catHost.innerHTML = cats.map(c =>
+        `<button type="button" data-pcat="${c.id}" class="btn btn-sm ${state.probeCat === c.id ? "btn-active" : ""}">${c.label}</button>`
+      ).join("");
+      catHost.querySelectorAll("[data-pcat]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.probeCat = btn.getAttribute("data-pcat");
+          renderArchitectureSection();
+        });
+      });
+
+      const rows = state.probeCat === "all" ? PROBES_MATRIX : PROBES_MATRIX.filter(r => r.cat === state.probeCat);
+      document.getElementById("probeTbody").innerHTML = rows.map(r => `
+        <tr>
+          <td class="ta-left" style="white-space:nowrap;"><span class="badge ${r.cat === "downgrade" ? "badge-warning" : "badge-neutral"}">${r.catLabel}</span></td>
+          <td class="ta-left fw-bold" style="color:var(--code-fg);">${r.hook}</td>
+          <td class="ta-left">${r.sets}</td>
+          <td class="ta-left txt-muted">${r.detail}</td>
+        </tr>
+      `).join("");
+    }
+
+    // =========================================================================
+    // 8. Section 5: Raw Telemetry Explorer
+    // =========================================================================
+    function buildRawRows() {
+      if (state.rawDataset === "serial") {
+        const rows = [];
+        SERIAL_META.modes.forEach(m => {
+          SERIAL_META.workloads.forEach(wl => {
+            const rec = SERIAL_META.data[m.id][wl.id];
+            rows.push({
+              mode: m.id,
+              modeLabel: m.label,
+              workloadId: wl.id,
+              workload: wl.name,
+              n: rec.wall.n,
+              p50: rec.wall.p50_ms,
+              mean: rec.wall.mean_ms,
+              p95: rec.wall.p95_ms,
+              stdev: rec.wall.stdev_ms,
+              begin: rec.bd.begin_ms ?? rec.bd.zfs_snap_ms ?? null,
+              end: rec.bd.end_ms ?? rec.bd.zfs_diff_ms ?? null,
+              raw: rec.raw ?? null,
+              sets: rec.tr ? (rec.tr.r !== undefined ? `${rec.tr.r} / ${rec.tr.w} / ${rec.tr.d}` : `— / ${rec.tr.w} / —`) : "—",
+              exact: rec.tr && rec.tr.exact !== undefined ? (rec.tr.exact ? "100% 精确" : "非精确") : "—"
+            });
+          });
+        });
+        return rows;
+      } else {
+        const rows = [];
+        Object.values(CONC_DATA.workloads).forEach(wl => {
+          CONC_DATA.tiers.forEach(c => {
+            const d = wl.tiers[c];
+            rows.push({
+              workloadId: wl.id,
+              workload: wl.name,
+              c: d.c,
+              peak_bpf: d.peak_bpf,
+              n: d.total,
+              p50: d.wall.p50_ms,
+              p95: d.wall.p95_ms,
+              begin: d.begin.p50_ms,
+              end: d.end.p50_ms,
+              end_p95: d.end.p95_ms,
+              tput: d.tput,
+              raw: d.raw,
+              cpu: d.cpu_pct,
+              rss: d.rss,
+              exact: (d.exact && d.iso) ? "精确 / 零串扰" : "异常"
+            });
+          });
+        });
+        return rows;
+      }
+    }
+
+    function getFilteredRawRows() {
+      const q = state.rawSearch.trim().toLowerCase();
+      let rows = buildRawRows();
+      if (state.rawModeFilter !== "all") {
+        rows = rows.filter(r => (state.rawDataset === "serial" ? r.mode : r.workloadId) === state.rawModeFilter);
+      }
+      if (q) rows = rows.filter(r => JSON.stringify(r).toLowerCase().includes(q));
+      const col = state.rawSortCol;
+      const dir = state.rawSortDir === "asc" ? 1 : -1;
+      rows.sort((a, b) => {
+        const va = a[col], vb = b[col];
+        if (va === null || va === undefined) return 1;
+        if (vb === null || vb === undefined) return -1;
+        if (typeof va === "number" && typeof vb === "number") return (va - vb) * dir;
+        return String(va).localeCompare(String(vb)) * dir;
+      });
+      return rows;
+    }
+
+    function renderRawSection() {
+      document.getElementById("btnRawSerial").classList.toggle("btn-active", state.rawDataset === "serial");
+      document.getElementById("btnRawConc").classList.toggle("btn-active", state.rawDataset === "conc");
+
+      const sel = document.getElementById("rawModeSelect");
+      const opts = state.rawDataset === "serial"
+        ? [{ v: "all", l: "全部 6 种运行模式" }, ...SERIAL_META.modes.map(m => ({ v: m.id, l: m.label }))]
+        : [{ v: "all", l: "全部 2 个并发场景" }, ...Object.values(CONC_DATA.workloads).map(w => ({ v: w.id, l: w.name }))];
+      sel.innerHTML = opts.map(o => `<option value="${o.v}" ${state.rawModeFilter === o.v ? "selected" : ""}>${o.l}</option>`).join("");
+
+      const cols = state.rawDataset === "serial"
+        ? [
+            { k: "modeLabel", l: "运行模式", align: "left" },
+            { k: "workload", l: "测试场景", align: "left" },
+            { k: "n", l: "轮次", align: "right" },
+            { k: "p50", l: "中位数 (ms)", align: "right" },
+            { k: "mean", l: "平均值 (ms)", align: "right" },
+            { k: "p95", l: "95% 慢尾 (ms)", align: "right" },
+            { k: "stdev", l: "波动 ±1σ", align: "right" },
+            { k: "begin", l: "前准备 (ms)", align: "right" },
+            { k: "end", l: "后收尾 (ms)", align: "right" },
+            { k: "raw", l: "内核事件数", align: "right" },
+            { k: "sets", l: "读 / 改 / 扫目录", align: "center" },
+            { k: "exact", l: "精确状态", align: "center" }
+          ]
+        : [
+            { k: "workload", l: "并发场景", align: "left" },
+            { k: "c", l: "并发路数", align: "right" },
+            { k: "peak_bpf", l: "峰值并发追踪", align: "right" },
+            { k: "n", l: "总执行次", align: "right" },
+            { k: "p50", l: "总耗时 p50", align: "right" },
+            { k: "p95", l: "总耗时 p95", align: "right" },
+            { k: "begin", l: "准备 p50", align: "right" },
+            { k: "end", l: "收尾 p50", align: "right" },
+            { k: "end_p95", l: "收尾 p95", align: "right" },
+            { k: "tput", l: "吞吐 (次/秒)", align: "right" },
+            { k: "raw", l: "内核事件数", align: "right" },
+            { k: "cpu", l: "单核 CPU%", align: "right" },
+            { k: "rss", l: "内存 MiB", align: "right" },
+            { k: "exact", l: "精确与隔离", align: "center" }
+          ];
+
+      document.getElementById("rawThead").innerHTML = `<tr>${cols.map(col => {
+        const arrow = state.rawSortCol === col.k ? (state.rawSortDir === "asc" ? " ▲" : " ▼") : "";
+        return `<th data-sort="${col.k}" class="ta-${col.align} sortable">${col.l}${arrow}</th>`;
+      }).join("")}</tr>`;
+
+      document.getElementById("rawThead").querySelectorAll("[data-sort]").forEach(th => {
+        th.addEventListener("click", () => {
+          const k = th.getAttribute("data-sort");
+          if (state.rawSortCol === k) state.rawSortDir = state.rawSortDir === "asc" ? "desc" : "asc";
+          else { state.rawSortCol = k; state.rawSortDir = "asc"; }
+          renderRawSection();
+        });
+      });
+
+      const rows = getFilteredRawRows();
+      document.getElementById("rawTbody").innerHTML = rows.map(r => `<tr>${cols.map(col => {
+        const v = r[col.k];
+        let txt = v === null || v === undefined ? "—" : v;
+        const isNumCol = typeof v === "number";
+        if (isNumCol && !["n", "c", "peak_bpf"].includes(col.k)) {
+          txt = col.k === "raw" ? (state.rawDataset === "conc" ? fmtInt(v) : fmt(v, 1)) : fmt(v, 2);
+        }
+        const cls = col.k === "exact" && (v === "100% 精确" || v === "精确 / 零串扰") ? "txt-success fw-bold"
+          : col.k === "exact" && v === "非精确" ? "txt-warning fw-bold"
+          : (isNumCol || col.k === "sets") ? "mono" : "";
+        return `<td class="ta-${col.align} ${cls}" style="white-space:nowrap;">${txt}</td>`;
+      }).join("")}</tr>`).join("");
+    }
+
+    function copyText(text) {
+      const toast = document.getElementById("copyToast");
+      const show = () => {
+        toast.classList.remove("hidden");
+        setTimeout(() => toast.classList.add("hidden"), 1800);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(show).catch(() => fallbackCopy(text, show));
+      } else {
+        fallbackCopy(text, show);
+      }
+    }
+    function fallbackCopy(text, onDone) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        if (document.execCommand("copy")) onDone();
+      } catch (_) {}
+      document.body.removeChild(ta);
+    }
+
+    // =========================================================================
+    // 9. Event Listeners & Init
+    // =========================================================================
+    function renderAll() {
+      applyTheme();
+      syncViewLayout();
+      renderSerialSection();
+      renderBreakdownSection();
+      renderConcurrencySection();
+      renderArchitectureSection();
+      renderRawSection();
+    }
+
+    document.getElementById("btnTheme").addEventListener("click", () => {
+      state.theme = state.theme === "dark" ? "light" : "dark";
+      applyTheme();
+    });
+    document.getElementById("btnViewTabs").addEventListener("click", () => { state.viewMode = "tabs"; syncViewLayout(); });
+    document.getElementById("btnViewAll").addEventListener("click", () => { state.viewMode = "all"; syncViewLayout(); });
+    document.querySelectorAll(".tab-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.activeTab = btn.dataset.tab;
+        state.viewMode = "tabs";
+        syncViewLayout();
+      });
+    });
+    document.querySelectorAll(".serial-metric-btn").forEach(btn => {
+      btn.addEventListener("click", () => { state.serialMetric = btn.dataset.metric; renderSerialSection(); });
+    });
+    document.querySelectorAll(".conc-wl-btn").forEach(btn => {
+      btn.addEventListener("click", () => { state.concWorkload = btn.dataset.cwl; renderConcurrencySection(); });
+    });
+    document.querySelectorAll(".conc-stat-btn").forEach(btn => {
+      btn.addEventListener("click", () => { state.concStat = btn.dataset.cstat; renderConcurrencySection(); });
+    });
+    document.querySelectorAll(".conc-tier-btn").forEach(btn => {
+      btn.addEventListener("click", () => { state.concTier = Number(btn.dataset.ctier); renderConcurrencySection(); });
+    });
+    document.getElementById("btnRawSerial").addEventListener("click", () => {
+      state.rawDataset = "serial"; state.rawModeFilter = "all"; state.rawSortCol = "p50"; state.rawSortDir = "asc";
+      renderRawSection();
+    });
+    document.getElementById("btnRawConc").addEventListener("click", () => {
+      state.rawDataset = "conc"; state.rawModeFilter = "all"; state.rawSortCol = "c"; state.rawSortDir = "asc";
+      renderRawSection();
+    });
+    document.getElementById("rawSearch").addEventListener("input", e => { state.rawSearch = e.target.value; renderRawSection(); });
+    document.getElementById("rawModeSelect").addEventListener("change", e => { state.rawModeFilter = e.target.value; renderRawSection(); });
+    document.getElementById("btnCopyCsv").addEventListener("click", () => {
+      const rows = getFilteredRawRows();
+      if (!rows.length) return;
+      const keys = Object.keys(rows[0]);
+      const csv = [keys.join(","), ...rows.map(r => keys.map(k => JSON.stringify(r[k] ?? "")).join(","))].join("\n");
+      copyText(csv);
+    });
+    document.getElementById("btnCopyJson").addEventListener("click", () => {
+      copyText(JSON.stringify(getFilteredRawRows(), null, 2));
+    });
+
+    renderAll();
+  </script>
+</body>
+</html>

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+from integrations.sandboxes.runtime.baseline import apply_sandbox_process_baseline
 from integrations.sandboxes.runtime.image import ImageRuntimeDefaults
 
 
@@ -140,6 +141,7 @@ def _apply_resource_limits(linux_cfg: dict, limits: SandboxResourceLimits | None
             raise ValueError(f"resource_limits.memory_bytes must be positive, got {memory}")
         memory_cfg = dict(resources.get("memory") or {})
         memory_cfg["limit"] = memory
+        memory_cfg["swap"] = memory
         resources["memory"] = memory_cfg
     if limits.pids_limit is not None:
         pids = int(limits.pids_limit)
@@ -369,4 +371,8 @@ def write_bundle_config(
         )
     cfg["root"]["path"] = "rootfs"
     cfg["root"]["readonly"] = False
+    apply_sandbox_process_baseline(cfg)
+    # The default `runc spec` leaves hostname as "runc"; use the sandbox id so
+    # each sandbox is individually identifiable from inside (e.g. `hostname`).
+    cfg["hostname"] = sandbox_name
     config_path.write_text(json.dumps(cfg, indent=2))

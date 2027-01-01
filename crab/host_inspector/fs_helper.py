@@ -229,6 +229,12 @@ class LibbpfFilesystemMonitor:
         self._sync_counter = itertools.count(1)
         self._sync_lock = Lock()
         self._sync_waiters: dict[int, _SyncTiming] = {}
+        self._req_counter = itertools.count(1)
+        self._exec_id_counter = itertools.count(1)
+        self._req_lock = Lock()
+        self._req_waiters: dict[int, tuple[Event, dict[str, object]]] = {}
+        self._active_exec_ids: set[int] = set()
+        self._cached_capabilities: dict[str, object] | None = None
         self._worker_pool: _EventWorkerPool | None = None
 
     def start(self, on_event: Callable[[HelperEvent], None]) -> None:
@@ -242,6 +248,8 @@ class LibbpfFilesystemMonitor:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
             bufsize=1,
         )
         assert self._process.stdout is not None
@@ -281,6 +289,12 @@ class LibbpfFilesystemMonitor:
         if self._worker_pool is not None:
             self._worker_pool.stop()
             self._worker_pool = None
+        self._cached_capabilities = None
+        with self._req_lock:
+            for waiter, _box in self._req_waiters.values():
+                waiter.set()
+            self._req_waiters.clear()
+            self._active_exec_ids.clear()
         if process.stdout is not None:
             process.stdout.close()
         if process.stderr is not None:
@@ -364,6 +378,166 @@ class LibbpfFilesystemMonitor:
                     "ancestor_executable_basename": rule.ancestor_executable_basename or "",
                 }
             )
+
+    def _request_control(
+        self,
+        payload: dict[str, object],
+        *,
+        timeout_s: float = 5.0,
+    ) -> dict[str, object] | None:
+        if self._process is None or self._process.stdin is None:
+            return None
+        req_id = next(self._req_counter)
+        waiter = Event()
+        box: dict[str, object] = {}
+        with self._req_lock:
+            self._req_waiters[req_id] = (waiter, box)
+        try:
+            wire = dict(payload)
+            wire["req_id"] = req_id
+            self._send(wire)
+            if not waiter.wait(timeout=timeout_s):
+                return None
+            return box if box else None
+        finally:
+            with self._req_lock:
+                self._req_waiters.pop(req_id, None)
+
+    def capabilities(self, *, timeout_s: float = 5.0) -> dict[str, object]:
+        if self._cached_capabilities is not None:
+            return dict(self._cached_capabilities)
+        if self._process is None or self._process.stdin is None:
+            return {"btf_vfs_available": False, "helper_running": False, "rw_schema_version": 0}
+        reply = self._request_control({"op": "capabilities"}, timeout_s=timeout_s)
+        if not reply:
+            return {"btf_vfs_available": False, "helper_running": True, "rw_schema_version": 0}
+        result: dict[str, object] = {
+            "btf_vfs_available": bool(reply.get("btf_vfs_available", False)),
+            "helper_running": True,
+            "rw_schema_version": int(reply.get("rw_schema_version", 1) or 1),
+        }
+        self._cached_capabilities = dict(result)
+        return result
+
+    def allocate_exec_id(self) -> int:
+        # Keep exec_id strictly within uint32 range, skipping 0 and active IDs.
+        with self._req_lock:
+            for _ in range(1 << 16):
+                val = next(self._exec_id_counter) & 0xFFFFFFFF
+                if val != 0 and val not in self._active_exec_ids:
+                    self._active_exec_ids.add(val)
+                    return val
+            raise RuntimeError("exhausted active exec_id space")
+
+    def _release_exec_id(self, exec_id: int) -> None:
+        with self._req_lock:
+            self._active_exec_ids.discard(int(exec_id))
+
+    def begin_exec_rw(
+        self,
+        *,
+        sandbox_id: str,
+        exec_cgroup_id: int = 0,
+        root_pid: int = 0,
+        rootfs_s_dev: int = 0,
+        workspace_s_dev: int = 0,
+        workspace_root_ino: int = 0,
+        rootfs_mountpoint: str = "",
+        workspace_dir: str = "/work",
+        max_keys: int = 0,
+        backend: str = "auto",
+        include_tmp_writes: bool = False,
+        exec_id: int | None = None,
+        timeout_s: float = 5.0,
+    ) -> dict[str, object]:
+        if exec_id is not None:
+            eid = int(exec_id)
+            with self._req_lock:
+                self._active_exec_ids.add(eid)
+        else:
+            eid = self.allocate_exec_id()
+        reply = self._request_control(
+            {
+                "op": "begin_exec_rw",
+                "exec_id": eid,
+                "sandbox_id": sandbox_id,
+                "exec_cgroup_id": int(exec_cgroup_id),
+                "root_pid": int(root_pid),
+                "rootfs_s_dev": int(rootfs_s_dev),
+                "workspace_s_dev": int(workspace_s_dev),
+                "workspace_root_ino": int(workspace_root_ino),
+                "rootfs_mountpoint": rootfs_mountpoint,
+                "workspace_dir": workspace_dir,
+                "max_keys": int(max_keys) if max_keys and int(max_keys) > 0 else 0,
+                "backend": backend,
+                "include_tmp_writes": 1 if include_tmp_writes else 0,
+            },
+            timeout_s=timeout_s,
+        )
+        if not reply or not reply.get("ok"):
+            if reply is None and self._process is not None and self._process.stdin is not None:
+                # Best-effort cleanup in case C processed begin_exec_rw right after our timeout.
+                try:
+                    self._send({"op": "end_exec_rw", "req_id": 0, "exec_id": eid, "collect": 0})
+                except Exception:
+                    pass
+            self._release_exec_id(eid)
+            return {
+                "ok": False,
+                "exec_id": eid,
+                "backend": "unavailable",
+                "error": (reply or {}).get("error", "helper_unavailable"),
+            }
+        return {
+            "ok": True,
+            "exec_id": eid,
+            "backend": str(reply.get("backend") or "unavailable"),
+        }
+
+    def end_exec_rw(
+        self,
+        exec_id: int,
+        *,
+        collect: bool = True,
+        timeout_s: float = 5.0,
+    ) -> dict[str, object]:
+        try:
+            reply = self._request_control(
+                {
+                    "op": "end_exec_rw",
+                    "exec_id": int(exec_id),
+                    "collect": 1 if collect else 0,
+                },
+                timeout_s=timeout_s,
+            )
+        finally:
+            self._release_exec_id(exec_id)
+        if not reply:
+            return {
+                "ok": False,
+                "exec_id": int(exec_id),
+                "backend": "unavailable",
+                "ringbuf_drops": 0,
+                "uncertain_events": 1,
+                "raw_events": 0,
+                "reads": [],
+                "writes": [],
+                "dirs": [],
+                "neg_reads": [],
+            }
+        return {
+            "ok": True,
+            "exec_id": int(reply.get("exec_id", exec_id)),
+            "backend": str(reply.get("backend") or "unavailable"),
+            "ringbuf_drops": int(reply.get("ringbuf_drops", 0) or 0),
+            "uncertain_events": int(reply.get("uncertain_events", 0) or 0),
+            "raw_events": int(reply.get("raw_events", 0) or 0),
+            "reads": list(reply.get("reads") or []),
+            "writes": list(reply.get("writes") or []),
+            "dirs": list(reply.get("dirs") or []),
+            "neg_reads": list(reply.get("neg_reads") or []),
+            "has_neg_reads": "neg_reads" in reply,
+        }
 
     def sync(self, sandbox_id: str, timeout_s: float = 2.0) -> bool:
         """Drain events currently in flight for `sandbox_id` and wait
@@ -499,13 +673,35 @@ class LibbpfFilesystemMonitor:
             logger.debug("filesystem monitor stdout closed during shutdown")
 
     def _handle_control_line(self, line: str) -> bool:
-        if '"kind":"sync_ack"' not in line:
+        if (
+            '"kind":"sync_ack"' not in line
+            and '"kind":"capabilities_ack"' not in line
+            and '"kind":"exec_rw_begin_ack"' not in line
+            and '"kind":"exec_rw_result"' not in line
+        ):
             return False
         try:
             payload = json.loads(line)
         except Exception:
             return False
-        if not isinstance(payload, dict) or payload.get("kind") != "sync_ack":
+        if not isinstance(payload, dict):
+            return False
+        kind = payload.get("kind")
+        if kind in {"capabilities_ack", "exec_rw_begin_ack", "exec_rw_result"}:
+            raw_req_id = payload.get("req_id")
+            if raw_req_id is not None:
+                try:
+                    req_id = int(raw_req_id)
+                except (TypeError, ValueError):
+                    return True
+                with self._req_lock:
+                    entry = self._req_waiters.get(req_id)
+                if entry is not None:
+                    waiter, box = entry
+                    box.update(payload)
+                    waiter.set()
+            return True
+        if kind != "sync_ack":
             return False
         raw_id = payload.get("sync_id")
         if raw_id is None:

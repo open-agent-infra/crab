@@ -39,6 +39,7 @@ class ProcessIgnoreRule:
     cmdline_contains: tuple[str, ...] = ()
     ancestor_executable_basename: str | None = None
     scope: str = SCOPE_ALL
+    init_only: bool = False
 
     @classmethod
     def from_raw(cls, raw: object) -> "ProcessIgnoreRule":
@@ -49,6 +50,7 @@ class ProcessIgnoreRule:
         cmdline_contains_raw = raw.get("cmdline_contains", [])
         ancestor_executable_basename = raw.get("ancestor_executable_basename")
         scope = raw.get("scope", SCOPE_ALL)
+        init_only = raw.get("init_only", False)
         if executable_basename is not None and not isinstance(executable_basename, str):
             raise TypeError("executable_basename must be a string")
         if executable_path_contains is not None and not isinstance(executable_path_contains, str):
@@ -59,12 +61,15 @@ class ProcessIgnoreRule:
             raise TypeError("ancestor_executable_basename must be a string")
         if not isinstance(scope, str) or scope not in _VALID_SCOPES:
             raise ValueError(f"scope must be one of {_VALID_SCOPES}, got {scope!r}")
+        if not isinstance(init_only, bool):
+            raise TypeError("init_only must be a boolean")
         return cls(
             executable_basename=executable_basename,
             executable_path_contains=executable_path_contains,
             cmdline_contains=tuple(cmdline_contains_raw),
             ancestor_executable_basename=ancestor_executable_basename,
             scope=scope,
+            init_only=init_only,
         )
 
     def matches(
@@ -72,7 +77,11 @@ class ProcessIgnoreRule:
         identity: ProcessIdentity,
         *,
         ancestor_basenames: frozenset[str] | None = None,
+        init_pid: int | None = None,
     ) -> bool:
+        if self.init_only:
+            if init_pid is None or identity.pid != init_pid:
+                return False
         if self.executable_basename is not None and identity.executable_basename != self.executable_basename:
             return False
         if self.executable_path_contains is not None:
@@ -100,6 +109,8 @@ class ProcessIgnoreRule:
             payload["ancestor_executable_basename"] = self.ancestor_executable_basename
         if self.scope != SCOPE_ALL:
             payload["scope"] = self.scope
+        if self.init_only:
+            payload["init_only"] = True
         return payload
 
 
@@ -254,6 +265,7 @@ def classify_pid_against_rules(
     pid: int,
     rules: tuple[ProcessIgnoreRule, ...],
     *,
+    init_pid: int | None = None,
     cache: PidIdentityCache | None = None,
 ) -> tuple[bool, bool]:
     """Classify `pid` against `rules` in a single proc read (or zero, on
@@ -284,7 +296,7 @@ def classify_pid_against_rules(
     matched_any = False
     matched_fs = False
     for rule in rules:
-        if rule.matches(identity, ancestor_basenames=ancestors):
+        if rule.matches(identity, ancestor_basenames=ancestors, init_pid=init_pid):
             matched_any = True
             if rule.scope == SCOPE_ALL:
                 matched_fs = True
@@ -298,6 +310,7 @@ def pid_matches_ignore_rules(
     rules: tuple[ProcessIgnoreRule, ...],
     *,
     fs_only: bool = False,
+    init_pid: int | None = None,
     cache: PidIdentityCache | None = None,
 ) -> bool:
     """Return True iff `pid` matches at least one applicable rule.
@@ -310,5 +323,7 @@ def pid_matches_ignore_rules(
 
     Pass `cache` to amortize `/proc/PID/...` reads across the hot path.
     """
-    matched_any, matched_fs = classify_pid_against_rules(pid, rules, cache=cache)
+    matched_any, matched_fs = classify_pid_against_rules(
+        pid, rules, init_pid=init_pid, cache=cache
+    )
     return matched_fs if fs_only else matched_any

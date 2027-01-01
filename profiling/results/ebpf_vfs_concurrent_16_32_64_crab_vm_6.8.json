@@ -1,0 +1,499 @@
+{
+  "host": {
+    "hostname": "crab-dev",
+    "kernel": "6.8.0-136-generic",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) 6982P-C",
+    "cpu_count": 8,
+    "mem_gb": 15.62,
+    "btf_vmlinux_present": true,
+    "zfs_version": "zfs-2.2.2-0ubuntu9.5",
+    "python_version": "3.12.3",
+    "timestamp_utc": "2026-12-16T06:55:57Z"
+  },
+  "image": "crab-profiling-bench:latest",
+  "zpool": "crab",
+  "sandbox_pool_size": 16,
+  "concurrencies": [
+    1,
+    16,
+    32,
+    64
+  ],
+  "workloads": {
+    "concurrent_repo_scan_and_write": {
+      "1": {
+        "concurrency": 1,
+        "peak_concurrent_active_execs": 1,
+        "peak_active_bpf_sessions": 1,
+        "measured_waves": 20,
+        "total_execs": 20,
+        "measured_wall_s": 0.6769,
+        "throughput_execs_per_s": 29.55,
+        "wall": {
+          "n": 20,
+          "p50_ms": 32.3663,
+          "mean_ms": 33.4812,
+          "p95_ms": 39.7799,
+          "min_ms": 27.2202,
+          "max_ms": 45.2491,
+          "stdev_ms": 4.3904
+        },
+        "begin": {
+          "n": 20,
+          "p50_ms": 0.5755,
+          "mean_ms": 0.5827,
+          "p95_ms": 0.6529,
+          "min_ms": 0.496,
+          "max_ms": 0.6649,
+          "stdev_ms": 0.0432
+        },
+        "exec_wall": {
+          "n": 20,
+          "p50_ms": 30.896,
+          "mean_ms": 31.8973,
+          "p95_ms": 38.0036,
+          "min_ms": 25.6274,
+          "max_ms": 43.2828,
+          "stdev_ms": 4.3089
+        },
+        "end": {
+          "n": 20,
+          "p50_ms": 0.4055,
+          "mean_ms": 0.4108,
+          "p95_ms": 0.4589,
+          "min_ms": 0.3286,
+          "max_ms": 0.675,
+          "stdev_ms": 0.0716
+        },
+        "raw_events_total": 1500,
+        "raw_events_mean_per_exec": 75.0,
+        "ringbuf_drops_total": 0,
+        "all_trials_exact": true,
+        "isolation_verified": true,
+        "isolation_errors": [],
+        "fs_monitor": {
+          "cpu_s": 0.02,
+          "cpu_pct_of_one_core": 2.95,
+          "cpu_ms_per_exec": 1.0,
+          "rss_mib": 68.79,
+          "hwm_mib": 68.79
+        }
+      },
+      "16": {
+        "concurrency": 16,
+        "peak_concurrent_active_execs": 16,
+        "peak_active_bpf_sessions": 16,
+        "measured_waves": 5,
+        "total_execs": 80,
+        "measured_wall_s": 0.4623,
+        "throughput_execs_per_s": 173.05,
+        "wall": {
+          "n": 80,
+          "p50_ms": 76.7589,
+          "mean_ms": 75.2847,
+          "p95_ms": 87.0578,
+          "min_ms": 49.8694,
+          "max_ms": 90.9555,
+          "stdev_ms": 8.6084
+        },
+        "begin": {
+          "n": 80,
+          "p50_ms": 12.8634,
+          "mean_ms": 14.565,
+          "p95_ms": 26.5584,
+          "min_ms": 4.8716,
+          "max_ms": 29.0663,
+          "stdev_ms": 6.2987
+        },
+        "exec_wall": {
+          "n": 80,
+          "p50_ms": 53.8874,
+          "mean_ms": 54.5801,
+          "p95_ms": 69.5273,
+          "min_ms": 36.366,
+          "max_ms": 75.8774,
+          "stdev_ms": 7.95
+        },
+        "end": {
+          "n": 80,
+          "p50_ms": 1.2719,
+          "mean_ms": 2.0502,
+          "p95_ms": 5.8226,
+          "min_ms": 0.3417,
+          "max_ms": 8.7359,
+          "stdev_ms": 1.9361
+        },
+        "raw_events_total": 6798,
+        "raw_events_mean_per_exec": 84.97,
+        "ringbuf_drops_total": 0,
+        "all_trials_exact": true,
+        "isolation_verified": true,
+        "isolation_errors": [],
+        "fs_monitor": {
+          "cpu_s": 0.04,
+          "cpu_pct_of_one_core": 8.65,
+          "cpu_ms_per_exec": 0.5,
+          "rss_mib": 70.34,
+          "hwm_mib": 70.34
+        }
+      },
+      "32": {
+        "concurrency": 32,
+        "peak_concurrent_active_execs": 32,
+        "peak_active_bpf_sessions": 32,
+        "measured_waves": 5,
+        "total_execs": 160,
+        "measured_wall_s": 0.8756,
+        "throughput_execs_per_s": 182.73,
+        "wall": {
+          "n": 160,
+          "p50_ms": 140.6613,
+          "mean_ms": 136.3746,
+          "p95_ms": 181.7106,
+          "min_ms": 65.6903,
+          "max_ms": 189.0873,
+          "stdev_ms": 26.7653
+        },
+        "begin": {
+          "n": 160,
+          "p50_ms": 35.2732,
+          "mean_ms": 36.9447,
+          "p95_ms": 69.3048,
+          "min_ms": 6.8,
+          "max_ms": 89.7284,
+          "stdev_ms": 19.9763
+        },
+        "exec_wall": {
+          "n": 160,
+          "p50_ms": 82.2651,
+          "mean_ms": 84.24,
+          "p95_ms": 118.8348,
+          "min_ms": 38.5201,
+          "max_ms": 133.3132,
+          "stdev_ms": 20.9465
+        },
+        "end": {
+          "n": 160,
+          "p50_ms": 3.8043,
+          "mean_ms": 5.7897,
+          "p95_ms": 15.4463,
+          "min_ms": 0.373,
+          "max_ms": 37.3771,
+          "stdev_ms": 5.9371
+        },
+        "raw_events_total": 13581,
+        "raw_events_mean_per_exec": 84.88,
+        "ringbuf_drops_total": 0,
+        "all_trials_exact": true,
+        "isolation_verified": true,
+        "isolation_errors": [],
+        "fs_monitor": {
+          "cpu_s": 0.09,
+          "cpu_pct_of_one_core": 10.28,
+          "cpu_ms_per_exec": 0.5625,
+          "rss_mib": 73.62,
+          "hwm_mib": 73.62
+        }
+      },
+      "64": {
+        "concurrency": 64,
+        "peak_concurrent_active_execs": 64,
+        "peak_active_bpf_sessions": 58,
+        "measured_waves": 5,
+        "total_execs": 320,
+        "measured_wall_s": 1.6568,
+        "throughput_execs_per_s": 193.14,
+        "wall": {
+          "n": 320,
+          "p50_ms": 284.8032,
+          "mean_ms": 275.2185,
+          "p95_ms": 318.2981,
+          "min_ms": 120.1525,
+          "max_ms": 326.1719,
+          "stdev_ms": 38.7072
+        },
+        "begin": {
+          "n": 320,
+          "p50_ms": 79.1934,
+          "mean_ms": 82.1211,
+          "p95_ms": 157.3747,
+          "min_ms": 15.2683,
+          "max_ms": 171.884,
+          "stdev_ms": 41.9575
+        },
+        "exec_wall": {
+          "n": 320,
+          "p50_ms": 144.1266,
+          "mean_ms": 141.4412,
+          "p95_ms": 198.3019,
+          "min_ms": 39.0305,
+          "max_ms": 229.5422,
+          "stdev_ms": 41.4568
+        },
+        "end": {
+          "n": 320,
+          "p50_ms": 7.2852,
+          "mean_ms": 12.6498,
+          "p95_ms": 52.3629,
+          "min_ms": 0.4249,
+          "max_ms": 106.6755,
+          "stdev_ms": 17.0014
+        },
+        "raw_events_total": 27076,
+        "raw_events_mean_per_exec": 84.61,
+        "ringbuf_drops_total": 0,
+        "all_trials_exact": true,
+        "isolation_verified": true,
+        "isolation_errors": [],
+        "fs_monitor": {
+          "cpu_s": 0.17,
+          "cpu_pct_of_one_core": 10.26,
+          "cpu_ms_per_exec": 0.5313,
+          "rss_mib": 77.36,
+          "hwm_mib": 77.36
+        }
+      }
+    },
+    "concurrent_ephemeral_io_burst": {
+      "1": {
+        "concurrency": 1,
+        "peak_concurrent_active_execs": 1,
+        "peak_active_bpf_sessions": 1,
+        "measured_waves": 20,
+        "total_execs": 20,
+        "measured_wall_s": 0.7864,
+        "throughput_execs_per_s": 25.43,
+        "wall": {
+          "n": 20,
+          "p50_ms": 39.3549,
+          "mean_ms": 38.9782,
+          "p95_ms": 45.3252,
+          "min_ms": 30.2827,
+          "max_ms": 45.7825,
+          "stdev_ms": 4.217
+        },
+        "begin": {
+          "n": 20,
+          "p50_ms": 0.5938,
+          "mean_ms": 0.6173,
+          "p95_ms": 0.7378,
+          "min_ms": 0.5057,
+          "max_ms": 1.3238,
+          "stdev_ms": 0.1734
+        },
+        "exec_wall": {
+          "n": 20,
+          "p50_ms": 37.5922,
+          "mean_ms": 37.4556,
+          "p95_ms": 43.9978,
+          "min_ms": 28.931,
+          "max_ms": 44.3859,
+          "stdev_ms": 4.1878
+        },
+        "end": {
+          "n": 20,
+          "p50_ms": 0.2917,
+          "mean_ms": 0.2963,
+          "p95_ms": 0.3525,
+          "min_ms": 0.238,
+          "max_ms": 0.388,
+          "stdev_ms": 0.034
+        },
+        "raw_events_total": 3480,
+        "raw_events_mean_per_exec": 174.0,
+        "ringbuf_drops_total": 0,
+        "all_trials_exact": true,
+        "isolation_verified": true,
+        "isolation_errors": [],
+        "fs_monitor": {
+          "cpu_s": 0.02,
+          "cpu_pct_of_one_core": 2.54,
+          "cpu_ms_per_exec": 1.0,
+          "rss_mib": 77.36,
+          "hwm_mib": 77.36
+        }
+      },
+      "16": {
+        "concurrency": 16,
+        "peak_concurrent_active_execs": 16,
+        "peak_active_bpf_sessions": 16,
+        "measured_waves": 5,
+        "total_execs": 80,
+        "measured_wall_s": 0.4851,
+        "throughput_execs_per_s": 164.9,
+        "wall": {
+          "n": 80,
+          "p50_ms": 82.1057,
+          "mean_ms": 79.1553,
+          "p95_ms": 92.4492,
+          "min_ms": 55.236,
+          "max_ms": 95.7725,
+          "stdev_ms": 9.7645
+        },
+        "begin": {
+          "n": 80,
+          "p50_ms": 12.2311,
+          "mean_ms": 13.7557,
+          "p95_ms": 23.9744,
+          "min_ms": 4.3586,
+          "max_ms": 29.3725,
+          "stdev_ms": 5.6618
+        },
+        "exec_wall": {
+          "n": 80,
+          "p50_ms": 62.9428,
+          "mean_ms": 61.9238,
+          "p95_ms": 74.2903,
+          "min_ms": 41.9424,
+          "max_ms": 81.6121,
+          "stdev_ms": 9.4745
+        },
+        "end": {
+          "n": 80,
+          "p50_ms": 1.0141,
+          "mean_ms": 1.6361,
+          "p95_ms": 4.8047,
+          "min_ms": 0.2045,
+          "max_ms": 10.462,
+          "stdev_ms": 1.9022
+        },
+        "raw_events_total": 13969,
+        "raw_events_mean_per_exec": 174.61,
+        "ringbuf_drops_total": 0,
+        "all_trials_exact": true,
+        "isolation_verified": true,
+        "isolation_errors": [],
+        "fs_monitor": {
+          "cpu_s": 0.05,
+          "cpu_pct_of_one_core": 10.31,
+          "cpu_ms_per_exec": 0.625,
+          "rss_mib": 77.36,
+          "hwm_mib": 77.36
+        }
+      },
+      "32": {
+        "concurrency": 32,
+        "peak_concurrent_active_execs": 32,
+        "peak_active_bpf_sessions": 32,
+        "measured_waves": 5,
+        "total_execs": 160,
+        "measured_wall_s": 0.93,
+        "throughput_execs_per_s": 172.04,
+        "wall": {
+          "n": 160,
+          "p50_ms": 155.1801,
+          "mean_ms": 149.869,
+          "p95_ms": 191.7716,
+          "min_ms": 63.4831,
+          "max_ms": 195.2467,
+          "stdev_ms": 27.8331
+        },
+        "begin": {
+          "n": 160,
+          "p50_ms": 26.875,
+          "mean_ms": 35.7317,
+          "p95_ms": 74.7689,
+          "min_ms": 4.2386,
+          "max_ms": 97.1178,
+          "stdev_ms": 20.8639
+        },
+        "exec_wall": {
+          "n": 160,
+          "p50_ms": 101.5846,
+          "mean_ms": 98.7082,
+          "p95_ms": 134.5371,
+          "min_ms": 50.5677,
+          "max_ms": 162.8066,
+          "stdev_ms": 22.8331
+        },
+        "end": {
+          "n": 160,
+          "p50_ms": 2.747,
+          "mean_ms": 4.8682,
+          "p95_ms": 16.8088,
+          "min_ms": 0.1976,
+          "max_ms": 32.8654,
+          "stdev_ms": 5.8719
+        },
+        "raw_events_total": 27947,
+        "raw_events_mean_per_exec": 174.67,
+        "ringbuf_drops_total": 0,
+        "all_trials_exact": true,
+        "isolation_verified": true,
+        "isolation_errors": [],
+        "fs_monitor": {
+          "cpu_s": 0.1,
+          "cpu_pct_of_one_core": 10.75,
+          "cpu_ms_per_exec": 0.625,
+          "rss_mib": 77.36,
+          "hwm_mib": 77.36
+        }
+      },
+      "64": {
+        "concurrency": 64,
+        "peak_concurrent_active_execs": 64,
+        "peak_active_bpf_sessions": 57,
+        "measured_waves": 5,
+        "total_execs": 320,
+        "measured_wall_s": 1.8887,
+        "throughput_execs_per_s": 169.43,
+        "wall": {
+          "n": 320,
+          "p50_ms": 323.6916,
+          "mean_ms": 308.9748,
+          "p95_ms": 390.957,
+          "min_ms": 72.4481,
+          "max_ms": 394.5576,
+          "stdev_ms": 64.5647
+        },
+        "begin": {
+          "n": 320,
+          "p50_ms": 90.8977,
+          "mean_ms": 97.3084,
+          "p95_ms": 180.1421,
+          "min_ms": 9.4837,
+          "max_ms": 299.7043,
+          "stdev_ms": 55.8729
+        },
+        "exec_wall": {
+          "n": 320,
+          "p50_ms": 166.8091,
+          "mean_ms": 158.8888,
+          "p95_ms": 241.6616,
+          "min_ms": 38.124,
+          "max_ms": 292.4035,
+          "stdev_ms": 55.8193
+        },
+        "end": {
+          "n": 320,
+          "p50_ms": 5.7402,
+          "mean_ms": 20.0041,
+          "p95_ms": 84.6482,
+          "min_ms": 0.2211,
+          "max_ms": 207.6062,
+          "stdev_ms": 30.8737
+        },
+        "raw_events_total": 55801,
+        "raw_events_mean_per_exec": 174.38,
+        "ringbuf_drops_total": 0,
+        "all_trials_exact": true,
+        "isolation_verified": true,
+        "isolation_errors": [],
+        "fs_monitor": {
+          "cpu_s": 0.18,
+          "cpu_pct_of_one_core": 9.53,
+          "cpu_ms_per_exec": 0.5625,
+          "rss_mib": 77.38,
+          "hwm_mib": 77.38
+        }
+      }
+    }
+  },
+  "fs_monitor_baseline": {
+    "pid": 2425796,
+    "rss_mib": 41.98,
+    "hwm_mib": 47.75
+  },
+  "gate_passed": true
+}

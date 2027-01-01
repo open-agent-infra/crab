@@ -44,6 +44,14 @@ crab [--socket PATH] [--timeout SECONDS] [--json] <command>
   sandbox run [OPTIONS] IMAGE [-- COMMAND ...]
   sandbox ls
   sandbox exec SANDBOX_ID [OPTIONS] -- COMMAND ...
+  sandbox fork SANDBOX_ID [-n COUNT] [--lazy] [--checkpoint CHECKPOINT_ID]
+               [--effects allow|reject]
+  sandbox merge SOURCE_ID FORK_ID [--policy POLICY] [--ignore-prefix PREFIX]
+  sandbox changeset SANDBOX_ID [--since CHECKPOINT_ID]
+  sandbox consolidate SOURCE_ID FORK_ID [--policy append|dedupe|none]
+  sandbox merge-processes SOURCE_ID FORK_ID [--strategy auto|replay|promote]
+  sandbox egress SANDBOX_ID [--txn TXN_ID] [--since-seq N]
+  sandbox actions SANDBOX_ID [--kind KIND] [--limit N]
   sandbox stop|pause|resume SANDBOX_ID
   sandbox rm SANDBOX_ID [SANDBOX_ID ...]
 
@@ -51,6 +59,11 @@ crab [--socket PATH] [--timeout SECONDS] [--json] <command>
   checkpoint ls SANDBOX_ID
   checkpoint rm SANDBOX_ID CHECKPOINT_ID [--cascade]
   restore SANDBOX_ID CHECKPOINT_ID
+
+  txn begin SANDBOX_ID [--label LABEL] [--isolation snapshot|fork]
+  txn commit SANDBOX_ID TXN_ID [--force]
+  txn abort SANDBOX_ID TXN_ID
+  txn status SANDBOX_ID
 ```
 
 Run `crab <group> <command> --help` for the authoritative option list.
@@ -88,13 +101,18 @@ sudo crab restore "$SBX" "$CKPT"
 sudo crab checkpoint rm "$SBX" "$CKPT"
 ```
 
-`checkpoint ls` reports whether each manifest contains process state,
-filesystem state, or both. Automatic checkpoints may be filesystem-only when
-the inspector sees only filesystem changes. Manual `checkpoint create`
-requests a full process-and-filesystem checkpoint.
+`checkpoint ls` reports both logical restore availability (`has_process`,
+`has_filesystem`) and what this manifest physically materialized
+(`materialized_process`, `materialized_filesystem`). SDK action checkpoints
+also expose `materialization` plus their process/filesystem source ids: a clean
+action can therefore have a new logical id and complete restore state while
+materializing neither component. Filesystem-only changes materialize only the
+filesystem component. Manual `checkpoint create` requests a full
+process-and-filesystem checkpoint.
 
-Incremental process checkpoints form dependency chains. Deleting a parent
-with live descendants is rejected unless `--cascade` is supplied.
+Incremental process checkpoints and logical restore-source references form
+dependency chains. Deleting a physical source with live descendants is
+rejected unless `--cascade` is supplied.
 
 ### Stop, remove, and daemon shutdown
 
@@ -115,6 +133,25 @@ The following host state remains after a clean daemon stop:
 - checkpoint manifests and artifacts under `storage_root`;
 - exported image rootfs cache;
 - runtime/log directories that are not per-sandbox live datasets.
+
+## Persistent in-container guest agent
+
+When a sandbox image contains `agenux-sandbox-agent` with `guest-serve` support,
+`RuncRuntime` lazily starts one long-lived `agenux-sandbox-agent guest-serve`
+worker per sandbox over anonymous `runc exec` stdio pipes:
+
+- `POST /sandboxes/{sandbox_id}/guest-op` (proxied by `crab-gateway` at
+  `POST /v1/sandboxes/{sandbox_id}/guest-op`) dispatches structured file/merge
+  requests directly to the persistent worker, returning HTTP `501`
+  (`guest_serve_unsupported`) before any effect when the image does not support
+  `guest-serve`.
+- `POST /sandboxes/{sandbox_id}/exec` reuses the same persistent worker for
+  attached commands, using a `pre_exec` handshake to enroll timed or
+  eBPF-tracked commands into their per-exec cgroup v2 leaf before `execve`.
+- The worker is synchronously quiesced before CRIU `checkpoint`, `pre-dump`,
+  `pause`, `stop`, `restore`, `delete`, and `cancel_active_execs`.
+- Set `CRAB_PERSISTENT_GUEST_AGENT=0` on `crabd` to force legacy one-shot
+  `runc exec` for every call.
 
 ## SDK connection
 
@@ -147,7 +184,10 @@ root or ZFS pool.
 ## Current limitations
 
 - one root-owned, single-user daemon per host;
-- no remote or multi-host daemon API;
+- no remote daemon API on the daemon itself — remote/multi-tenant access
+  goes through `crab-gateway` and the SDK's cloud mode
+  (`Engine.connect(url=..., api_key=...)`); the Unix socket stays the
+  only daemon ingress;
 - no restart rehydration;
 - no exec streaming or PTY;
 - no rootless runc/CRIU/ZFS backend;

@@ -12,6 +12,14 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from crab.runtime.init_binary import (
+    CRAB_INIT_ARGS,
+    CRAB_INIT_CONTAINER_PATH,
+    crab_init_ignore_rules,
+    ensure_crab_init_binary,
+    install_crab_init_into_rootfs,
+    sleep_infinity_ignore_rules,
+)
 from integrations.sandboxes.runtime import bundle as sandbox_bundle
 from integrations.sandboxes.swebench import ensure_instance_image_available
 
@@ -212,6 +220,12 @@ class MiniSweAgent(BaseAgent):
             raise RuntimeError("MiniSweAgent requires task_config.options.swebench_instance_id")
         ensure_instance_image_available(raw_instance_id)
 
+    def _resolve_init_binary(self) -> Path | None:
+        if not getattr(self, "_crab_init_binary_resolved", False):
+            self._crab_init_binary = ensure_crab_init_binary()
+            self._crab_init_binary_resolved = True
+        return getattr(self, "_crab_init_binary", None)
+
     def configure_bundle(self) -> None:
         config_path = self.sandbox.bundle_dir / "config.json"
         if not config_path.exists():
@@ -235,9 +249,16 @@ class MiniSweAgent(BaseAgent):
         ]
         if not any(item.startswith("PATH=") for item in env_items):
             env_overrides.insert(1, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-        # Use an absolute sleep path for the long-lived keepalive so CRIU can
-        # resolve the executable reliably during restore across SWEBench images.
-        process["args"] = ["/bin/sh", "-c", "exec /bin/sleep infinity >/dev/null 2>&1"]
+        init_bin = self._resolve_init_binary()
+        if init_bin is not None:
+            rootfs_dir = self.sandbox.bundle_dir / "rootfs"
+            if rootfs_dir.is_dir():
+                install_crab_init_into_rootfs(init_bin, rootfs_dir)
+            process["args"] = list(CRAB_INIT_ARGS)
+        else:
+            # Use an absolute sleep path for the long-lived keepalive so CRIU can
+            # resolve the executable reliably during restore across SWEBench images.
+            process["args"] = ["/bin/sh", "-c", "exec /bin/sleep infinity >/dev/null 2>&1"]
         process["cwd"] = "/testbed"
         process["terminal"] = False
         process["env"] = sandbox_bundle.merge_environment_defaults(
@@ -253,10 +274,20 @@ class MiniSweAgent(BaseAgent):
         return dirs
 
     def extra_launch_metadata(self) -> dict[str, object]:
+        init_bin = self._resolve_init_binary()
+        if init_bin is not None:
+            return {
+                "rootfs_copy_paths": [
+                    {
+                        "source": str(init_bin),
+                        "destination": CRAB_INIT_CONTAINER_PATH,
+                        "replace": True,
+                    }
+                ],
+                "host_inspector_ignore_process_rules": crab_init_ignore_rules(),
+            }
         return {
-            "host_inspector_ignore_process_rules": [
-                {"executable_basename": "sleep"},
-            ]
+            "host_inspector_ignore_process_rules": sleep_infinity_ignore_rules()
         }
 
     def perform_task(self) -> None:

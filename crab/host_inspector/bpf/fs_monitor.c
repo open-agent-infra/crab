@@ -1,7 +1,10 @@
+#include "vfs_rw_shared.h"
+
 #include <asm/unistd.h>
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -11,11 +14,15 @@
 #include <string.h>
 #include <limits.h>
 #include <fcntl.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #define PATH_LEN 128
+#define FB_KIND_DIRTY_ONLY 0U
+#define FB_KIND_RW_ONLY    1U
+#define FB_KIND_BOTH       2U
 #define IGNORED_PATH_PREFIX_MAX_LEN 256
 #define IGNORED_PATH_PREFIXES_PER_SANDBOX 16
 
@@ -46,6 +53,8 @@ struct fs_event {
   int32_t dirfd_primary;
   int32_t dirfd_secondary;
   uint64_t flags;
+  uint32_t exec_id;
+  uint32_t fb_kind;
   char path[PATH_LEN];
   char path_secondary[PATH_LEN];
 };
@@ -81,15 +90,136 @@ struct registration {
 };
 
 #define PENDING_SYNC_CAPACITY 1024
+#define CTRL_QUEUE_INIT_CAPACITY 1024
+#define CTRL_QUEUE_MAX_CAPACITY 65536
+
+enum ctrl_req_kind {
+  CTRL_REQ_CAPABILITIES = 1,
+  CTRL_REQ_BEGIN_EXEC_RW = 2,
+  CTRL_REQ_END_EXEC_RW = 3,
+  CTRL_REQ_ABORT_SANDBOX_RW = 4,
+};
+
+struct ctrl_req {
+  enum ctrl_req_kind kind;
+  uint64_t req_id;
+  uint32_t exec_id;
+  char sandbox_id[128];
+  uint64_t exec_cgroup_id;
+  uint32_t root_pid;
+  uint32_t rootfs_s_dev;
+  uint32_t workspace_s_dev;
+  uint64_t workspace_root_ino;
+  uint64_t max_keys;
+  char rootfs_mountpoint[PATH_MAX];
+  char workspace_dir[PATH_MAX];
+  char backend[32];
+  bool collect;
+  bool include_tmp_writes;
+};
+
+struct rw_path_entry {
+  char *path;
+  char *origin_path;
+  uint64_t hash;
+  bool existed_before;
+  bool alive;
+  bool read_preexisting;
+  bool written_or_mutated;
+  bool dir_scanned;
+  bool truncated_before_read;
+  struct rw_path_entry *next;
+};
+
+struct rw_neg_entry {
+  char *path;
+  uint64_t hash;
+  bool is_neg_read;
+  bool stopped_early;
+  bool traversed_as_symlink;
+  bool leaf_enoent;
+  struct rw_neg_entry *next;
+};
+
+struct rw_inode_path {
+  char *path;
+  struct rw_inode_path *next;
+};
+
+struct rw_inode_entry {
+  uint32_t s_dev;
+  uint64_t ino;
+  bool ever_seen;
+  uint16_t pending_write_flags;
+  uint32_t pending_write_nlink;
+  struct rw_inode_path *paths;
+  struct rw_inode_entry *next;
+};
+
+struct exec_rw_session {
+  uint32_t exec_id;
+  char sandbox_id[128];
+  uint64_t exec_cgroup_id;
+  uint32_t root_pid;
+  uint32_t rootfs_s_dev;
+  uint32_t workspace_s_dev;
+  uint64_t workspace_root_ino;
+  char rootfs_mountpoint[PATH_MAX];
+  size_t rootfs_mountpoint_len;
+  char workspace_dir[PATH_MAX];
+  size_t workspace_dir_len;
+  bool use_btf_vfs;
+  bool include_tmp_writes;
+  bool saw_symlink_mutation;
+  size_t max_entries_cap;
+  uint64_t raw_events;
+  uint64_t uncertain_events;
+  struct rw_path_entry **path_buckets;
+  size_t path_bucket_cap;
+  size_t path_count;
+  struct rw_neg_entry **neg_buckets;
+  size_t neg_bucket_cap;
+  size_t neg_count;
+  struct rw_inode_entry **inode_buckets;
+  size_t inode_bucket_cap;
+  size_t inode_count;
+  struct exec_rw_session *next;
+};
 
 struct helper_state {
   int registered_cgroups_fd;
   int ignored_pids_fd;
+  /* Non-BTF tracepoint_fallback map FDs in fs_monitor.bpf.o */
+  int fb_active_count_fd;
+  int fb_active_execs_fd;
+  int fb_exec_cgroups_fd;
+  int fb_exec_pids_fd;
+  int fb_session_drops_fd;
+  uint32_t fb_active_sessions;
+  /* BTF VFS fast-path map FDs in fs_monitor_vfs.bpf.o */
+  bool vfs_available;
+  int vfs_active_count_fd;
+  int vfs_active_execs_fd;
+  int vfs_exec_cgroups_fd;
+  int vfs_exec_pids_fd;
+  int vfs_ignored_pids_fd;
+  int vfs_session_drops_fd;
+  int vfs_session_uncertain_fd;
+  int vfs_session_submitted_fd;
+  uint32_t vfs_active_sessions;
+  /* Eventfd to wake main poll() immediately on stdin control/sync requests */
+  int wakeup_efd;
   struct registration *registrations;
+  struct exec_rw_session *exec_sessions;
   pthread_mutex_t lock;
   uint64_t pending_sync_ids[PENDING_SYNC_CAPACITY];
   size_t pending_sync_count;
   size_t pending_sync_overflow;
+  struct ctrl_req *ctrl_queue;
+  size_t ctrl_queue_cap;
+  size_t ctrl_queue_head;
+  size_t ctrl_queue_count;
+  size_t ctrl_queue_overflow;
   /* Instrumentation: accumulated wall time (microseconds) spent inside
    * ring_buffer__poll + ring_buffer__consume between two sync_ack
    * emissions, and the number of events processed in that window. Both
@@ -791,16 +921,67 @@ static int remove_registration_map(struct helper_state *state, const char *sandb
 static int add_ignored_pid_map(struct helper_state *state, uint32_t pid)
 {
   uint8_t present = 1;
+  int rc;
   if (pid == 0)
     return -EINVAL;
-  return bpf_map_update_elem(state->ignored_pids_fd, &pid, &present, BPF_ANY);
+  rc = bpf_map_update_elem(state->ignored_pids_fd, &pid, &present, BPF_ANY);
+  if (state->vfs_available && state->vfs_ignored_pids_fd >= 0)
+    bpf_map_update_elem(state->vfs_ignored_pids_fd, &pid, &present, BPF_ANY);
+  return rc;
 }
 
 static int remove_ignored_pid_map(struct helper_state *state, uint32_t pid)
 {
+  int rc;
   if (pid == 0)
     return -EINVAL;
-  return bpf_map_delete_elem(state->ignored_pids_fd, &pid);
+  rc = bpf_map_delete_elem(state->ignored_pids_fd, &pid);
+  if (state->vfs_available && state->vfs_ignored_pids_fd >= 0)
+    bpf_map_delete_elem(state->vfs_ignored_pids_fd, &pid);
+  return rc;
+}
+
+static void signal_wakeup(struct helper_state *state)
+{
+  if (state->wakeup_efd >= 0) {
+    uint64_t one = 1;
+    ssize_t n = write(state->wakeup_efd, &one, sizeof(one));
+    (void)n;
+  }
+}
+
+static bool enqueue_ctrl_req(struct helper_state *state, const struct ctrl_req *req)
+{
+  bool ok = false;
+  pthread_mutex_lock(&state->lock);
+  if (state->ctrl_queue && state->ctrl_queue_count == state->ctrl_queue_cap &&
+      state->ctrl_queue_cap < CTRL_QUEUE_MAX_CAPACITY) {
+    size_t new_cap = state->ctrl_queue_cap * 2;
+    if (new_cap > CTRL_QUEUE_MAX_CAPACITY)
+      new_cap = CTRL_QUEUE_MAX_CAPACITY;
+    struct ctrl_req *nq = calloc(new_cap, sizeof(*nq));
+    if (nq) {
+      for (size_t i = 0; i < state->ctrl_queue_count; i++) {
+        nq[i] = state->ctrl_queue[(state->ctrl_queue_head + i) % state->ctrl_queue_cap];
+      }
+      free(state->ctrl_queue);
+      state->ctrl_queue = nq;
+      state->ctrl_queue_cap = new_cap;
+      state->ctrl_queue_head = 0;
+    }
+  }
+  if (state->ctrl_queue && state->ctrl_queue_count < state->ctrl_queue_cap) {
+    size_t tail = (state->ctrl_queue_head + state->ctrl_queue_count) % state->ctrl_queue_cap;
+    state->ctrl_queue[tail] = *req;
+    state->ctrl_queue_count++;
+    ok = true;
+  } else {
+    state->ctrl_queue_overflow++;
+  }
+  pthread_mutex_unlock(&state->lock);
+  if (ok)
+    signal_wakeup(state);
+  return ok;
 }
 
 static int find_sandbox_id(struct helper_state *state, uint64_t cgroup_id, char *output, size_t output_len)
@@ -916,26 +1097,139 @@ static int set_ignored_path_prefixes_for_sandbox(
   return 0;
 }
 
+static int hex_nibble(char c)
+{
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F')
+    return 10 + (c - 'A');
+  return -1;
+}
+
+static bool parse_hex4(const char *p, uint32_t *out)
+{
+  uint32_t val = 0;
+  for (int i = 0; i < 4; i++) {
+    int n = hex_nibble(p[i]);
+    if (n < 0)
+      return false;
+    val = (val << 4) | (uint32_t)n;
+  }
+  *out = val;
+  return true;
+}
+
+static size_t append_utf8(char *out, size_t out_pos, size_t out_cap, uint32_t cp)
+{
+  if (cp < 0x80) {
+    if (out_pos + 1 < out_cap)
+      out[out_pos++] = (char)cp;
+  } else if (cp < 0x800) {
+    if (out_pos + 2 < out_cap) {
+      out[out_pos++] = (char)(0xC0 | (cp >> 6));
+      out[out_pos++] = (char)(0x80 | (cp & 0x3F));
+    }
+  } else if (cp < 0x10000) {
+    if (out_pos + 3 < out_cap) {
+      out[out_pos++] = (char)(0xE0 | (cp >> 12));
+      out[out_pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+      out[out_pos++] = (char)(0x80 | (cp & 0x3F));
+    }
+  } else if (cp <= 0x10FFFF) {
+    if (out_pos + 4 < out_cap) {
+      out[out_pos++] = (char)(0xF0 | (cp >> 18));
+      out[out_pos++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+      out[out_pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+      out[out_pos++] = (char)(0x80 | (cp & 0x3F));
+    }
+  }
+  return out_pos;
+}
+
 static int extract_string_field(const char *line, const char *key, char *output, size_t output_len)
 {
-  const char *start;
-  const char *end;
-  size_t len;
+  const char *p;
+  size_t out_pos = 0;
   char pattern[64];
 
-  snprintf(pattern, sizeof(pattern), "\"%s\":\"", key);
-  start = strstr(line, pattern);
-  if (!start)
-    return -ENOENT;
-  start += strlen(pattern);
-  end = strchr(start, '"');
-  if (!end)
+  if (output_len == 0)
     return -EINVAL;
-  len = (size_t)(end - start);
-  if (len >= output_len)
-    len = output_len - 1;
-  memcpy(output, start, len);
-  output[len] = '\0';
+  snprintf(pattern, sizeof(pattern), "\"%s\":\"", key);
+  p = strstr(line, pattern);
+  if (!p)
+    return -ENOENT;
+  p += strlen(pattern);
+
+  while (*p && *p != '"') {
+    if (*p == '\\') {
+      p++;
+      if (!*p)
+        return -EINVAL;
+      switch (*p) {
+        case '"':
+        case '\\':
+        case '/':
+          if (out_pos + 1 < output_len)
+            output[out_pos++] = *p;
+          p++;
+          break;
+        case 'b':
+          if (out_pos + 1 < output_len)
+            output[out_pos++] = '\b';
+          p++;
+          break;
+        case 'f':
+          if (out_pos + 1 < output_len)
+            output[out_pos++] = '\f';
+          p++;
+          break;
+        case 'n':
+          if (out_pos + 1 < output_len)
+            output[out_pos++] = '\n';
+          p++;
+          break;
+        case 'r':
+          if (out_pos + 1 < output_len)
+            output[out_pos++] = '\r';
+          p++;
+          break;
+        case 't':
+          if (out_pos + 1 < output_len)
+            output[out_pos++] = '\t';
+          p++;
+          break;
+        case 'u': {
+          uint32_t cp = 0;
+          if (!parse_hex4(p + 1, &cp))
+            return -EINVAL;
+          p += 5;
+          if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
+            uint32_t low = 0;
+            if (parse_hex4(p + 2, &low) && low >= 0xDC00 && low <= 0xDFFF) {
+              cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+              p += 6;
+            }
+          }
+          out_pos = append_utf8(output, out_pos, output_len, cp);
+          break;
+        }
+        default:
+          if (out_pos + 1 < output_len)
+            output[out_pos++] = *p;
+          p++;
+          break;
+      }
+    } else {
+      if (out_pos + 1 < output_len)
+        output[out_pos++] = *p;
+      p++;
+    }
+  }
+  if (*p != '"')
+    return -EINVAL;
+  output[out_pos] = '\0';
   return 0;
 }
 
@@ -978,6 +1272,67 @@ static void *stdin_loop(void *arg)
         state->pending_sync_overflow++;
       }
       pthread_mutex_unlock(&state->lock);
+      signal_wakeup(state);
+      continue;
+    }
+
+    if (strcmp(op, "capabilities") == 0) {
+      struct ctrl_req req = {};
+      req.kind = CTRL_REQ_CAPABILITIES;
+      if (extract_u64_field(line, "req_id", &req.req_id) != 0)
+        req.req_id = 0;
+      enqueue_ctrl_req(state, &req);
+      continue;
+    }
+
+    if (strcmp(op, "begin_exec_rw") == 0) {
+      struct ctrl_req req = {};
+      uint64_t v = 0;
+      req.kind = CTRL_REQ_BEGIN_EXEC_RW;
+      if (extract_u64_field(line, "req_id", &req.req_id) != 0)
+        req.req_id = 0;
+      if (extract_u64_field(line, "exec_id", &v) != 0 || v == 0)
+        continue;
+      req.exec_id = (uint32_t)v;
+      if (extract_string_field(line, "sandbox_id", req.sandbox_id, sizeof(req.sandbox_id)) != 0)
+        req.sandbox_id[0] = '\0';
+      if (extract_u64_field(line, "exec_cgroup_id", &req.exec_cgroup_id) != 0)
+        req.exec_cgroup_id = 0;
+      if (extract_u64_field(line, "root_pid", &v) == 0)
+        req.root_pid = (uint32_t)v;
+      if (extract_u64_field(line, "rootfs_s_dev", &v) == 0)
+        req.rootfs_s_dev = (uint32_t)v;
+      if (extract_u64_field(line, "workspace_s_dev", &v) == 0)
+        req.workspace_s_dev = (uint32_t)v;
+      if (extract_u64_field(line, "workspace_root_ino", &v) == 0)
+        req.workspace_root_ino = v;
+      if (extract_u64_field(line, "max_keys", &v) == 0)
+        req.max_keys = v;
+      if (extract_string_field(line, "rootfs_mountpoint", req.rootfs_mountpoint, sizeof(req.rootfs_mountpoint)) != 0)
+        req.rootfs_mountpoint[0] = '\0';
+      if (extract_string_field(line, "workspace_dir", req.workspace_dir, sizeof(req.workspace_dir)) != 0)
+        snprintf(req.workspace_dir, sizeof(req.workspace_dir), "/work");
+      if (extract_string_field(line, "backend", req.backend, sizeof(req.backend)) != 0)
+        snprintf(req.backend, sizeof(req.backend), "auto");
+      if (extract_u64_field(line, "include_tmp_writes", &v) == 0)
+        req.include_tmp_writes = (v != 0);
+      enqueue_ctrl_req(state, &req);
+      continue;
+    }
+
+    if (strcmp(op, "end_exec_rw") == 0) {
+      struct ctrl_req req = {};
+      uint64_t v = 0;
+      req.kind = CTRL_REQ_END_EXEC_RW;
+      if (extract_u64_field(line, "req_id", &req.req_id) != 0)
+        req.req_id = 0;
+      if (extract_u64_field(line, "exec_id", &v) != 0 || v == 0)
+        continue;
+      req.exec_id = (uint32_t)v;
+      req.collect = true;
+      if (extract_u64_field(line, "collect", &v) == 0)
+        req.collect = (v != 0);
+      enqueue_ctrl_req(state, &req);
       continue;
     }
 
@@ -1010,7 +1365,11 @@ static void *stdin_loop(void *arg)
     }
 
     if (strcmp(op, "remove_sandbox") == 0) {
+      struct ctrl_req req = {};
       remove_registration_map(state, sandbox_id);
+      req.kind = CTRL_REQ_ABORT_SANDBOX_RW;
+      snprintf(req.sandbox_id, sizeof(req.sandbox_id), "%s", sandbox_id);
+      enqueue_ctrl_req(state, &req);
       continue;
     }
 
@@ -1091,6 +1450,7 @@ static void *stdin_loop(void *arg)
 
   free(line);
   stop_flag = 1;
+  signal_wakeup(state);
   return NULL;
 }
 
@@ -1157,10 +1517,11 @@ static void json_print_string_or_null(const char *value)
 static void strip_deleted_suffix(char *path)
 {
   static const char suffix[] = " (deleted)";
-  char *found = strstr(path, suffix);
+  const size_t suffix_len = sizeof(suffix) - 1;
+  size_t len = strlen(path);
 
-  if (found)
-    *found = '\0';
+  if (len >= suffix_len && strcmp(path + len - suffix_len, suffix) == 0)
+    path[len - suffix_len] = '\0';
 }
 
 static int read_proc_link(const char *path, char *output, size_t output_len)
@@ -1190,6 +1551,12 @@ static int resolve_base_path(uint32_t pid, int32_t dirfd, char *output, size_t o
 
 static void join_paths(char *output, size_t output_len, const char *base, const char *suffix)
 {
+  size_t base_len;
+  size_t suffix_len;
+  size_t pos = 0;
+
+  if (output_len == 0)
+    return;
   if (!suffix || suffix[0] == '\0') {
     output[0] = '\0';
     return;
@@ -1202,7 +1569,22 @@ static void join_paths(char *output, size_t output_len, const char *base, const 
     snprintf(output, output_len, "%s", suffix);
     return;
   }
-  snprintf(output, output_len, "%s/%s", base, suffix);
+  base_len = strlen(base);
+  if (base_len >= output_len - 1)
+    base_len = output_len - 1;
+  memcpy(output, base, base_len);
+  pos = base_len;
+  if (pos < output_len - 1) {
+    output[pos++] = '/';
+  }
+  suffix_len = strlen(suffix);
+  if (suffix_len >= output_len - pos)
+    suffix_len = output_len - pos - 1;
+  if (suffix_len > 0) {
+    memcpy(output + pos, suffix, suffix_len);
+    pos += suffix_len;
+  }
+  output[pos] = '\0';
 }
 
 static void resolve_event_path(
@@ -1279,6 +1661,2085 @@ static int resolve_path_identity(const char *path, struct stat *st)
   return 0;
 }
 
+/* ---- per-exec VFS RW / DirScan Net-Effect session engine -------------- */
+
+#define RW_INIT_BUCKETS 256
+
+static uint64_t hash_str_fnv1a(const char *s)
+{
+  uint64_t h = 0xcbf29ce484222325ULL;
+  const unsigned char *p = (const unsigned char *)s;
+  while (*p) {
+    h ^= (uint64_t)(*p++);
+    h *= 0x100000001b3ULL;
+  }
+  return h;
+}
+
+static uint64_t hash_dev_ino(uint32_t s_dev, uint64_t ino)
+{
+  uint64_t h = 0xcbf29ce484222325ULL;
+  h ^= (uint64_t)s_dev;
+  h *= 0x100000001b3ULL;
+  h ^= ino;
+  h *= 0x100000001b3ULL;
+  return h;
+}
+
+static bool is_system_readonly_noise_path(const char *path)
+{
+  if (!path || path[0] != '/')
+    return true;
+  if (strncmp(path, "/usr/", 5) == 0 ||
+      strncmp(path, "/lib/", 5) == 0 ||
+      strncmp(path, "/lib64/", 7) == 0 ||
+      strncmp(path, "/lib32/", 7) == 0 ||
+      strncmp(path, "/bin/", 5) == 0 ||
+      strncmp(path, "/sbin/", 6) == 0 ||
+      strncmp(path, "/proc/", 6) == 0 ||
+      strncmp(path, "/sys/", 5) == 0 ||
+      strncmp(path, "/dev/", 5) == 0 ||
+      strcmp(path, "/etc/ld.so.cache") == 0 ||
+      strcmp(path, "/etc/ld.so.preload") == 0) {
+    return true;
+  }
+  return false;
+}
+
+static bool path_is_inside_workspace(const struct exec_rw_session *sess, const char *path)
+{
+  if (!path || path[0] != '/')
+    return false;
+  if (sess->workspace_dir_len <= 1) /* "/" */
+    return true;
+  if (strncmp(path, sess->workspace_dir, sess->workspace_dir_len) != 0)
+    return false;
+  return path[sess->workspace_dir_len] == '\0' || path[sess->workspace_dir_len] == '/';
+}
+
+static void normalize_session_path_ex(
+  const struct exec_rw_session *sess,
+  const char *raw,
+  bool strip_deleted,
+  char *out,
+  size_t out_len
+)
+{
+  size_t len;
+  const char *src = raw;
+
+  if (out_len == 0)
+    return;
+  out[0] = '\0';
+  if (!raw || raw[0] == '\0')
+    return;
+
+  if (sess->rootfs_mountpoint_len > 0 &&
+      strncmp(raw, sess->rootfs_mountpoint, sess->rootfs_mountpoint_len) == 0) {
+    char next = raw[sess->rootfs_mountpoint_len];
+    if (next == '\0') {
+      snprintf(out, out_len, "/");
+      return;
+    }
+    if (next == '/') {
+      src = raw + sess->rootfs_mountpoint_len;
+    }
+  }
+
+  snprintf(out, out_len, "%s", src);
+  if (strip_deleted)
+    strip_deleted_suffix(out);
+  len = strlen(out);
+  while (len > 1 && out[len - 1] == '/') {
+    out[--len] = '\0';
+  }
+}
+
+static void normalize_session_path(
+  const struct exec_rw_session *sess,
+  const char *raw,
+  char *out,
+  size_t out_len
+)
+{
+  normalize_session_path_ex(sess, raw, true, out, out_len);
+}
+
+static void normalize_session_path_flags(
+  const struct exec_rw_session *sess,
+  const char *raw,
+  uint16_t ev_flags,
+  char *out,
+  size_t out_len
+)
+{
+  char joined[PATH_MAX];
+  bool strip_deleted = ((ev_flags & VFS_FL_UNHASHED) != 0);
+  if ((ev_flags & VFS_FL_WORKSPACE_REL) != 0 && raw && raw[0] == '/') {
+    if (strcmp(raw, "/") == 0) {
+      snprintf(joined, sizeof(joined), "%s", sess->workspace_dir);
+    } else if (sess->workspace_dir_len <= 1) {
+      snprintf(joined, sizeof(joined), "%s", raw);
+    } else {
+      snprintf(joined, sizeof(joined), "%s%s", sess->workspace_dir, raw);
+    }
+    normalize_session_path_ex(sess, joined, strip_deleted, out, out_len);
+    return;
+  }
+  normalize_session_path_ex(sess, raw, strip_deleted, out, out_len);
+}
+
+static struct exec_rw_session *find_exec_session(struct helper_state *state, uint32_t exec_id)
+{
+  struct exec_rw_session *s = state->exec_sessions;
+  while (s) {
+    if (s->exec_id == exec_id)
+      return s;
+    s = s->next;
+  }
+  return NULL;
+}
+
+static void free_inode_paths(struct rw_inode_path *p)
+{
+  while (p) {
+    struct rw_inode_path *next = p->next;
+    free(p->path);
+    free(p);
+    p = next;
+  }
+}
+
+static void free_exec_session(struct exec_rw_session *s)
+{
+  if (!s)
+    return;
+  if (s->path_buckets) {
+    for (size_t i = 0; i < s->path_bucket_cap; i++) {
+      struct rw_path_entry *e = s->path_buckets[i];
+      while (e) {
+        struct rw_path_entry *next = e->next;
+        free(e->path);
+        free(e->origin_path);
+        free(e);
+        e = next;
+      }
+    }
+    free(s->path_buckets);
+  }
+  if (s->neg_buckets) {
+    for (size_t i = 0; i < s->neg_bucket_cap; i++) {
+      struct rw_neg_entry *e = s->neg_buckets[i];
+      while (e) {
+        struct rw_neg_entry *next = e->next;
+        free(e->path);
+        free(e);
+        e = next;
+      }
+    }
+    free(s->neg_buckets);
+  }
+  if (s->inode_buckets) {
+    for (size_t i = 0; i < s->inode_bucket_cap; i++) {
+      struct rw_inode_entry *e = s->inode_buckets[i];
+      while (e) {
+        struct rw_inode_entry *next = e->next;
+        free_inode_paths(e->paths);
+        free(e);
+        e = next;
+      }
+    }
+    free(s->inode_buckets);
+  }
+  free(s);
+}
+
+static void rw_session_rehash_paths(struct exec_rw_session *s)
+{
+  if (s->path_bucket_cap == 0 || s->path_bucket_cap > (SIZE_MAX / 2) / sizeof(struct rw_path_entry *)) {
+    s->uncertain_events++;
+    return;
+  }
+  size_t new_cap = s->path_bucket_cap * 2;
+  struct rw_path_entry **nb = calloc(new_cap, sizeof(*nb));
+  if (!nb) {
+    s->uncertain_events++;
+    return;
+  }
+  for (size_t i = 0; i < s->path_bucket_cap; i++) {
+    struct rw_path_entry *e = s->path_buckets[i];
+    while (e) {
+      struct rw_path_entry *next = e->next;
+      size_t idx = (size_t)(e->hash & (new_cap - 1));
+      e->next = nb[idx];
+      nb[idx] = e;
+      e = next;
+    }
+  }
+  free(s->path_buckets);
+  s->path_buckets = nb;
+  s->path_bucket_cap = new_cap;
+}
+
+static void rw_session_rehash_inodes(struct exec_rw_session *s)
+{
+  if (s->inode_bucket_cap == 0 || s->inode_bucket_cap > (SIZE_MAX / 2) / sizeof(struct rw_inode_entry *)) {
+    s->uncertain_events++;
+    return;
+  }
+  size_t new_cap = s->inode_bucket_cap * 2;
+  struct rw_inode_entry **nb = calloc(new_cap, sizeof(*nb));
+  if (!nb) {
+    s->uncertain_events++;
+    return;
+  }
+  for (size_t i = 0; i < s->inode_bucket_cap; i++) {
+    struct rw_inode_entry *e = s->inode_buckets[i];
+    while (e) {
+      struct rw_inode_entry *next = e->next;
+      size_t idx = (size_t)(hash_dev_ino(e->s_dev, e->ino) & (new_cap - 1));
+      e->next = nb[idx];
+      nb[idx] = e;
+      e = next;
+    }
+  }
+  free(s->inode_buckets);
+  s->inode_buckets = nb;
+  s->inode_bucket_cap = new_cap;
+}
+
+static bool posix_collapse_dots(const char *in, char *out, size_t out_len)
+{
+  const char *seg_ptr[256];
+  size_t seg_len[256];
+  size_t depth = 0;
+  const char *p = in;
+  size_t pos = 0;
+
+  if (out_len < 2) {
+    if (out_len == 1)
+      out[0] = '\0';
+    return false;
+  }
+  if (!in || in[0] != '/') {
+    out[0] = '\0';
+    return false;
+  }
+
+  while (*p != '\0') {
+    while (*p == '/')
+      p++;
+    if (*p == '\0')
+      break;
+    const char *start = p;
+    while (*p != '\0' && *p != '/')
+      p++;
+    size_t len = (size_t)(p - start);
+    if (len == 1 && start[0] == '.') {
+      continue;
+    }
+    if (len == 2 && start[0] == '.' && start[1] == '.') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth >= 256)
+      return false;
+    seg_ptr[depth] = start;
+    seg_len[depth] = len;
+    depth++;
+  }
+
+  if (depth == 0) {
+    out[0] = '/';
+    out[1] = '\0';
+    return true;
+  }
+
+  for (size_t i = 0; i < depth; i++) {
+    if (pos + 1 + seg_len[i] >= out_len)
+      return false;
+    out[pos++] = '/';
+    memcpy(out + pos, seg_ptr[i], seg_len[i]);
+    pos += seg_len[i];
+  }
+  out[pos] = '\0';
+  return true;
+}
+
+static void rw_session_rehash_negs(struct exec_rw_session *s)
+{
+  if (s->neg_bucket_cap == 0 || s->neg_bucket_cap > (SIZE_MAX / 2) / sizeof(struct rw_neg_entry *)) {
+    s->uncertain_events++;
+    return;
+  }
+  size_t new_cap = s->neg_bucket_cap * 2;
+  struct rw_neg_entry **nb = calloc(new_cap, sizeof(*nb));
+  if (!nb) {
+    s->uncertain_events++;
+    return;
+  }
+  for (size_t i = 0; i < s->neg_bucket_cap; i++) {
+    struct rw_neg_entry *e = s->neg_buckets[i];
+    while (e) {
+      struct rw_neg_entry *next = e->next;
+      size_t idx = (size_t)(e->hash & (new_cap - 1));
+      e->next = nb[idx];
+      nb[idx] = e;
+      e = next;
+    }
+  }
+  free(s->neg_buckets);
+  s->neg_buckets = nb;
+  s->neg_bucket_cap = new_cap;
+}
+
+static struct rw_neg_entry *rw_session_find_neg(
+  const struct exec_rw_session *s,
+  const char *path
+)
+{
+  uint64_t h;
+  size_t idx;
+  struct rw_neg_entry *e;
+
+  if (!path || path[0] != '/' || !s->neg_buckets)
+    return NULL;
+  h = hash_str_fnv1a(path);
+  idx = (size_t)(h & (s->neg_bucket_cap - 1));
+  e = s->neg_buckets[idx];
+  while (e) {
+    if (e->hash == h && strcmp(e->path, path) == 0)
+      return e;
+    e = e->next;
+  }
+  return NULL;
+}
+
+static struct rw_path_entry *rw_session_find_path(
+  const struct exec_rw_session *s,
+  const char *path
+);
+
+static struct rw_path_entry *rw_session_get_or_create_path(
+  struct exec_rw_session *s,
+  const char *path,
+  bool default_existed_before
+);
+
+static void rw_mark_origin_read(struct exec_rw_session *s, struct rw_path_entry *e);
+
+static struct rw_neg_entry *rw_session_get_or_create_neg(
+  struct exec_rw_session *s,
+  const char *path
+)
+{
+  uint64_t h;
+  size_t idx;
+  struct rw_neg_entry *e;
+
+  if (!path || path[0] != '/' || !s->neg_buckets)
+    return NULL;
+  if (s->neg_count >= (s->neg_bucket_cap / 10) * 7)
+    rw_session_rehash_negs(s);
+
+  h = hash_str_fnv1a(path);
+  idx = (size_t)(h & (s->neg_bucket_cap - 1));
+  e = s->neg_buckets[idx];
+  while (e) {
+    if (e->hash == h && strcmp(e->path, path) == 0)
+      return e;
+    e = e->next;
+  }
+
+  if (s->max_entries_cap > 0 && s->neg_count >= s->max_entries_cap) {
+    s->uncertain_events++;
+    return NULL;
+  }
+
+  e = calloc(1, sizeof(*e));
+  if (!e) {
+    s->uncertain_events++;
+    return NULL;
+  }
+  e->path = strdup(path);
+  if (!e->path) {
+    free(e);
+    s->uncertain_events++;
+    return NULL;
+  }
+  e->hash = h;
+  e->next = s->neg_buckets[idx];
+  s->neg_buckets[idx] = e;
+  s->neg_count++;
+  return e;
+}
+
+static void rw_mark_neg_meta(
+  struct exec_rw_session *s,
+  const char *path,
+  bool stopped_early,
+  bool traversed_as_symlink,
+  bool leaf_enoent
+)
+{
+  struct rw_neg_entry *e = rw_session_get_or_create_neg(s, path);
+  if (!e)
+    return;
+  if (stopped_early)
+    e->stopped_early = true;
+  if (traversed_as_symlink)
+    e->traversed_as_symlink = true;
+  if (leaf_enoent)
+    e->leaf_enoent = true;
+}
+
+static void rw_record_neg_lookup_path(
+  struct exec_rw_session *s,
+  const char *candidate,
+  bool stopped_early
+);
+
+static void rw_record_eexist_read_path(struct exec_rw_session *s, const char *candidate)
+{
+  struct rw_path_entry *e;
+  if (!candidate || candidate[0] != '/')
+    return;
+  if (!path_is_inside_workspace(s, candidate))
+    return;
+  if (s->workspace_dir_len > 1 && strcmp(candidate, s->workspace_dir) == 0)
+    return;
+  if (s->workspace_dir_len <= 1 && is_system_readonly_noise_path(candidate))
+    return;
+  e = rw_session_get_or_create_path(s, candidate, true);
+  rw_mark_origin_read(s, e);
+}
+
+/* Resolve a container-relative/absolute lookup (-ENOENT or -EEXIST) left-to-right
+ * under rootfs_mountpoint, following POSIX/Linux link_path_walk() semantics:
+ * symlinks are expanded BEFORE any following "..", and traversal stops at the
+ * first ENOENT component rather than lexically collapsing past a missing
+ * directory. Any ambiguous case (symlink mutation TOCTOU, alive-entry vanished
+ * before drain, hop cap > 40, bind-mounted workspace with a distinct s_dev,
+ * missing rootfs_mountpoint, or unexpected host lstat/readlink error)
+ * conservatively flags uncertainty. */
+static void resolve_and_record_neg_lookup(
+  struct exec_rw_session *s,
+  const char *raw_joined,
+  bool is_eexist
+)
+{
+  char cur[PATH_MAX];
+  char rem[PATH_MAX];
+  char next_cur[PATH_MAX];
+  char host_path[PATH_MAX];
+  char link_buf[PATH_MAX];
+  char new_rem[PATH_MAX];
+  size_t cur_len = 1;
+  int hops = 0;
+  bool bind_mounted_ws;
+
+  if (!raw_joined || raw_joined[0] != '/')
+    return;
+
+  bind_mounted_ws = (s->workspace_s_dev != 0 && s->rootfs_s_dev != 0 &&
+                     s->workspace_s_dev != s->rootfs_s_dev);
+  if (s->rootfs_mountpoint_len == 0) {
+    /* Cannot safely walk container symlinks from the host when rootfs is unknown. */
+    char lex_norm[PATH_MAX];
+    if (!posix_collapse_dots(raw_joined, lex_norm, sizeof(lex_norm))) {
+      s->uncertain_events++;
+      return;
+    }
+    if (path_is_inside_workspace(s, lex_norm) || strstr(raw_joined, "..") != NULL)
+      s->uncertain_events++;
+    if (is_eexist)
+      rw_record_eexist_read_path(s, lex_norm);
+    else
+      rw_record_neg_lookup_path(s, lex_norm, false);
+    return;
+  }
+
+  cur[0] = '/';
+  cur[1] = '\0';
+
+  const char *src = raw_joined;
+  while (*src == '/')
+    src++;
+  if (strlen(src) >= sizeof(rem)) {
+    s->uncertain_events++;
+    return;
+  }
+  strcpy(rem, src);
+
+  while (rem[0] != '\0') {
+    char *p = rem;
+    while (*p == '/')
+      p++;
+    if (*p == '\0')
+      break;
+    char *slash = strchr(p, '/');
+    size_t comp_len = slash ? (size_t)(slash - p) : strlen(p);
+    char *rest = slash ? slash + 1 : p + comp_len;
+    while (*rest == '/')
+      rest++;
+
+    if (comp_len == 1 && p[0] == '.') {
+      memmove(rem, rest, strlen(rest) + 1);
+      continue;
+    }
+    if (comp_len == 2 && p[0] == '.' && p[1] == '.') {
+      if (cur_len > 1) {
+        char *last_slash = strrchr(cur, '/');
+        if (last_slash && last_slash != cur) {
+          cur_len = (size_t)(last_slash - cur);
+        } else {
+          cur_len = 1;
+        }
+        cur[cur_len] = '\0';
+      }
+      memmove(rem, rest, strlen(rest) + 1);
+      continue;
+    }
+
+    size_t next_len;
+    if (cur_len == 1) {
+      if (1 + comp_len >= sizeof(next_cur)) {
+        s->uncertain_events++;
+        return;
+      }
+      next_cur[0] = '/';
+      memcpy(next_cur + 1, p, comp_len);
+      next_len = 1 + comp_len;
+      next_cur[next_len] = '\0';
+    } else {
+      if (cur_len + 1 + comp_len >= sizeof(next_cur)) {
+        s->uncertain_events++;
+        return;
+      }
+      memcpy(next_cur, cur, cur_len);
+      next_cur[cur_len] = '/';
+      memcpy(next_cur + cur_len + 1, p, comp_len);
+      next_len = cur_len + 1 + comp_len;
+      next_cur[next_len] = '\0';
+    }
+
+    /* When workspace_dir is bind-mounted on a separate device, host rootfs
+     * traversal cannot see inside workspace_dir (even via /usr/bridge -> /work);
+     * downgrade as soon as the walk reaches workspace_dir. */
+    if (bind_mounted_ws && path_is_inside_workspace(s, next_cur)) {
+      s->uncertain_events++;
+      return;
+    }
+
+    if (s->rootfs_mountpoint_len + next_len >= sizeof(host_path)) {
+      s->uncertain_events++;
+      return;
+    }
+    memcpy(host_path, s->rootfs_mountpoint, s->rootfs_mountpoint_len);
+    memcpy(host_path + s->rootfs_mountpoint_len, next_cur, next_len + 1);
+
+    struct stat st;
+    if (lstat(host_path, &st) != 0) {
+      int err = errno;
+      if (err == ENOENT) {
+        if (is_eexist) {
+          /* Path existed at O_CREAT|O_EXCL time but vanished before drain. */
+          s->uncertain_events++;
+          return;
+        }
+        bool has_rest = (rest[0] != '\0');
+        struct rw_path_entry *pe = rw_session_find_path(s, next_cur);
+        /* If this session already observed next_cur alive (e.g. a dangling
+         * symlink followed during this lookup and then unlinked before drain),
+         * host lstat sees ENOENT too early and cannot read its target. */
+        if (pe != NULL && pe->alive) {
+          s->uncertain_events++;
+          return;
+        }
+        if (has_rest && (s->saw_symlink_mutation || pe != NULL)) {
+          s->uncertain_events++;
+          return;
+        }
+        if (has_rest) {
+          rw_mark_neg_meta(s, next_cur, true, false, false);
+        } else {
+          rw_mark_neg_meta(s, next_cur, false, false, true);
+        }
+        rw_record_neg_lookup_path(s, next_cur, has_rest);
+        return;
+      }
+      s->uncertain_events++;
+      return;
+    }
+
+    if (S_ISLNK(st.st_mode)) {
+      /* Record every traversed symlink (including under /tmp or /usr) so any
+       * later unlink/rename/symlink replacement before drain flags uncertainty. */
+      rw_mark_neg_meta(s, next_cur, false, true, false);
+      /* O_CREAT|O_EXCL on an existing leaf symlink returns -EEXIST without
+       * following the final symlink; record the symlink itself as read. */
+      if (is_eexist && rest[0] == '\0') {
+        rw_record_eexist_read_path(s, next_cur);
+        return;
+      }
+      if (s->saw_symlink_mutation) {
+        s->uncertain_events++;
+        return;
+      }
+      if (++hops > 40) {
+        s->uncertain_events++;
+        return;
+      }
+      ssize_t rlen = readlink(host_path, link_buf, sizeof(link_buf) - 1);
+      if (rlen <= 0 || (size_t)rlen >= sizeof(link_buf) - 1) {
+        s->uncertain_events++;
+        return;
+      }
+      link_buf[rlen] = '\0';
+      const char *target = link_buf;
+      if (target[0] == '/') {
+        cur[0] = '/';
+        cur[1] = '\0';
+        cur_len = 1;
+        while (*target == '/')
+          target++;
+      }
+      size_t tlen = strlen(target);
+      size_t r_rem_len = strlen(rest);
+      if (r_rem_len > 0) {
+        if (tlen + 1 + r_rem_len >= sizeof(new_rem)) {
+          s->uncertain_events++;
+          return;
+        }
+        memcpy(new_rem, target, tlen);
+        new_rem[tlen] = '/';
+        memcpy(new_rem + tlen + 1, rest, r_rem_len + 1);
+      } else {
+        if (tlen >= sizeof(new_rem)) {
+          s->uncertain_events++;
+          return;
+        }
+        memcpy(new_rem, target, tlen + 1);
+      }
+      strcpy(rem, new_rem);
+      continue;
+    }
+
+    memcpy(cur, next_cur, next_len + 1);
+    cur_len = next_len;
+    if (rest[0] != '\0' && !S_ISDIR(st.st_mode)) {
+      s->uncertain_events++;
+      return;
+    }
+    memmove(rem, rest, strlen(rest) + 1);
+  }
+
+  /* All components exist on the host: for -EEXIST record a positive read of
+   * the existing path; for -ENOENT (created shortly after lookup before drain)
+   * record the final resolved path as a pre-exec negative read. */
+  if (is_eexist)
+    rw_record_eexist_read_path(s, cur);
+  else
+    rw_record_neg_lookup_path(s, cur, false);
+}
+
+static struct rw_path_entry *rw_session_find_path(
+  const struct exec_rw_session *s,
+  const char *path
+)
+{
+  uint64_t h;
+  size_t idx;
+  struct rw_path_entry *e;
+
+  if (!path || path[0] != '/' || !s->path_buckets)
+    return NULL;
+  h = hash_str_fnv1a(path);
+  idx = (size_t)(h & (s->path_bucket_cap - 1));
+  e = s->path_buckets[idx];
+  while (e) {
+    if (e->hash == h && strcmp(e->path, path) == 0)
+      return e;
+    e = e->next;
+  }
+  return NULL;
+}
+
+static struct rw_path_entry *rw_session_get_or_create_path(
+  struct exec_rw_session *s,
+  const char *path,
+  bool default_existed_before
+)
+{
+  uint64_t h;
+  size_t idx;
+  struct rw_path_entry *e;
+
+  if (!path || path[0] != '/')
+    return NULL;
+  if (s->path_count >= (s->path_bucket_cap / 10) * 7)
+    rw_session_rehash_paths(s);
+
+  h = hash_str_fnv1a(path);
+  idx = (size_t)(h & (s->path_bucket_cap - 1));
+  e = s->path_buckets[idx];
+  while (e) {
+    if (e->hash == h && strcmp(e->path, path) == 0)
+      return e;
+    e = e->next;
+  }
+
+  if (s->max_entries_cap > 0 && s->path_count >= s->max_entries_cap) {
+    s->uncertain_events++;
+    return NULL;
+  }
+
+  e = calloc(1, sizeof(*e));
+  if (!e) {
+    s->uncertain_events++;
+    return NULL;
+  }
+  e->path = strdup(path);
+  if (!e->path) {
+    free(e);
+    s->uncertain_events++;
+    return NULL;
+  }
+  if (default_existed_before) {
+    e->origin_path = strdup(path);
+    if (!e->origin_path) {
+      free(e->path);
+      free(e);
+      s->uncertain_events++;
+      return NULL;
+    }
+  }
+  e->hash = h;
+  e->existed_before = default_existed_before;
+  e->alive = true;
+  e->next = s->path_buckets[idx];
+  s->path_buckets[idx] = e;
+  s->path_count++;
+  return e;
+}
+
+static void rw_mark_origin_read(struct exec_rw_session *s, struct rw_path_entry *e)
+{
+  if (!e || !e->alive || e->truncated_before_read || !e->origin_path)
+    return;
+  if (strcmp(e->origin_path, e->path) == 0) {
+    if (e->existed_before)
+      e->read_preexisting = true;
+    return;
+  }
+  struct rw_path_entry *orig = rw_session_get_or_create_path(s, e->origin_path, true);
+  if (orig && orig->existed_before)
+    orig->read_preexisting = true;
+}
+
+static void rw_apply_trunc_zero(struct rw_path_entry *e)
+{
+  if (!e)
+    return;
+  free(e->origin_path);
+  e->origin_path = NULL;
+  e->truncated_before_read = true;
+}
+
+static void rw_apply_write_to_path(struct exec_rw_session *s, const char *path, uint16_t ev_flags)
+{
+  struct rw_path_entry *e = rw_session_get_or_create_path(s, path, true);
+  if (!e)
+    return;
+  e->alive = true;
+  e->written_or_mutated = true;
+  if ((ev_flags & VFS_FL_TRUNC_ZERO) != 0)
+    rw_apply_trunc_zero(e);
+}
+
+static void rw_record_neg_lookup_path(
+  struct exec_rw_session *s,
+  const char *candidate,
+  bool stopped_early
+)
+{
+  struct rw_neg_entry *e;
+
+  if (!candidate || candidate[0] != '/' || !s->neg_buckets)
+    return;
+  if (!path_is_inside_workspace(s, candidate))
+    return;
+  if (s->workspace_dir_len > 1 && strcmp(candidate, s->workspace_dir) == 0)
+    return;
+  if (s->workspace_dir_len <= 1 && is_system_readonly_noise_path(candidate))
+    return;
+
+  /* If an entry already exists in path_buckets, this path was already
+   * created/unlinked/renamed or read earlier in the same exec; an -ENOENT now
+   * does not observe pre-exec absence (e.g. create -> unlink -> ENOENT cancels
+   * out cleanly). Never insert into path_buckets so negative lookups cannot
+   * poison existed_before state for subsequent mutations. */
+  if (rw_session_find_path(s, candidate) != NULL)
+    return;
+
+  e = rw_session_get_or_create_neg(s, candidate);
+  if (!e)
+    return;
+  e->is_neg_read = true;
+  if (stopped_early)
+    e->stopped_early = true;
+}
+
+static size_t count_inode_paths(const struct rw_inode_entry *ie)
+{
+  size_t n = 0;
+  if (!ie)
+    return 0;
+  for (struct rw_inode_path *p = ie->paths; p; p = p->next)
+    n++;
+  return n;
+}
+
+static void check_hardlink_uncertainty(
+  struct exec_rw_session *s,
+  const struct rw_inode_entry *ie,
+  uint32_t nlink
+)
+{
+  /* Any write to an inode with surviving directory entries (nlink > 0) that
+   * outnumber the aliases observed by this session (including open(a)->unlink(a)->write(fd)
+   * on a pre-existing hardlink where nlink drops 2->1 while paths==0) must
+   * downgrade rw_sets_exact. Truly orphaned inodes (nlink == 0) stay exact. */
+  if (nlink > 0 && (!ie || count_inode_paths(ie) < (size_t)nlink))
+    s->uncertain_events++;
+}
+
+static struct rw_inode_entry *rw_session_find_inode(
+  const struct exec_rw_session *s,
+  uint32_t s_dev,
+  uint64_t ino
+)
+{
+  size_t idx;
+  struct rw_inode_entry *e;
+
+  if (ino == 0 || !s->inode_buckets)
+    return NULL;
+  idx = (size_t)(hash_dev_ino(s_dev, ino) & (s->inode_bucket_cap - 1));
+  e = s->inode_buckets[idx];
+  while (e) {
+    if (e->s_dev == s_dev && e->ino == ino)
+      return e;
+    e = e->next;
+  }
+  return NULL;
+}
+
+static struct rw_inode_entry *rw_session_get_or_create_inode(
+  struct exec_rw_session *s,
+  uint32_t s_dev,
+  uint64_t ino
+)
+{
+  size_t idx;
+  struct rw_inode_entry *e;
+
+  if (ino == 0 || !s->inode_buckets)
+    return NULL;
+  if (s->inode_count >= (s->inode_bucket_cap / 10) * 7)
+    rw_session_rehash_inodes(s);
+
+  e = rw_session_find_inode(s, s_dev, ino);
+  if (e)
+    return e;
+
+  if (s->max_entries_cap > 0 && s->inode_count >= s->max_entries_cap) {
+    s->uncertain_events++;
+    return NULL;
+  }
+
+  e = calloc(1, sizeof(*e));
+  if (!e) {
+    s->uncertain_events++;
+    return NULL;
+  }
+  e->s_dev = s_dev;
+  e->ino = ino;
+  idx = (size_t)(hash_dev_ino(s_dev, ino) & (s->inode_bucket_cap - 1));
+  e->next = s->inode_buckets[idx];
+  s->inode_buckets[idx] = e;
+  s->inode_count++;
+  return e;
+}
+
+static void rw_session_bind_inode(
+  struct exec_rw_session *s,
+  uint32_t s_dev,
+  uint64_t ino,
+  const char *path
+)
+{
+  struct rw_inode_entry *e;
+  struct rw_inode_path *p;
+
+  if (ino == 0 || !path || path[0] != '/')
+    return;
+  e = rw_session_get_or_create_inode(s, s_dev, ino);
+  if (!e)
+    return;
+  e->ever_seen = true;
+
+  for (p = e->paths; p; p = p->next) {
+    if (strcmp(p->path, path) == 0)
+      break;
+  }
+  if (!p) {
+    p = calloc(1, sizeof(*p));
+    if (!p) {
+      s->uncertain_events++;
+      return;
+    }
+    p->path = strdup(path);
+    if (!p->path) {
+      free(p);
+      s->uncertain_events++;
+      return;
+    }
+    p->next = e->paths;
+    e->paths = p;
+  }
+
+  /* Flush any write event that raced ahead of this OPEN binding. */
+  if (e->pending_write_flags != 0) {
+    uint16_t pending = e->pending_write_flags;
+    uint32_t pending_nlink = e->pending_write_nlink;
+    e->pending_write_flags = 0;
+    e->pending_write_nlink = 0;
+    check_hardlink_uncertainty(s, e, pending_nlink);
+    for (struct rw_inode_path *q = e->paths; q; q = q->next)
+      rw_apply_write_to_path(s, q->path, pending);
+  }
+}
+
+static void rw_session_unbind_inode_path(
+  struct exec_rw_session *s,
+  uint32_t s_dev,
+  uint64_t ino,
+  const char *path
+)
+{
+  struct rw_inode_entry *e;
+  struct rw_inode_path **pp;
+
+  if (ino == 0 || !path || path[0] != '/')
+    return;
+  e = rw_session_get_or_create_inode(s, s_dev, ino);
+  if (!e)
+    return;
+  e->ever_seen = true;
+
+  pp = &e->paths;
+  while (*pp) {
+    if (strcmp((*pp)->path, path) == 0) {
+      struct rw_inode_path *dead = *pp;
+      *pp = dead->next;
+      free(dead->path);
+      free(dead);
+      return;
+    }
+    pp = &(*pp)->next;
+  }
+}
+
+static void rw_rewrite_dir_descendants(
+  struct exec_rw_session *s,
+  const char *old_dir,
+  const char *new_dir
+)
+{
+  size_t old_len = strlen(old_dir);
+  size_t cap = 64;
+  size_t count = 0;
+  struct rw_path_entry **matches = calloc(cap, sizeof(*matches));
+  if (!matches) {
+    s->uncertain_events++;
+    return;
+  }
+
+  for (size_t i = 0; i < s->path_bucket_cap; i++) {
+    for (struct rw_path_entry *e = s->path_buckets[i]; e; e = e->next) {
+      if (e->alive && strncmp(e->path, old_dir, old_len) == 0 && e->path[old_len] == '/') {
+        if (count == cap) {
+          size_t new_cap = cap * 2;
+          struct rw_path_entry **nm = realloc(matches, new_cap * sizeof(*nm));
+          if (!nm) {
+            s->uncertain_events++;
+            free(matches);
+            return;
+          }
+          matches = nm;
+          cap = new_cap;
+        }
+        matches[count++] = e;
+      }
+    }
+  }
+
+  for (size_t i = 0; i < count; i++) {
+    struct rw_path_entry *src = matches[i];
+    char dst_path[PATH_MAX];
+    int n = snprintf(dst_path, sizeof(dst_path), "%s%s", new_dir, src->path + old_len);
+    if (n <= 0 || (size_t)n >= sizeof(dst_path)) {
+      s->uncertain_events++;
+      continue;
+    }
+    struct rw_path_entry *dst = rw_session_get_or_create_path(s, dst_path, false);
+    if (!dst)
+      continue;
+    char *origin = src->origin_path;
+    bool trunc = src->truncated_before_read;
+    src->origin_path = NULL;
+    src->alive = false;
+    if (!src->existed_before) {
+      src->written_or_mutated = false;
+      src->dir_scanned = false;
+    } else {
+      src->written_or_mutated = true;
+    }
+    dst->alive = true;
+    dst->written_or_mutated = true;
+    free(dst->origin_path);
+    dst->origin_path = origin;
+    dst->truncated_before_read = (origin == NULL) ? true : trunc;
+  }
+  free(matches);
+
+  /* Also rewrite live inode-to-path bindings under old_dir/ so subsequent
+   * descriptor writes (write/ftruncate) update the moved path, not old_dir/. */
+  if (s->inode_buckets) {
+    for (size_t i = 0; i < s->inode_bucket_cap; i++) {
+      for (struct rw_inode_entry *ie = s->inode_buckets[i]; ie; ie = ie->next) {
+        for (struct rw_inode_path *p = ie->paths; p; p = p->next) {
+          if (strncmp(p->path, old_dir, old_len) == 0 && p->path[old_len] == '/') {
+            char dst_path[PATH_MAX];
+            int n = snprintf(dst_path, sizeof(dst_path), "%s%s", new_dir, p->path + old_len);
+            if (n <= 0 || (size_t)n >= sizeof(dst_path)) {
+              s->uncertain_events++;
+              continue;
+            }
+            char *dup = strdup(dst_path);
+            if (dup) {
+              free(p->path);
+              p->path = dup;
+            } else {
+              s->uncertain_events++;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+static void rw_apply_file_open(
+  struct exec_rw_session *s,
+  uint32_t s_dev,
+  uint64_t ino,
+  uint16_t ev_flags,
+  uint32_t nlink,
+  const char *raw_path
+)
+{
+  char norm[PATH_MAX];
+  bool created = (ev_flags & VFS_FL_CREATED) != 0;
+  bool trunc_zero = (ev_flags & VFS_FL_TRUNC_ZERO) != 0;
+  bool is_write = (ev_flags & VFS_FL_WRITE) != 0;
+  bool writable_fd = (ev_flags & VFS_FL_WRITABLE_FD) != 0;
+  bool is_read = (ev_flags & VFS_FL_READ) != 0;
+  struct rw_path_entry *e;
+
+  normalize_session_path_flags(s, raw_path, ev_flags, norm, sizeof(norm));
+  if (norm[0] != '/')
+    return;
+
+  /* Fast-drop strictly read-only system library opens outside workspace so they
+   * never allocate heap entries. Always bind writable_fd opens (including
+   * O_RDWR without O_TRUNC under /usr or /lib) so subsequent writes resolve. */
+  if (!is_write && !writable_fd && !path_is_inside_workspace(s, norm) && is_system_readonly_noise_path(norm))
+    return;
+
+  if (ino != 0)
+    rw_session_bind_inode(s, s_dev, ino, norm);
+
+  if (!is_write && !is_read)
+    return;
+
+  e = rw_session_get_or_create_path(s, norm, !created);
+  if (!e)
+    return;
+
+  if (created) {
+    e->alive = true;
+    e->written_or_mutated = true;
+    free(e->origin_path);
+    e->origin_path = NULL;
+    e->truncated_before_read = true;
+  }
+  if (trunc_zero) {
+    e->alive = true;
+    e->written_or_mutated = true;
+    rw_apply_trunc_zero(e);
+  }
+  if (is_write) {
+    e->alive = true;
+    e->written_or_mutated = true;
+    if (!created && ino != 0) {
+      struct rw_inode_entry *ie = rw_session_find_inode(s, s_dev, ino);
+      check_hardlink_uncertainty(s, ie, nlink);
+      if (ie) {
+        for (struct rw_inode_path *p = ie->paths; p; p = p->next) {
+          if (strcmp(p->path, norm) != 0)
+            rw_apply_write_to_path(s, p->path, ev_flags);
+        }
+      }
+    }
+  }
+  if (is_read) {
+    rw_mark_origin_read(s, e);
+  }
+}
+
+static int handle_vfs_event(void *ctx, void *data, size_t data_sz)
+{
+  struct helper_state *state = ctx;
+  const struct vfs_rw_hdr *hdr;
+  struct exec_rw_session *s;
+
+  if (data_sz < sizeof(*hdr))
+    return 0;
+  hdr = data;
+  s = find_exec_session(state, hdr->exec_id);
+  if (!s)
+    return 0;
+  s->raw_events++;
+
+  switch (hdr->ev_type) {
+    case VFS_EV_FILE_OPEN: {
+      const struct vfs_rw_path_event *ev;
+      if (data_sz < sizeof(*ev))
+        return 0;
+      ev = data;
+      rw_apply_file_open(s, hdr->s_dev, hdr->ino, hdr->ev_flags, hdr->nlink, ev->path);
+      return 0;
+    }
+    case VFS_EV_META_READ: {
+      const struct vfs_rw_path_event *ev;
+      char norm[PATH_MAX];
+      struct rw_path_entry *e;
+      if (data_sz < sizeof(*ev))
+        return 0;
+      ev = data;
+      normalize_session_path_flags(s, ev->path, hdr->ev_flags, norm, sizeof(norm));
+      if (norm[0] != '/' || !path_is_inside_workspace(s, norm))
+        return 0;
+      if (s->workspace_dir_len > 1 && strcmp(norm, s->workspace_dir) == 0)
+        return 0;
+      if (s->workspace_dir_len <= 1 && is_system_readonly_noise_path(norm))
+        return 0;
+      e = rw_session_get_or_create_path(s, norm, true);
+      rw_mark_origin_read(s, e);
+      return 0;
+    }
+    case VFS_EV_NEG_LOOKUP: {
+      const struct vfs_rw_dual_path_event *ev;
+      char raw_joined[PATH_MAX];
+      if (data_sz < sizeof(*ev))
+        return 0;
+      ev = data;
+      if (ev->path2[0] == '\0')
+        return 0;
+      if (ev->path2[0] == '/') {
+        /* Copy raw kernel filename verbatim so literal " (deleted)" suffixes
+         * in user pathnames are never stripped like /proc/pid/fd readlinks. */
+        snprintf(raw_joined, sizeof(raw_joined), "%s", ev->path2);
+      } else {
+        char base_norm[PATH_MAX];
+        normalize_session_path_flags(s, ev->path, hdr->ev_flags, base_norm, sizeof(base_norm));
+        if (base_norm[0] != '/')
+          return 0;
+        join_paths(raw_joined, sizeof(raw_joined), base_norm, ev->path2);
+      }
+      resolve_and_record_neg_lookup(s, raw_joined, (hdr->ev_flags & VFS_FL_EEXIST) != 0);
+      return 0;
+    }
+    case VFS_EV_DIR_OPEN: {
+      const struct vfs_rw_path_event *ev;
+      char norm[PATH_MAX];
+      if (data_sz < sizeof(*ev))
+        return 0;
+      ev = data;
+      normalize_session_path_flags(s, ev->path, hdr->ev_flags, norm, sizeof(norm));
+      if (norm[0] != '/')
+        return 0;
+      if (!path_is_inside_workspace(s, norm) && is_system_readonly_noise_path(norm))
+        return 0;
+      rw_session_bind_inode(s, hdr->s_dev, hdr->ino, norm);
+      return 0;
+    }
+    case VFS_EV_DIR_SCAN: {
+      struct rw_inode_entry *ie = rw_session_find_inode(s, hdr->s_dev, hdr->ino);
+      if (!ie)
+        return 0;
+      for (struct rw_inode_path *p = ie->paths; p; p = p->next) {
+        if (!path_is_inside_workspace(s, p->path))
+          continue;
+        struct rw_path_entry *e = rw_session_get_or_create_path(s, p->path, true);
+        if (e)
+          e->dir_scanned = true;
+      }
+      return 0;
+    }
+    case VFS_EV_INODE_WRITE: {
+      struct rw_inode_entry *ie = rw_session_find_inode(s, hdr->s_dev, hdr->ino);
+      if (ie && ie->ever_seen) {
+        check_hardlink_uncertainty(s, ie, hdr->nlink);
+        for (struct rw_inode_path *p = ie->paths; p; p = p->next) {
+          rw_apply_write_to_path(s, p->path, hdr->ev_flags);
+        }
+        return 0;
+      }
+      /* Either the OPEN event raced behind this write or was missed: record it
+       * as pending so OPEN can resolve it, or flag uncertainty at end_exec_rw. */
+      ie = rw_session_get_or_create_inode(s, hdr->s_dev, hdr->ino);
+      if (ie) {
+        ie->pending_write_flags |= (hdr->ev_flags | VFS_FL_WRITE);
+        if (hdr->nlink > ie->pending_write_nlink)
+          ie->pending_write_nlink = hdr->nlink;
+      }
+      return 0;
+    }
+    case VFS_EV_PATH_WRITE: {
+      const struct vfs_rw_path_event *ev;
+      char norm[PATH_MAX];
+      if (data_sz < sizeof(*ev))
+        return 0;
+      ev = data;
+      normalize_session_path_flags(s, ev->path, hdr->ev_flags, norm, sizeof(norm));
+      if (norm[0] != '/')
+        return 0;
+      if (hdr->ino != 0) {
+        rw_session_bind_inode(s, hdr->s_dev, hdr->ino, norm);
+        struct rw_inode_entry *ie = rw_session_find_inode(s, hdr->s_dev, hdr->ino);
+        check_hardlink_uncertainty(s, ie, hdr->nlink);
+        if (ie && ie->paths) {
+          for (struct rw_inode_path *p = ie->paths; p; p = p->next)
+            rw_apply_write_to_path(s, p->path, hdr->ev_flags);
+          return 0;
+        }
+      }
+      rw_apply_write_to_path(s, norm, hdr->ev_flags);
+      return 0;
+    }
+    case VFS_EV_UNLINK:
+    case VFS_EV_RMDIR: {
+      const struct vfs_rw_path_event *ev;
+      char norm[PATH_MAX];
+      struct rw_path_entry *e;
+      struct rw_neg_entry *neg;
+      if (data_sz < sizeof(*ev))
+        return 0;
+      ev = data;
+      normalize_session_path_flags(s, ev->path, hdr->ev_flags, norm, sizeof(norm));
+      if (norm[0] != '/')
+        return 0;
+      /* If an earlier negative lookup stopped early on this path during host
+       * walk because the path was already unlinked by drain time, flag
+       * uncertainty to avoid misattributing the ENOENT component. */
+      neg = rw_session_find_neg(s, norm);
+      if (neg && (neg->stopped_early || neg->traversed_as_symlink ||
+                  ((hdr->ev_flags & VFS_FL_IS_SYMLINK) != 0 && neg->leaf_enoent)))
+        s->uncertain_events++;
+      /* If unlinking a multiply-linked file (pre-unlink nlink > 1), surviving
+       * hardlink aliases have their st_nlink and ctime mutated: attribute all
+       * known surviving aliases as written, and downgrade rw_sets_exact if any
+       * surviving pre-existing alias was not observed by this session. */
+      if (hdr->ev_type == VFS_EV_UNLINK && hdr->ino != 0 && hdr->nlink > 1) {
+        struct rw_inode_entry *ie = rw_session_find_inode(s, hdr->s_dev, hdr->ino);
+        size_t known = count_inode_paths(ie);
+        bool norm_bound = false;
+        if (ie) {
+          for (struct rw_inode_path *p = ie->paths; p; p = p->next) {
+            if (strcmp(p->path, norm) == 0) {
+              norm_bound = true;
+            } else {
+              rw_apply_write_to_path(s, p->path, 0);
+            }
+          }
+        }
+        if (!norm_bound)
+          known++;
+        if (known < (size_t)hdr->nlink)
+          s->uncertain_events++;
+      }
+      if (hdr->ino != 0)
+        rw_session_unbind_inode_path(s, hdr->s_dev, hdr->ino, norm);
+      e = rw_session_get_or_create_path(s, norm, true);
+      if (e) {
+        e->alive = false;
+        free(e->origin_path);
+        e->origin_path = NULL;
+        if (!e->existed_before) {
+          e->written_or_mutated = false;
+          e->dir_scanned = false;
+        } else {
+          e->written_or_mutated = true;
+        }
+      }
+      return 0;
+    }
+    case VFS_EV_MKDIR:
+    case VFS_EV_SYMLINK: {
+      const struct vfs_rw_path_event *ev;
+      char norm[PATH_MAX];
+      struct rw_path_entry *e;
+      if (data_sz < sizeof(*ev))
+        return 0;
+      ev = data;
+      if (hdr->ev_type == VFS_EV_SYMLINK)
+        s->saw_symlink_mutation = true;
+      normalize_session_path_flags(s, ev->path, hdr->ev_flags, norm, sizeof(norm));
+      if (norm[0] != '/')
+        return 0;
+      {
+        struct rw_neg_entry *neg_sym = rw_session_find_neg(s, norm);
+        if (neg_sym && (neg_sym->stopped_early || neg_sym->traversed_as_symlink))
+          s->uncertain_events++;
+      }
+      e = rw_session_get_or_create_path(s, norm, false);
+      if (e) {
+        e->alive = true;
+        e->written_or_mutated = true;
+      }
+      if (hdr->ino != 0)
+        rw_session_bind_inode(s, hdr->s_dev, hdr->ino, norm);
+      return 0;
+    }
+    case VFS_EV_RENAME: {
+      const struct vfs_rw_dual_path_event *ev;
+      char old_norm[PATH_MAX];
+      char new_norm[PATH_MAX];
+      bool dst_existed = (hdr->ev_flags & VFS_FL_DST_EXISTED) != 0;
+      bool is_exchange = (hdr->ev_flags & VFS_FL_RENAME_EXCHANGE) != 0;
+      bool is_dir = (hdr->ev_flags & VFS_FL_IS_DIR) != 0;
+      struct rw_path_entry *old_e = NULL;
+      struct rw_path_entry *new_e = NULL;
+
+      if (data_sz < sizeof(*ev))
+        return 0;
+      ev = data;
+      normalize_session_path_flags(s, ev->path, hdr->ev_flags, old_norm, sizeof(old_norm));
+      normalize_session_path_flags(s, ev->path2, hdr->ev_flags, new_norm, sizeof(new_norm));
+      if (old_norm[0] != '/' || new_norm[0] != '/')
+        return 0;
+
+      if (strcmp(old_norm, new_norm) == 0)
+        return 0;
+
+      {
+        struct rw_neg_entry *neg_old = rw_session_find_neg(s, old_norm);
+        struct rw_neg_entry *neg_new = rw_session_find_neg(s, new_norm);
+        bool is_sym = (hdr->ev_flags & VFS_FL_IS_SYMLINK) != 0;
+        if ((neg_old && (neg_old->stopped_early || neg_old->traversed_as_symlink ||
+                         (is_sym && neg_old->leaf_enoent))) ||
+            (neg_new && (neg_new->stopped_early || neg_new->traversed_as_symlink ||
+                         (is_sym && neg_new->leaf_enoent))))
+          s->uncertain_events++;
+      }
+
+      if (is_exchange) {
+        old_e = rw_session_get_or_create_path(s, old_norm, true);
+        new_e = rw_session_get_or_create_path(s, new_norm, true);
+        if (old_e && new_e) {
+          char *tmp_origin = old_e->origin_path;
+          bool tmp_trunc = old_e->truncated_before_read;
+          old_e->origin_path = new_e->origin_path;
+          old_e->truncated_before_read = new_e->truncated_before_read;
+          new_e->origin_path = tmp_origin;
+          new_e->truncated_before_read = tmp_trunc;
+          old_e->alive = true;
+          old_e->written_or_mutated = true;
+          new_e->alive = true;
+          new_e->written_or_mutated = true;
+        }
+        if (hdr->ino != 0) {
+          rw_session_unbind_inode_path(s, hdr->s_dev, hdr->ino, old_norm);
+          rw_session_bind_inode(s, hdr->s_dev, hdr->ino, new_norm);
+        }
+        if (ev->ino2 != 0) {
+          rw_session_unbind_inode_path(s, hdr->s_dev, ev->ino2, new_norm);
+          rw_session_bind_inode(s, hdr->s_dev, ev->ino2, old_norm);
+        }
+        if (is_dir)
+          s->uncertain_events++;
+        return 0;
+      }
+
+      old_e = rw_session_get_or_create_path(s, old_norm, true);
+      char *transferred_origin = NULL;
+      bool transferred_trunc = true;
+      bool old_existed = true;
+      if (old_e) {
+        old_existed = old_e->existed_before;
+        transferred_origin = old_e->origin_path;
+        transferred_trunc = old_e->truncated_before_read;
+        old_e->origin_path = NULL;
+        old_e->alive = false;
+        if (!old_e->existed_before) {
+          old_e->written_or_mutated = false;
+          old_e->dir_scanned = false;
+        } else {
+          old_e->written_or_mutated = true;
+        }
+      }
+
+      new_e = rw_session_get_or_create_path(s, new_norm, dst_existed);
+      if (new_e) {
+        new_e->alive = true;
+        new_e->written_or_mutated = true;
+        free(new_e->origin_path);
+        new_e->origin_path = transferred_origin;
+        new_e->truncated_before_read = (transferred_origin == NULL) ? true : transferred_trunc;
+      } else {
+        free(transferred_origin);
+      }
+
+      if (hdr->ino != 0) {
+        rw_session_unbind_inode_path(s, hdr->s_dev, hdr->ino, old_norm);
+        rw_session_bind_inode(s, hdr->s_dev, hdr->ino, new_norm);
+      }
+      if (dst_existed && ev->ino2 != 0 && ev->ino2 != hdr->ino) {
+        /* Overwriting an existing hardlink (pre-rename nlink > 1) mutates
+         * surviving aliases' st_nlink and ctime, identical to unlink(). */
+        if (hdr->nlink > 1) {
+          struct rw_inode_entry *ie2 = rw_session_find_inode(s, hdr->s_dev, ev->ino2);
+          size_t known2 = count_inode_paths(ie2);
+          bool new_bound = false;
+          if (ie2) {
+            for (struct rw_inode_path *p = ie2->paths; p; p = p->next) {
+              if (strcmp(p->path, new_norm) == 0) {
+                new_bound = true;
+              } else {
+                rw_apply_write_to_path(s, p->path, 0);
+              }
+            }
+          }
+          if (!new_bound)
+            known2++;
+          if (known2 < (size_t)hdr->nlink)
+            s->uncertain_events++;
+        }
+        rw_session_unbind_inode_path(s, hdr->s_dev, ev->ino2, new_norm);
+      }
+      if (is_dir) {
+        rw_rewrite_dir_descendants(s, old_norm, new_norm);
+        if (old_existed) {
+          /* Unenumerated pre-existing children inside old_norm may be read via
+           * new_norm later without an origin_path entry. Flag uncertainty so
+           * callers never treat a pre-existing directory rename as exact. */
+          s->uncertain_events++;
+        }
+      }
+      return 0;
+    }
+    case VFS_EV_LINK: {
+      const struct vfs_rw_dual_path_event *ev;
+      char old_norm[PATH_MAX];
+      char new_norm[PATH_MAX];
+      struct rw_path_entry *old_e = NULL;
+      struct rw_path_entry *new_e = NULL;
+
+      if (data_sz < sizeof(*ev))
+        return 0;
+      ev = data;
+      normalize_session_path_flags(s, ev->path, hdr->ev_flags, old_norm, sizeof(old_norm));
+      normalize_session_path_flags(s, ev->path2, hdr->ev_flags, new_norm, sizeof(new_norm));
+      if (old_norm[0] == '/') {
+        old_e = rw_session_get_or_create_path(s, old_norm, true);
+        if (old_e) {
+          if (path_is_inside_workspace(s, old_norm))
+            rw_mark_origin_read(s, old_e);
+          /* link(a, b) mutates a's st_nlink and ctime, conflicting with stat(a). */
+          old_e->written_or_mutated = true;
+        }
+        if (hdr->ino != 0) {
+          rw_session_bind_inode(s, hdr->s_dev, hdr->ino, old_norm);
+          struct rw_inode_entry *ie = rw_session_find_inode(s, hdr->s_dev, hdr->ino);
+          if (hdr->nlink > 0)
+            check_hardlink_uncertainty(s, ie, hdr->nlink);
+          if (ie) {
+            for (struct rw_inode_path *p = ie->paths; p; p = p->next) {
+              if (strcmp(p->path, old_norm) != 0)
+                rw_apply_write_to_path(s, p->path, 0);
+            }
+          }
+        }
+      }
+      if (new_norm[0] == '/') {
+        new_e = rw_session_get_or_create_path(s, new_norm, false);
+        if (new_e) {
+          new_e->alive = true;
+          new_e->written_or_mutated = true;
+          if (old_e && old_e->origin_path) {
+            char *dup = strdup(old_e->origin_path);
+            if (dup) {
+              free(new_e->origin_path);
+              new_e->origin_path = dup;
+              new_e->truncated_before_read = old_e->truncated_before_read;
+            } else {
+              s->uncertain_events++;
+            }
+          }
+        }
+        if (hdr->ino != 0)
+          rw_session_bind_inode(s, hdr->s_dev, hdr->ino, new_norm);
+      }
+      return 0;
+    }
+    default:
+      return 0;
+  }
+}
+
+static void handle_fb_rw_event(
+  struct helper_state *state,
+  const struct fs_event *event,
+  const char *primary_path,
+  const char *fd_resolved_path
+)
+{
+  struct exec_rw_session *s;
+  const char *raw_path;
+  char norm[PATH_MAX];
+  struct rw_path_entry *e;
+
+  if (event->exec_id == 0)
+    return;
+  s = find_exec_session(state, event->exec_id);
+  if (!s || s->use_btf_vfs)
+    return;
+  s->raw_events++;
+
+  if (event->syscall_nr == __NR_getdents64
+#ifdef __NR_getdents
+      || event->syscall_nr == __NR_getdents
+#endif
+  ) {
+    raw_path = (fd_resolved_path && fd_resolved_path[0] != '\0') ? fd_resolved_path : primary_path;
+    normalize_session_path(s, raw_path, norm, sizeof(norm));
+    if (norm[0] == '/' && path_is_inside_workspace(s, norm)) {
+      e = rw_session_get_or_create_path(s, norm, true);
+      if (e)
+        e->dir_scanned = true;
+    }
+    return;
+  }
+
+  /* open / openat / openat2 read capture for non-BTF tracepoint_fallback */
+  if ((event->flags & O_ACCMODE) == O_WRONLY)
+    return;
+  if ((event->flags & (O_CREAT | O_TRUNC)) != 0)
+    return;
+  raw_path = (primary_path && primary_path[0] != '\0') ? primary_path : fd_resolved_path;
+  normalize_session_path(s, raw_path, norm, sizeof(norm));
+  if (norm[0] != '/' || !path_is_inside_workspace(s, norm))
+    return;
+  e = rw_session_get_or_create_path(s, norm, true);
+  if (e && e->existed_before)
+    e->read_preexisting = true;
+}
+
+static int update_bpf_u32_counter(int map_fd, uint32_t value)
+{
+  uint32_t zero = 0;
+  if (map_fd < 0)
+    return -1;
+  return bpf_map_update_elem(map_fd, &zero, &value, BPF_ANY);
+}
+
+static void fence_exec_session_bpf(struct helper_state *state, struct exec_rw_session *s)
+{
+  if (s->use_btf_vfs) {
+    if (state->vfs_active_execs_fd >= 0)
+      bpf_map_delete_elem(state->vfs_active_execs_fd, &s->exec_id);
+    if (s->exec_cgroup_id != 0 && state->vfs_exec_cgroups_fd >= 0)
+      bpf_map_delete_elem(state->vfs_exec_cgroups_fd, &s->exec_cgroup_id);
+    if (s->root_pid != 0 && state->vfs_exec_pids_fd >= 0)
+      bpf_map_delete_elem(state->vfs_exec_pids_fd, &s->root_pid);
+    if (state->vfs_active_sessions > 0)
+      state->vfs_active_sessions--;
+    update_bpf_u32_counter(state->vfs_active_count_fd, state->vfs_active_sessions);
+  } else {
+    if (state->fb_active_execs_fd >= 0)
+      bpf_map_delete_elem(state->fb_active_execs_fd, &s->exec_id);
+    if (s->exec_cgroup_id != 0 && state->fb_exec_cgroups_fd >= 0)
+      bpf_map_delete_elem(state->fb_exec_cgroups_fd, &s->exec_cgroup_id);
+    if (s->root_pid != 0 && state->fb_exec_pids_fd >= 0)
+      bpf_map_delete_elem(state->fb_exec_pids_fd, &s->root_pid);
+    if (state->fb_active_sessions > 0)
+      state->fb_active_sessions--;
+    update_bpf_u32_counter(state->fb_active_count_fd, state->fb_active_sessions);
+  }
+}
+
+static void detach_and_free_session(struct helper_state *state, struct exec_rw_session *target)
+{
+  struct exec_rw_session **pp = &state->exec_sessions;
+  while (*pp) {
+    if (*pp == target) {
+      *pp = target->next;
+      break;
+    }
+    pp = &(*pp)->next;
+  }
+  free_exec_session(target);
+}
+
+static uint64_t read_and_clear_session_drops(
+  struct helper_state *state,
+  const struct exec_rw_session *s,
+  uint64_t *uncertain_out
+)
+{
+  uint64_t drops = 0;
+  uint64_t unc = s->uncertain_events;
+  int fd = s->use_btf_vfs ? state->vfs_session_drops_fd : state->fb_session_drops_fd;
+  if (fd >= 0) {
+    if (bpf_map_lookup_elem(fd, &s->exec_id, &drops) != 0) {
+      drops = 0;
+      unc++;
+    }
+    bpf_map_delete_elem(fd, &s->exec_id);
+  } else {
+    unc++;
+  }
+  if (s->use_btf_vfs) {
+    uint64_t bpf_unc = 0;
+    if (state->vfs_session_uncertain_fd >= 0) {
+      if (bpf_map_lookup_elem(state->vfs_session_uncertain_fd, &s->exec_id, &bpf_unc) != 0)
+        unc++;
+      else
+        unc += bpf_unc;
+      bpf_map_delete_elem(state->vfs_session_uncertain_fd, &s->exec_id);
+    } else {
+      unc++;
+    }
+    if (state->vfs_session_submitted_fd >= 0)
+      bpf_map_delete_elem(state->vfs_session_submitted_fd, &s->exec_id);
+  }
+  if (s->inode_buckets) {
+    for (size_t i = 0; i < s->inode_bucket_cap; i++) {
+      for (struct rw_inode_entry *ie = s->inode_buckets[i]; ie; ie = ie->next) {
+        if (!ie->ever_seen && ie->pending_write_flags != 0)
+          unc++;
+      }
+    }
+  }
+  if (uncertain_out)
+    *uncertain_out = unc;
+  return drops;
+}
+
+static void emit_exec_rw_result(
+  uint64_t req_id,
+  const struct exec_rw_session *s,
+  uint64_t drops,
+  uint64_t uncertain,
+  bool collect
+)
+{
+  bool first;
+
+  printf("{\"kind\":\"exec_rw_result\",\"req_id\":%llu,\"exec_id\":%u,\"backend\":\"%s\",\"ringbuf_drops\":%llu,\"uncertain_events\":%llu,\"raw_events\":%llu,\"reads\":[",
+         (unsigned long long)req_id,
+         s->exec_id,
+         s->use_btf_vfs ? "btf_vfs" : "tracepoint_fallback",
+         (unsigned long long)drops,
+         (unsigned long long)uncertain,
+         (unsigned long long)s->raw_events);
+
+  if (collect && s->path_buckets) {
+    first = true;
+    for (size_t i = 0; i < s->path_bucket_cap; i++) {
+      for (struct rw_path_entry *e = s->path_buckets[i]; e; e = e->next) {
+        if (e->existed_before && e->read_preexisting) {
+          if (!first)
+            fputc(',', stdout);
+          json_print_string_or_null(e->path);
+          first = false;
+        }
+      }
+    }
+  }
+
+  fputs("],\"writes\":[", stdout);
+  if (collect && s->path_buckets) {
+    first = true;
+    for (size_t i = 0; i < s->path_bucket_cap; i++) {
+      for (struct rw_path_entry *e = s->path_buckets[i]; e; e = e->next) {
+        bool net_write = (e->existed_before && (!e->alive || e->written_or_mutated)) ||
+                         (!e->existed_before && e->alive);
+        if (net_write) {
+          if (!first)
+            fputc(',', stdout);
+          json_print_string_or_null(e->path);
+          first = false;
+        }
+      }
+    }
+  }
+
+  fputs("],\"dirs\":[", stdout);
+  if (collect && s->path_buckets) {
+    first = true;
+    for (size_t i = 0; i < s->path_bucket_cap; i++) {
+      for (struct rw_path_entry *e = s->path_buckets[i]; e; e = e->next) {
+        if (e->dir_scanned && (e->existed_before || e->alive)) {
+          if (!first)
+            fputc(',', stdout);
+          json_print_string_or_null(e->path);
+          first = false;
+        }
+      }
+    }
+  }
+
+  fputs("],\"neg_reads\":[", stdout);
+  if (collect && s->neg_buckets) {
+    first = true;
+    for (size_t i = 0; i < s->neg_bucket_cap; i++) {
+      for (struct rw_neg_entry *e = s->neg_buckets[i]; e; e = e->next) {
+        if (!e->is_neg_read)
+          continue;
+        if (!first)
+          fputc(',', stdout);
+        json_print_string_or_null(e->path);
+        first = false;
+      }
+    }
+  }
+
+  fputs("]}\n", stdout);
+  fflush(stdout);
+}
+
+static void process_ctrl_req(
+  struct helper_state *state,
+  const struct ctrl_req *req,
+  struct ring_buffer *rb,
+  struct ring_buffer *vfs_rb
+)
+{
+  switch (req->kind) {
+    case CTRL_REQ_CAPABILITIES:
+      printf("{\"kind\":\"capabilities_ack\",\"req_id\":%llu,\"btf_vfs_available\":%s,\"rw_schema_version\":2}\n",
+             (unsigned long long)req->req_id,
+             state->vfs_available ? "true" : "false");
+      fflush(stdout);
+      return;
+
+    case CTRL_REQ_BEGIN_EXEC_RW: {
+      struct exec_rw_session *existing = find_exec_session(state, req->exec_id);
+      struct exec_rw_session *s;
+      bool use_btf = state->vfs_available;
+      uint8_t one = 1;
+
+      if (strcmp(req->backend, "tracepoint_fallback") == 0)
+        use_btf = false;
+      else if (strcmp(req->backend, "btf_vfs") == 0 && !state->vfs_available)
+        use_btf = false;
+
+      if (existing) {
+        printf("{\"kind\":\"exec_rw_begin_ack\",\"req_id\":%llu,\"exec_id\":%u,\"ok\":false,\"error\":\"exec_id_in_use\"}\n",
+               (unsigned long long)req->req_id, req->exec_id);
+        fflush(stdout);
+        return;
+      }
+
+      s = calloc(1, sizeof(*s));
+      if (!s) {
+        printf("{\"kind\":\"exec_rw_begin_ack\",\"req_id\":%llu,\"exec_id\":%u,\"ok\":false,\"error\":\"oom\"}\n",
+               (unsigned long long)req->req_id, req->exec_id);
+        fflush(stdout);
+        return;
+      }
+      s->exec_id = req->exec_id;
+      snprintf(s->sandbox_id, sizeof(s->sandbox_id), "%s", req->sandbox_id);
+      s->exec_cgroup_id = req->exec_cgroup_id;
+      s->root_pid = req->root_pid;
+      s->rootfs_s_dev = req->rootfs_s_dev;
+      s->workspace_s_dev = req->workspace_s_dev;
+      s->workspace_root_ino = req->workspace_root_ino;
+      if (req->max_keys > 0) {
+        size_t scaled = (req->max_keys > (UINT64_MAX / 16)) ? (1U << 20) : (size_t)(req->max_keys * 16);
+        if (scaled < 65536)
+          scaled = 65536;
+        if (scaled > (1U << 20))
+          scaled = (1U << 20);
+        s->max_entries_cap = scaled;
+      } else {
+        s->max_entries_cap = (1U << 20);
+      }
+      snprintf(s->rootfs_mountpoint, sizeof(s->rootfs_mountpoint), "%s", req->rootfs_mountpoint);
+      s->rootfs_mountpoint_len = strlen(s->rootfs_mountpoint);
+      while (s->rootfs_mountpoint_len > 1 && s->rootfs_mountpoint[s->rootfs_mountpoint_len - 1] == '/')
+        s->rootfs_mountpoint[--s->rootfs_mountpoint_len] = '\0';
+      if (strcmp(s->rootfs_mountpoint, "/") == 0) {
+        s->rootfs_mountpoint[0] = '\0';
+        s->rootfs_mountpoint_len = 0;
+      }
+      snprintf(s->workspace_dir, sizeof(s->workspace_dir), "%s",
+               req->workspace_dir[0] ? req->workspace_dir : "/work");
+      s->workspace_dir_len = strlen(s->workspace_dir);
+      while (s->workspace_dir_len > 1 && s->workspace_dir[s->workspace_dir_len - 1] == '/')
+        s->workspace_dir[--s->workspace_dir_len] = '\0';
+
+      s->use_btf_vfs = use_btf;
+      s->include_tmp_writes = req->include_tmp_writes;
+      s->path_bucket_cap = RW_INIT_BUCKETS;
+      s->path_buckets = calloc(s->path_bucket_cap, sizeof(*s->path_buckets));
+      s->neg_bucket_cap = RW_INIT_BUCKETS;
+      s->neg_buckets = calloc(s->neg_bucket_cap, sizeof(*s->neg_buckets));
+      s->inode_bucket_cap = RW_INIT_BUCKETS;
+      s->inode_buckets = calloc(s->inode_bucket_cap, sizeof(*s->inode_buckets));
+      if (!s->path_buckets || !s->neg_buckets || !s->inode_buckets) {
+        free_exec_session(s);
+        printf("{\"kind\":\"exec_rw_begin_ack\",\"req_id\":%llu,\"exec_id\":%u,\"ok\":false,\"error\":\"oom\"}\n",
+               (unsigned long long)req->req_id, req->exec_id);
+        fflush(stdout);
+        return;
+      }
+
+      s->next = state->exec_sessions;
+      state->exec_sessions = s;
+
+      int map_err = 0;
+      if (use_btf) {
+        bool ws_in_tmp = (strcmp(s->workspace_dir, "/tmp") == 0 ||
+                          strncmp(s->workspace_dir, "/tmp/", 5) == 0 ||
+                          strcmp(s->workspace_dir, "/var/tmp") == 0 ||
+                          strncmp(s->workspace_dir, "/var/tmp/", 9) == 0);
+        bool ws_in_ro_sys = (strcmp(s->workspace_dir, "/") == 0 ||
+                             strcmp(s->workspace_dir, "/usr") == 0 ||
+                             strncmp(s->workspace_dir, "/usr/", 5) == 0 ||
+                             strcmp(s->workspace_dir, "/lib") == 0 ||
+                             strncmp(s->workspace_dir, "/lib/", 5) == 0 ||
+                             strcmp(s->workspace_dir, "/lib64") == 0 ||
+                             strncmp(s->workspace_dir, "/lib64/", 7) == 0 ||
+                             strcmp(s->workspace_dir, "/lib32") == 0 ||
+                             strncmp(s->workspace_dir, "/lib32/", 7) == 0 ||
+                             strcmp(s->workspace_dir, "/bin") == 0 ||
+                             strncmp(s->workspace_dir, "/bin/", 5) == 0 ||
+                             strcmp(s->workspace_dir, "/sbin") == 0 ||
+                             strncmp(s->workspace_dir, "/sbin/", 6) == 0);
+        uint32_t cfg_flags = ((ws_in_tmp || s->include_tmp_writes) ? 0U : VFS_CFG_SKIP_TMP) |
+                             (ws_in_ro_sys ? 0U : VFS_CFG_SKIP_RO_SYS);
+        struct vfs_exec_cfg cfg = {
+          .exec_id = s->exec_id,
+          .rootfs_s_dev = s->rootfs_s_dev,
+          .workspace_s_dev = s->workspace_s_dev,
+          .cfg_flags = cfg_flags,
+          .workspace_root_ino = s->workspace_root_ino,
+        };
+        uint64_t zero64 = 0;
+        if (state->vfs_session_drops_fd < 0 ||
+            bpf_map_update_elem(state->vfs_session_drops_fd, &s->exec_id, &zero64, BPF_ANY) != 0)
+          map_err = -1;
+        if (map_err == 0 && (state->vfs_session_uncertain_fd < 0 ||
+            bpf_map_update_elem(state->vfs_session_uncertain_fd, &s->exec_id, &zero64, BPF_ANY) != 0))
+          map_err = -1;
+        if (map_err == 0 && (state->vfs_session_submitted_fd < 0 ||
+            bpf_map_update_elem(state->vfs_session_submitted_fd, &s->exec_id, &zero64, BPF_ANY) != 0))
+          map_err = -1;
+        if (map_err == 0 && (state->vfs_active_execs_fd < 0 ||
+            bpf_map_update_elem(state->vfs_active_execs_fd, &s->exec_id, &one, BPF_ANY) != 0))
+          map_err = -1;
+        if (map_err == 0 && s->exec_cgroup_id != 0 &&
+            (state->vfs_exec_cgroups_fd < 0 ||
+             bpf_map_update_elem(state->vfs_exec_cgroups_fd, &s->exec_cgroup_id, &cfg, BPF_ANY) != 0))
+          map_err = -1;
+        if (map_err == 0 && s->root_pid != 0 &&
+            (state->vfs_exec_pids_fd < 0 ||
+             bpf_map_update_elem(state->vfs_exec_pids_fd, &s->root_pid, &cfg, BPF_ANY) != 0))
+          map_err = -1;
+        if (map_err == 0 && s->exec_cgroup_id == 0 && s->root_pid == 0)
+          map_err = -1;
+        if (map_err == 0 &&
+            update_bpf_u32_counter(state->vfs_active_count_fd, state->vfs_active_sessions + 1) != 0)
+          map_err = -1;
+        if (map_err != 0) {
+          if (state->vfs_active_execs_fd >= 0)
+            bpf_map_delete_elem(state->vfs_active_execs_fd, &s->exec_id);
+          if (s->exec_cgroup_id != 0 && state->vfs_exec_cgroups_fd >= 0)
+            bpf_map_delete_elem(state->vfs_exec_cgroups_fd, &s->exec_cgroup_id);
+          if (s->root_pid != 0 && state->vfs_exec_pids_fd >= 0)
+            bpf_map_delete_elem(state->vfs_exec_pids_fd, &s->root_pid);
+          if (state->vfs_session_drops_fd >= 0)
+            bpf_map_delete_elem(state->vfs_session_drops_fd, &s->exec_id);
+          if (state->vfs_session_uncertain_fd >= 0)
+            bpf_map_delete_elem(state->vfs_session_uncertain_fd, &s->exec_id);
+          if (state->vfs_session_submitted_fd >= 0)
+            bpf_map_delete_elem(state->vfs_session_submitted_fd, &s->exec_id);
+          detach_and_free_session(state, s);
+          printf("{\"kind\":\"exec_rw_begin_ack\",\"req_id\":%llu,\"exec_id\":%u,\"ok\":false,\"error\":\"bpf_map_update_failed\"}\n",
+                 (unsigned long long)req->req_id, req->exec_id);
+          fflush(stdout);
+          return;
+        }
+        state->vfs_active_sessions++;
+      } else {
+        uint64_t zero64 = 0;
+        if (state->fb_session_drops_fd < 0 ||
+            bpf_map_update_elem(state->fb_session_drops_fd, &s->exec_id, &zero64, BPF_ANY) != 0)
+          map_err = -1;
+        if (map_err == 0 && (state->fb_active_execs_fd < 0 ||
+            bpf_map_update_elem(state->fb_active_execs_fd, &s->exec_id, &one, BPF_ANY) != 0))
+          map_err = -1;
+        if (map_err == 0 && s->exec_cgroup_id != 0 &&
+            (state->fb_exec_cgroups_fd < 0 ||
+             bpf_map_update_elem(state->fb_exec_cgroups_fd, &s->exec_cgroup_id, &s->exec_id, BPF_ANY) != 0))
+          map_err = -1;
+        if (map_err == 0 && s->root_pid != 0 &&
+            (state->fb_exec_pids_fd < 0 ||
+             bpf_map_update_elem(state->fb_exec_pids_fd, &s->root_pid, &s->exec_id, BPF_ANY) != 0))
+          map_err = -1;
+        if (map_err == 0 && s->exec_cgroup_id == 0 && s->root_pid == 0)
+          map_err = -1;
+        if (map_err == 0 &&
+            update_bpf_u32_counter(state->fb_active_count_fd, state->fb_active_sessions + 1) != 0)
+          map_err = -1;
+        if (map_err != 0) {
+          if (state->fb_active_execs_fd >= 0)
+            bpf_map_delete_elem(state->fb_active_execs_fd, &s->exec_id);
+          if (s->exec_cgroup_id != 0 && state->fb_exec_cgroups_fd >= 0)
+            bpf_map_delete_elem(state->fb_exec_cgroups_fd, &s->exec_cgroup_id);
+          if (s->root_pid != 0 && state->fb_exec_pids_fd >= 0)
+            bpf_map_delete_elem(state->fb_exec_pids_fd, &s->root_pid);
+          if (state->fb_session_drops_fd >= 0)
+            bpf_map_delete_elem(state->fb_session_drops_fd, &s->exec_id);
+          detach_and_free_session(state, s);
+          printf("{\"kind\":\"exec_rw_begin_ack\",\"req_id\":%llu,\"exec_id\":%u,\"ok\":false,\"error\":\"bpf_map_update_failed\"}\n",
+                 (unsigned long long)req->req_id, req->exec_id);
+          fflush(stdout);
+          return;
+        }
+        state->fb_active_sessions++;
+      }
+
+      printf("{\"kind\":\"exec_rw_begin_ack\",\"req_id\":%llu,\"exec_id\":%u,\"ok\":true,\"backend\":\"%s\"}\n",
+             (unsigned long long)req->req_id,
+             s->exec_id,
+             use_btf ? "btf_vfs" : "tracepoint_fallback");
+      fflush(stdout);
+      return;
+    }
+
+    case CTRL_REQ_END_EXEC_RW: {
+      struct exec_rw_session *s = find_exec_session(state, req->exec_id);
+      uint64_t drops = 0;
+      uint64_t uncertain = 0;
+      if (!s) {
+        printf("{\"kind\":\"exec_rw_result\",\"req_id\":%llu,\"exec_id\":%u,\"backend\":\"unavailable\",\"ringbuf_drops\":0,\"uncertain_events\":1,\"raw_events\":0,\"reads\":[],\"writes\":[],\"dirs\":[],\"neg_reads\":[]}\n",
+               (unsigned long long)req->req_id, req->exec_id);
+        fflush(stdout);
+        return;
+      }
+      /* Fence kernel hooks FIRST so no new events enter ringbuf for this exec_id,
+       * then drain until this session's consumed raw_events reaches its kernel
+       * vfs_session_submitted counter (or a bounded 50ms deadline expires and
+       * conservatively increments uncertain_events). */
+      fence_exec_session_bpf(state, s);
+      if (s->use_btf_vfs && vfs_rb) {
+        uint64_t submitted = 0;
+        bool have_submitted =
+          (state->vfs_session_submitted_fd >= 0 &&
+           bpf_map_lookup_elem(state->vfs_session_submitted_fd, &s->exec_id, &submitted) == 0);
+        if (!have_submitted)
+          s->uncertain_events++;
+        uint64_t deadline_us = monotonic_us() + 50000ULL;
+        for (;;) {
+          int n = ring_buffer__consume(vfs_rb);
+          if (n < 0) {
+            s->uncertain_events++;
+            break;
+          }
+          if (have_submitted) {
+            uint64_t latest = submitted;
+            if (bpf_map_lookup_elem(state->vfs_session_submitted_fd, &s->exec_id, &latest) == 0)
+              submitted = latest;
+            if (s->raw_events >= submitted)
+              break;
+          } else if (n == 0) {
+            break;
+          }
+          if (monotonic_us() >= deadline_us)
+            break;
+          if (n > 0)
+            continue;
+          usleep(50);
+        }
+        if (have_submitted) {
+          uint64_t final_submitted = submitted;
+          if (bpf_map_lookup_elem(state->vfs_session_submitted_fd, &s->exec_id, &final_submitted) != 0 ||
+              s->raw_events < final_submitted) {
+            s->uncertain_events++;
+          }
+        }
+      }
+      if (!s->use_btf_vfs && rb) {
+        int n;
+        while ((n = ring_buffer__consume(rb)) > 0) {}
+        if (n < 0)
+          s->uncertain_events++;
+        if (state->fb_active_sessions > 0) {
+          uint64_t prev_raw = s->raw_events;
+          for (int pass = 0; pass < 10; pass++) {
+            usleep(50);
+            while ((n = ring_buffer__consume(rb)) > 0) {}
+            if (n < 0) {
+              s->uncertain_events++;
+              break;
+            }
+            bool saw_self = (s->raw_events > prev_raw);
+            prev_raw = s->raw_events;
+            if (pass >= 1 && !saw_self)
+              break;
+          }
+        }
+      }
+      drops = read_and_clear_session_drops(state, s, &uncertain);
+      emit_exec_rw_result(req->req_id, s, drops, uncertain, req->collect);
+      detach_and_free_session(state, s);
+      return;
+    }
+
+    case CTRL_REQ_ABORT_SANDBOX_RW: {
+      struct exec_rw_session *s = state->exec_sessions;
+      while (s) {
+        struct exec_rw_session *next = s->next;
+        if (req->sandbox_id[0] != '\0' && strcmp(s->sandbox_id, req->sandbox_id) == 0) {
+          uint64_t ignored_unc = 0;
+          fence_exec_session_bpf(state, s);
+          read_and_clear_session_drops(state, s, &ignored_unc);
+          detach_and_free_session(state, s);
+        }
+        s = next;
+      }
+      return;
+    }
+  }
+}
+
 static int handle_event(void *ctx, void *data, size_t data_sz)
 {
   struct helper_state *state = ctx;
@@ -1295,7 +3756,32 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
   uint64_t device = 0;
   uint64_t inode = 0;
 
-  (void)data_sz;
+  if (data_sz < sizeof(*event))
+    return 0;
+
+  /* Route non-BTF tracepoint_fallback RW events before coarse dirty-tracking filters. */
+  if (event->exec_id != 0 && event->fb_kind != FB_KIND_DIRTY_ONLY) {
+    resolve_event_path(event->pid, event->dirfd_primary, event->path, primary_path, sizeof(primary_path));
+    if (event->syscall_nr == __NR_getdents64
+#ifdef __NR_getdents
+        || event->syscall_nr == __NR_getdents
+#endif
+    ) {
+      resolve_fd_identity(
+        event->pid,
+        event->fd,
+        fd_resolved_path,
+        sizeof(fd_resolved_path),
+        fd_kind,
+        sizeof(fd_kind),
+        &st
+      );
+    }
+    handle_fb_rw_event(state, event, primary_path, fd_resolved_path);
+    if (event->fb_kind == FB_KIND_RW_ONLY)
+      return 0;
+  }
+
   if (find_sandbox_id(state, event->cgroup_id, sandbox_id, sizeof(sandbox_id)) != 0)
     return 0;
 
@@ -1304,7 +3790,8 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
    * unregistered cgroups return above and cost ~zero. */
   state->events_since_prev_sync++;
 
-  resolve_event_path(event->pid, event->dirfd_primary, event->path, primary_path, sizeof(primary_path));
+  if (primary_path[0] == '\0')
+    resolve_event_path(event->pid, event->dirfd_primary, event->path, primary_path, sizeof(primary_path));
   resolve_event_path(
     event->pid,
     event->dirfd_secondary,
@@ -1453,30 +3940,162 @@ static uint64_t monotonic_us(void)
   return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
 }
 
+static void try_load_vfs_btf_object(
+  struct helper_state *state,
+  const char *exe_dir,
+  struct bpf_object **vfs_obj_out,
+  struct bpf_link **vfs_links,
+  size_t *vfs_link_count,
+  size_t max_vfs_links,
+  struct ring_buffer **vfs_rb_out
+)
+{
+  char vfs_path[640];
+  const char *force_fb = getenv("CRAB_FS_MONITOR_FORCE_FALLBACK");
+  struct bpf_object *vfs_obj = NULL;
+  struct bpf_program *prog;
+  int err;
+
+  state->vfs_available = false;
+  state->vfs_active_count_fd = -1;
+  state->vfs_active_execs_fd = -1;
+  state->vfs_exec_cgroups_fd = -1;
+  state->vfs_exec_pids_fd = -1;
+  state->vfs_ignored_pids_fd = -1;
+  state->vfs_session_drops_fd = -1;
+  state->vfs_session_uncertain_fd = -1;
+  state->vfs_session_submitted_fd = -1;
+
+  if (force_fb && strcmp(force_fb, "1") == 0) {
+    fprintf(stderr, "btf_vfs disabled by CRAB_FS_MONITOR_FORCE_FALLBACK=1; using tracepoint_fallback\n");
+    return;
+  }
+
+  if (access("/sys/kernel/btf/vmlinux", R_OK) != 0) {
+    fprintf(stderr, "kernel BTF /sys/kernel/btf/vmlinux unavailable; using tracepoint_fallback\n");
+    return;
+  }
+
+  snprintf(vfs_path, sizeof(vfs_path), "%s/fs_monitor_vfs.bpf.o", exe_dir);
+  if (access(vfs_path, R_OK) != 0) {
+    fprintf(stderr, "fs_monitor_vfs.bpf.o not found at %s; using tracepoint_fallback\n", vfs_path);
+    return;
+  }
+
+  vfs_obj = bpf_object__open_file(vfs_path, NULL);
+  if (libbpf_get_error(vfs_obj)) {
+    fprintf(stderr, "failed to open %s (%ld); falling back to tracepoint_fallback\n",
+            vfs_path, libbpf_get_error(vfs_obj));
+    return;
+  }
+
+  err = bpf_object__load(vfs_obj);
+  if (err != 0) {
+    fprintf(stderr, "failed to load %s (%d); falling back to tracepoint_fallback\n", vfs_path, err);
+    bpf_object__close(vfs_obj);
+    return;
+  }
+
+  state->vfs_active_count_fd = bpf_object__find_map_fd_by_name(vfs_obj, "vfs_active_count");
+  state->vfs_active_execs_fd = bpf_object__find_map_fd_by_name(vfs_obj, "vfs_active_execs");
+  state->vfs_exec_cgroups_fd = bpf_object__find_map_fd_by_name(vfs_obj, "vfs_exec_cgroups");
+  state->vfs_exec_pids_fd = bpf_object__find_map_fd_by_name(vfs_obj, "vfs_exec_pids");
+  state->vfs_ignored_pids_fd = bpf_object__find_map_fd_by_name(vfs_obj, "vfs_ignored_pids");
+  state->vfs_session_drops_fd = bpf_object__find_map_fd_by_name(vfs_obj, "vfs_session_drops");
+  state->vfs_session_uncertain_fd = bpf_object__find_map_fd_by_name(vfs_obj, "vfs_session_uncertain");
+  state->vfs_session_submitted_fd = bpf_object__find_map_fd_by_name(vfs_obj, "vfs_session_submitted");
+
+  if (state->vfs_active_count_fd < 0 || state->vfs_active_execs_fd < 0 ||
+      state->vfs_exec_cgroups_fd < 0 || state->vfs_exec_pids_fd < 0 ||
+      state->vfs_session_drops_fd < 0 || state->vfs_session_uncertain_fd < 0 ||
+      state->vfs_session_submitted_fd < 0) {
+    fprintf(stderr, "fs_monitor_vfs.bpf.o missing required maps; falling back to tracepoint_fallback\n");
+    bpf_object__close(vfs_obj);
+    return;
+  }
+
+  bpf_object__for_each_program(prog, vfs_obj) {
+    if (*vfs_link_count >= max_vfs_links) {
+      fprintf(stderr, "too many programs in fs_monitor_vfs.bpf.o; falling back\n");
+      goto fail_vfs;
+    }
+    struct bpf_link *link = bpf_program__attach(prog);
+    if (libbpf_get_error(link)) {
+      fprintf(stderr, "failed to attach VFS BPF program %s (%ld); falling back to tracepoint_fallback\n",
+              bpf_program__name(prog), libbpf_get_error(link));
+      goto fail_vfs;
+    }
+    vfs_links[(*vfs_link_count)++] = link;
+  }
+
+  *vfs_rb_out = ring_buffer__new(
+    bpf_object__find_map_fd_by_name(vfs_obj, "vfs_events"),
+    handle_vfs_event,
+    state,
+    NULL
+  );
+  if (!*vfs_rb_out) {
+    fprintf(stderr, "failed to create VFS ring buffer (%d); falling back to tracepoint_fallback\n", -errno);
+    goto fail_vfs;
+  }
+
+  *vfs_obj_out = vfs_obj;
+  state->vfs_available = true;
+  return;
+
+fail_vfs:
+  while (*vfs_link_count > 0)
+    bpf_link__destroy(vfs_links[--(*vfs_link_count)]);
+  bpf_object__close(vfs_obj);
+  state->vfs_available = false;
+  state->vfs_active_count_fd = -1;
+  state->vfs_active_execs_fd = -1;
+  state->vfs_exec_cgroups_fd = -1;
+  state->vfs_exec_pids_fd = -1;
+  state->vfs_ignored_pids_fd = -1;
+  state->vfs_session_drops_fd = -1;
+  state->vfs_session_uncertain_fd = -1;
+  state->vfs_session_submitted_fd = -1;
+}
+
 int main(void)
 {
   struct helper_state state = {};
   struct bpf_object *obj = NULL;
+  struct bpf_object *vfs_obj = NULL;
   struct bpf_program *prog;
-  struct bpf_link *links[8] = {};
+  struct bpf_link *links[16] = {};
   size_t link_count = 0;
+  struct bpf_link *vfs_links[64] = {};
+  size_t vfs_link_count = 0;
   struct ring_buffer *rb = NULL;
+  struct ring_buffer *vfs_rb = NULL;
   pthread_t thread;
+  bool thread_started = false;
   int err = 0;
-  char object_path[512];
+  char exe_dir[512];
+  char object_path[640];
 
   signal(SIGINT, on_signal);
   signal(SIGTERM, on_signal);
   setvbuf(stdout, NULL, _IOLBF, 0);
   pthread_mutex_init(&state.lock, NULL);
+  state.wakeup_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  state.ctrl_queue_cap = CTRL_QUEUE_INIT_CAPACITY;
+  state.ctrl_queue = calloc(state.ctrl_queue_cap, sizeof(*state.ctrl_queue));
+  if (state.wakeup_efd < 0 || !state.ctrl_queue) {
+    err = -ENOMEM;
+    fprintf(stderr, "failed to initialize wakeup eventfd or control queue\n");
+    goto cleanup;
+  }
 
   libbpf_set_strict_mode(LIBBPF_STRICT_ALL);
-  err = current_executable_dir(object_path, sizeof(object_path));
+  err = current_executable_dir(exe_dir, sizeof(exe_dir));
   if (err != 0) {
     fprintf(stderr, "failed to resolve executable dir: %d\n", err);
     goto cleanup;
   }
-  strncat(object_path, "/fs_monitor.bpf.o", sizeof(object_path) - strlen(object_path) - 1);
+  snprintf(object_path, sizeof(object_path), "%s/fs_monitor.bpf.o", exe_dir);
 
   obj = bpf_object__open_file(object_path, NULL);
   if (libbpf_get_error(obj)) {
@@ -1506,6 +4125,12 @@ int main(void)
     goto cleanup;
   }
 
+  state.fb_active_count_fd = bpf_object__find_map_fd_by_name(obj, "fb_active_count");
+  state.fb_active_execs_fd = bpf_object__find_map_fd_by_name(obj, "fb_active_execs");
+  state.fb_exec_cgroups_fd = bpf_object__find_map_fd_by_name(obj, "fb_exec_cgroups");
+  state.fb_exec_pids_fd = bpf_object__find_map_fd_by_name(obj, "fb_exec_pids");
+  state.fb_session_drops_fd = bpf_object__find_map_fd_by_name(obj, "fb_session_drops");
+
   bpf_object__for_each_program(prog, obj) {
     struct bpf_link *link = bpf_program__attach(prog);
     if (libbpf_get_error(link)) {
@@ -1523,30 +4148,102 @@ int main(void)
     goto cleanup;
   }
 
+  /* Optional BTF VFS fast-path loader; falls back cleanly to tracepoint_fallback on non-BTF kernels. */
+  try_load_vfs_btf_object(
+    &state,
+    exe_dir,
+    &vfs_obj,
+    vfs_links,
+    &vfs_link_count,
+    sizeof(vfs_links) / sizeof(vfs_links[0]),
+    &vfs_rb
+  );
+
   if (pthread_create(&thread, NULL, stdin_loop, &state) != 0) {
     err = -errno;
     fprintf(stderr, "failed to create stdin thread: %d\n", err);
     goto cleanup;
   }
+  thread_started = true;
 
   while (!stop_flag) {
     uint64_t sync_batch[PENDING_SYNC_CAPACITY];
     size_t sync_batch_count = 0;
     size_t sync_overflow = 0;
-    uint64_t poll_start_us = monotonic_us();
+    struct pollfd pfds[3];
+    nfds_t nfds = 0;
+    int poll_rc;
 
-    err = ring_buffer__poll(rb, 50);
-    if (err == -EINTR)
-      continue;
-    if (err < 0) {
-      fprintf(stderr, "ring buffer poll failed: %d\n", err);
+    pfds[nfds].fd = state.wakeup_efd;
+    pfds[nfds].events = POLLIN;
+    pfds[nfds].revents = 0;
+    nfds++;
+
+    pfds[nfds].fd = ring_buffer__epoll_fd(rb);
+    pfds[nfds].events = POLLIN;
+    pfds[nfds].revents = 0;
+    nfds++;
+
+    if (vfs_rb) {
+      pfds[nfds].fd = ring_buffer__epoll_fd(vfs_rb);
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      nfds++;
+    }
+
+    poll_rc = poll(pfds, nfds, 50);
+    if (poll_rc < 0) {
+      if (errno == EINTR)
+        continue;
+      fprintf(stderr, "poll failed: %d\n", -errno);
       break;
     }
-    /* Only count wall-clock time as "drain work" when poll actually
-     * returned events — an idle poll (returned 0) just burned the 50ms
-     * timeout and isn't interesting for the bottleneck analysis. */
-    if (err > 0)
-      state.drain_us_since_prev_sync += monotonic_us() - poll_start_us;
+
+    if (pfds[0].revents & POLLIN) {
+      uint64_t drained = 0;
+      ssize_t n = read(state.wakeup_efd, &drained, sizeof(drained));
+      (void)n;
+    }
+
+    if (pfds[1].revents & POLLIN) {
+      uint64_t drain_start_us = monotonic_us();
+      int consumed = ring_buffer__consume(rb);
+      if (consumed < 0) {
+        fprintf(stderr, "ring buffer consume failed: %d\n", consumed);
+        break;
+      }
+      if (consumed > 0)
+        state.drain_us_since_prev_sync += monotonic_us() - drain_start_us;
+    }
+
+    if (vfs_rb && nfds >= 3 && (pfds[2].revents & POLLIN)) {
+      int vfs_consumed = ring_buffer__consume(vfs_rb);
+      if (vfs_consumed < 0) {
+        fprintf(stderr, "VFS ring buffer consume failed: %d\n", vfs_consumed);
+        break;
+      }
+    }
+
+    /* Drain any queued control requests (capabilities, begin_exec_rw, end_exec_rw, abort). */
+    for (;;) {
+      struct ctrl_req req;
+      bool have_req = false;
+      pthread_mutex_lock(&state.lock);
+      if (state.ctrl_queue_count > 0) {
+        req = state.ctrl_queue[state.ctrl_queue_head];
+        state.ctrl_queue_head = (state.ctrl_queue_head + 1) % state.ctrl_queue_cap;
+        state.ctrl_queue_count--;
+        have_req = true;
+      }
+      if (state.ctrl_queue_overflow > 0) {
+        fprintf(stderr, "ctrl queue overflow: %zu dropped\n", state.ctrl_queue_overflow);
+        state.ctrl_queue_overflow = 0;
+      }
+      pthread_mutex_unlock(&state.lock);
+      if (!have_req)
+        break;
+      process_ctrl_req(&state, &req, rb, vfs_rb);
+    }
 
     pthread_mutex_lock(&state.lock);
     sync_batch_count = state.pending_sync_count;
@@ -1562,13 +4259,6 @@ int main(void)
       fprintf(stderr, "sync queue overflow: %zu syncs dropped\n", sync_overflow);
 
     if (sync_batch_count > 0) {
-      /* Drain any events that landed between the poll return and the
-       * sync request so the ack truly means "all in-flight events are
-       * processed". ring_buffer__consume is non-blocking and runs the
-       * callback for each ready event. One drain satisfies every queued
-       * sync because each ack only promises "events up to this point
-       * have been processed" — and the latest drain covers all earlier
-       * ones. */
       uint64_t consume_start_us = monotonic_us();
       int consumed = ring_buffer__consume(rb);
       if (consumed < 0) {
@@ -1583,15 +4273,30 @@ int main(void)
   }
 
   stop_flag = 1;
-  pthread_join(thread, NULL);
   err = 0;
 
 cleanup:
+  if (thread_started)
+    pthread_join(thread, NULL);
+  while (state.exec_sessions) {
+    struct exec_rw_session *s = state.exec_sessions;
+    fence_exec_session_bpf(&state, s);
+    detach_and_free_session(&state, s);
+  }
+  if (vfs_rb)
+    ring_buffer__free(vfs_rb);
+  while (vfs_link_count > 0)
+    bpf_link__destroy(vfs_links[--vfs_link_count]);
+  if (vfs_obj)
+    bpf_object__close(vfs_obj);
   if (rb)
     ring_buffer__free(rb);
   while (link_count > 0)
     bpf_link__destroy(links[--link_count]);
   if (obj)
     bpf_object__close(obj);
+  if (state.wakeup_efd >= 0)
+    close(state.wakeup_efd);
+  free(state.ctrl_queue);
   return err != 0;
 }

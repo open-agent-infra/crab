@@ -5,13 +5,16 @@ LDFLAGS := $(shell pkg-config --libs libbpf) -lelf -lz -pthread
 
 .PHONY: all clean
 
-all: fs_monitor.bpf.o fs_monitor
+all: fs_monitor.bpf.o fs_monitor_vfs.bpf.o fs_monitor
 
 fs_monitor.bpf.o: fs_monitor.bpf.c
 	clang $(BPF_CFLAGS) -c $< -o $@
 
-fs_monitor: fs_monitor.c
+fs_monitor_vfs.bpf.o: fs_monitor_vfs.bpf.c vfs_core_types.h vfs_rw_shared.h
+	clang $(BPF_CFLAGS) -c $< -o $@
+
+fs_monitor: fs_monitor.c vfs_rw_shared.h
 	gcc $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 clean:
-	rm -f fs_monitor fs_monitor.bpf.o
+	rm -f fs_monitor fs_monitor.bpf.o fs_monitor_vfs.bpf.o

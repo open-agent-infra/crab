@@ -107,6 +107,7 @@ IDLE_ACTIONS = ("pause", "stop", "checkpoint_stop", "kill")
 DEFAULT_IDLE_ACTION = "stop"
 _ACTIVITY_SUBPATHS = {
     "/exec",
+    "/guest-op",
     "/action",
     "/checkpoints",
     "/checkpoints/{checkpoint_id}/restore",
@@ -1373,6 +1374,7 @@ _PASSTHROUGH_SANDBOX_ROUTES: list[tuple[str, str, float]] = [
     ("GET", "", _FAST_TIMEOUT_S),  # describe
     ("GET", "/inspector", _FAST_TIMEOUT_S),  # read-only inspector peek
     ("POST", "/exec", _SLOW_TIMEOUT_S),
+    ("POST", "/guest-op", _SLOW_TIMEOUT_S),
     ("POST", "/stop", _SLOW_TIMEOUT_S),
     ("POST", "/pause", _SLOW_TIMEOUT_S),
     ("POST", "/resume", _FAST_TIMEOUT_S),

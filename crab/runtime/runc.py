@@ -27,6 +27,19 @@ from ..telemetry import NoopTelemetrySink, start_operation, telemetry_capture_co
 from .base import CommandResult, CommandRunner, SubprocessCommandRunner
 from .btrfs_provider import BtrfsProvider
 from .fs_provider import FilesystemProvider
+from .guest_agent import (
+    DEFAULT_GUEST_AGENT_BIN,
+    GuestAgentPreExecFallbackError,
+    GuestAgentRejectedError,
+    GuestAgentTimeoutError,
+    GuestAgentTransportError,
+    GuestAgentUnsupportedError,
+    PersistentGuestAgentPool,
+    env_persistent_guest_agent_override,
+    resolve_guest_serve_max_frame_bytes,
+    resolve_host_pid_for_ns_pid,
+    validate_guest_agent_bin,
+)
 from .overlay_provider import OverlayProvider
 from .rw_sets import (
     kernel_mkdev,
@@ -55,6 +68,11 @@ _HOST_INSPECTOR_REGISTER_RETRY_DELAY_S = 0.2
 # entries.
 _RUNTIME_DEFAULT_IGNORE_PROCESS_RULES: tuple[dict[str, object], ...] = (
     {"executable_basename": "criu"},
+    {
+        "executable_basename": "agenux-sandbox-agent",
+        "cmdline_contains": ["guest-serve"],
+        "scope": "process_only",
+    },
 )
 _RESILIENT_EXEC_RECOVERY_TIMEOUT_S = 300.0
 _DEFAULT_RUNTIME_COMMAND_TIMEOUT_SECONDS = 60.0
@@ -681,6 +699,11 @@ class RuncRuntimeOptions:
     # the real SubprocessCommandRunner while keeping fake test CommandRunners
     # synchronous unless explicitly opted in.
     zfs_async_destroy: bool | None = None
+    # Persistent in-container `agenux-sandbox-agent guest-serve` worker reuse
+    # over anonymous `runc exec` stdio pipes. `None` checks
+    # `CRAB_PERSISTENT_GUEST_AGENT` and otherwise enables automatically when
+    # using SubprocessCommandRunner while keeping fake test runners unaffected.
+    persistent_guest_agent: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -782,6 +805,7 @@ class RuncRuntime(Runtime):
         # closing the socket so CRIU can dump cleanly.
         self._active_execs_lock = Lock()
         self._active_execs: dict[SandboxId, dict[subprocess.Popen, _ExecScope]] = {}
+        self._active_persistent_execs: dict[SandboxId, set[_ExecScope]] = {}
         self._cgroup_path_cache_lock = Lock()
         self._cgroup_path_cache: dict[SandboxId, Path] = {}
         self._cgroup_path_cache_gen: dict[SandboxId, int] = {}
@@ -800,6 +824,23 @@ class RuncRuntime(Runtime):
         # ``runtime_image_path_in_use`` before pruning a runtime tree.
         self._lazy_pages_lock = Lock()
         self._lazy_pages_daemons: dict[int, _LazyPagesDaemonHandle] = {}
+        if resolved_options.persistent_guest_agent is not None:
+            persistent_guest_enabled = bool(resolved_options.persistent_guest_agent)
+            persistent_guest_explicit = persistent_guest_enabled
+        else:
+            env_override = env_persistent_guest_agent_override()
+            persistent_guest_enabled = (
+                isinstance(self._runner, SubprocessCommandRunner)
+                if env_override is None
+                else env_override
+            )
+            persistent_guest_explicit = env_override is True
+        self._guest_agents = PersistentGuestAgentPool(
+            enabled=persistent_guest_enabled,
+            explicitly_enabled=persistent_guest_explicit,
+            command_builder=self._build_guest_serve_command,
+            pid_file_builder=self._allocate_guest_serve_pid_file,
+        )
         self._paths.metadata_root.mkdir(parents=True, exist_ok=True)
         self._paths.checkpoint_root.mkdir(parents=True, exist_ok=True)
 
@@ -1426,21 +1467,22 @@ class RuncRuntime(Runtime):
     _STOP_POLL_INTERVAL_S = 0.1
 
     def stop(self, sandbox_id: SandboxId) -> None:
-        self._invalidate_cgroup_path_cache(sandbox_id)
-        description = self.describe(sandbox_id)
-        self._run_command(
-            [self._runtime_bin, "--root", str(self._paths.state_root), "kill", str(sandbox_id), "TERM"],
-            operation="sandbox.runtime_kill",
-            sandbox_id=sandbox_id,
-        )
-        if not self._wait_for_stopped(sandbox_id, self._STOP_GRACE_S):
+        with self._guest_agents.quiesce_scope(sandbox_id):
+            self._invalidate_cgroup_path_cache(sandbox_id)
+            description = self.describe(sandbox_id)
             self._run_command(
-                [self._runtime_bin, "--root", str(self._paths.state_root), "kill", str(sandbox_id), "KILL"],
-                operation="sandbox.runtime_kill_force",
+                [self._runtime_bin, "--root", str(self._paths.state_root), "kill", str(sandbox_id), "TERM"],
+                operation="sandbox.runtime_kill",
                 sandbox_id=sandbox_id,
-                check=False,
             )
-        self._update_description(replace(description, status="stopped"))
+            if not self._wait_for_stopped(sandbox_id, self._STOP_GRACE_S):
+                self._run_command(
+                    [self._runtime_bin, "--root", str(self._paths.state_root), "kill", str(sandbox_id), "KILL"],
+                    operation="sandbox.runtime_kill_force",
+                    sandbox_id=sandbox_id,
+                    check=False,
+                )
+            self._update_description(replace(description, status="stopped"))
 
     def _wait_for_stopped(self, sandbox_id: SandboxId, timeout_s: float) -> bool:
         """Poll until the container reports a terminal state, or the grace
@@ -1455,47 +1497,22 @@ class RuncRuntime(Runtime):
             time.sleep(self._STOP_POLL_INTERVAL_S)
 
     def pause(self, sandbox_id: SandboxId) -> None:
-        description = self.describe(sandbox_id)
-        try:
-            self._run_command(
-                [self._runtime_bin, "--root", str(self._paths.state_root), "pause", str(sandbox_id)],
-                operation="sandbox.runtime_pause",
-                sandbox_id=sandbox_id,
-                expected_error_substrings=("container not running", "container does not exist"),
-            )
-        except RuntimeError as exc:
-            if "container not running" in str(exc) or "container does not exist" in str(exc):
-                self.sync_runtime_state(sandbox_id, is_running=False)
+        with self._guest_agents.quiesce_scope(sandbox_id):
+            description = self.describe(sandbox_id)
+            try:
+                self._run_command(
+                    [self._runtime_bin, "--root", str(self._paths.state_root), "pause", str(sandbox_id)],
+                    operation="sandbox.runtime_pause",
+                    sandbox_id=sandbox_id,
+                    expected_error_substrings=("container not running", "container does not exist"),
+                )
+            except RuntimeError as exc:
+                if "container not running" in str(exc) or "container does not exist" in str(exc):
+                    self.sync_runtime_state(sandbox_id, is_running=False)
+                    raise
+                self._defensive_resume(sandbox_id)
                 raise
-            # Defensive resume on freeze-timeout-style failures. runc's
-            # pause writes "FROZEN" to cgroup.freeze and polls for
-            # acknowledgement; if the kernel is slow under load (54-sandbox
-            # ZFS+CRIU concurrent burst seen in benchmark
-            # 20260429_031243), runc gives up after 10s but the kernel
-            # may still complete the freeze asynchronously. The container
-            # then sits stuck in FROZEN forever — the next `runc exec`
-            # fails with "cannot exec in a paused container", and the
-            # restore handler waits 300s then declares the sandbox dead.
-            #
-            # We don't know whether the cgroup actually froze, but
-            # `runc resume` is idempotent for an already-thawed cgroup
-            # (it returns "container not paused"), so calling it
-            # unconditionally is safe and self-healing.
-            #
-            # Heavy-load corollary: the resume's own 10s freezer-poll
-            # can ALSO time out (build-cython-ext fault-35 in run
-            # 20260430_123407). The cgroup.freeze=0 write itself
-            # succeeded — only the kernel's THAWED ack was slow — so by
-            # the time we retry a few seconds later the kernel has
-            # finished thawing and the second resume's poll completes
-            # immediately AND updates runc's state.json from "paused"
-            # to "running". Without that retry, state.json stays at
-            # "paused" and every subsequent `runc exec` is rejected
-            # with "cannot exec in a paused container" until the agent
-            # gives up at the 300s restore-wait deadline.
-            self._defensive_resume(sandbox_id)
-            raise
-        self._update_description(replace(description, status="paused"))
+            self._update_description(replace(description, status="paused"))
 
     def resume(self, sandbox_id: SandboxId) -> None:
         description = self.describe(sandbox_id)
@@ -1654,6 +1671,7 @@ class RuncRuntime(Runtime):
         self._persist(description)
 
     def prepare_for_restore(self, sandbox_id: SandboxId) -> None:
+        self._guest_agents.quiesce(sandbox_id, clear_unsupported=True)
         self._invalidate_cgroup_path_cache(sandbox_id)
         self.delete_runtime(sandbox_id, force=True, ignore_missing=True)
 
@@ -1665,6 +1683,7 @@ class RuncRuntime(Runtime):
         self._register_with_host_inspector(updated)
 
     def delete(self, sandbox_id: SandboxId) -> None:
+        self._guest_agents.quiesce(sandbox_id, clear_unsupported=True)
         self._invalidate_cgroup_path_cache(sandbox_id)
         self.delete_runtime(sandbox_id, force=True, ignore_missing=True)
         self.destroy_filesystem_dataset(sandbox_id)
@@ -2570,6 +2589,330 @@ class RuncRuntime(Runtime):
             logger.debug("Failed to query host-inspector RW capabilities", exc_info=True)
             return {"btf_vfs_available": False, "helper_running": False}
 
+    def _allocate_guest_serve_pid_file(self, sandbox_id: SandboxId) -> Path | None:
+        exec_state_dir = self.bundle_path_for(sandbox_id) / ".crab-exec"
+        try:
+            exec_state_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+        return exec_state_dir / f"guest-serve-{uuid.uuid4().hex}.pid"
+
+    def _build_guest_serve_command(
+        self,
+        sandbox_id: SandboxId,
+        agent_bin: str,
+        pid_file: Path | None = None,
+    ) -> list[str]:
+        cmd = [
+            self._runtime_bin,
+            "--root",
+            str(self._paths.state_root),
+            "exec",
+        ]
+        if pid_file is not None:
+            cmd.extend(["--pid-file", str(pid_file)])
+        cmd.extend(
+            [
+                str(sandbox_id),
+                agent_bin,
+                "guest-serve",
+                "--max-frame-bytes",
+                resolve_guest_serve_max_frame_bytes(),
+            ]
+        )
+        return cmd
+
+    def _rootfs_has_guest_agent(
+        self,
+        sandbox_id: SandboxId,
+        agent_bin: str = DEFAULT_GUEST_AGENT_BIN,
+    ) -> bool:
+        """Fast host-side check (<20 µs) for whether ``agent_bin`` exists inside confined rootfs."""
+        rootfs = self.rootfs_path_for(sandbox_id)
+        if not rootfs.is_dir() or rootfs.is_symlink():
+            return False
+        try:
+            normalized = validate_guest_agent_bin(agent_bin)
+        except ValueError:
+            return False
+        if "/" in normalized:
+            try:
+                candidate = _resolve_confined_rootfs_path(
+                    rootfs,
+                    normalized,
+                    directive="guest_agent",
+                )
+                return candidate.is_file() or candidate.is_symlink()
+            except (ValueError, OSError):
+                return False
+        search_dirs = [
+            "usr/local/sbin",
+            "usr/local/bin",
+            "usr/sbin",
+            "usr/bin",
+            "sbin",
+            "bin",
+        ]
+        config_path = self.bundle_path_for(sandbox_id) / "config.json"
+        try:
+            cfg = json.loads(config_path.read_text(encoding="utf-8"))
+            for item in (cfg.get("process") or {}).get("env") or ():
+                if isinstance(item, str) and item.startswith("PATH="):
+                    for part in item[5:].split(":"):
+                        stripped = part.strip().lstrip("/")
+                        if stripped and ".." not in PurePosixPath(stripped).parts and stripped not in search_dirs:
+                            search_dirs.append(stripped)
+        except (FileNotFoundError, OSError, json.JSONDecodeError, TypeError):
+            pass
+        for rel_dir in search_dirs:
+            try:
+                candidate = _resolve_confined_rootfs_path(
+                    rootfs,
+                    f"{rel_dir}/{normalized}",
+                    directive="guest_agent",
+                )
+                if candidate.is_file() or candidate.is_symlink():
+                    return True
+            except (ValueError, OSError):
+                continue
+        return False
+
+    def _register_active_persistent_exec(self, sandbox_id: SandboxId, scope: _ExecScope) -> None:
+        with self._active_execs_lock:
+            self._active_persistent_execs.setdefault(sandbox_id, set()).add(scope)
+
+    def _unregister_active_persistent_exec(self, sandbox_id: SandboxId, scope: _ExecScope) -> None:
+        with self._active_execs_lock:
+            bucket = self._active_persistent_execs.get(sandbox_id)
+            if bucket is not None:
+                bucket.discard(scope)
+                if not bucket:
+                    self._active_persistent_execs.pop(sandbox_id, None)
+
+    def guest_op(
+        self,
+        sandbox_id: SandboxId,
+        request: dict[str, object],
+        *,
+        agent: str = DEFAULT_GUEST_AGENT_BIN,
+        timeout_s: float | None = None,
+    ) -> dict[str, object]:
+        """Run one structured guest operation over the persistent ``guest-serve`` worker.
+
+        Raises :class:`KeyError` if ``sandbox_id`` is unknown,
+        :class:`GuestAgentUnsupportedError` before any effect if the image cannot run
+        ``guest-serve``, :class:`GuestAgentRejectedError` if the live worker rejected the
+        request without breaking, :class:`SandboxExecTimeout` on timeout, and
+        :class:`GuestAgentTransportError` if the worker broke mid-flight.
+        """
+        self.describe(sandbox_id)
+        normalized_agent = validate_guest_agent_bin(agent)
+        started = time.perf_counter()
+        session = self._guest_agents.get_or_start(sandbox_id, agent_bin=normalized_agent)
+        try:
+            reply = session.call_guest(dict(request), timeout_s=timeout_s)
+        except GuestAgentRejectedError:
+            # Healthy worker rejection (e.g. concurrency_limit_exceeded): do NOT discard session.
+            raise
+        except GuestAgentTimeoutError as exc:
+            self._guest_agents.discard_session(sandbox_id, session)
+            raise SandboxExecTimeout(
+                (self._runtime_bin, "guest-op", str(sandbox_id), normalized_agent),
+                float(timeout_s or 0.0),
+            ) from exc
+        except GuestAgentTransportError:
+            self._guest_agents.discard_session(sandbox_id, session)
+            raise
+        duration_ms = (time.perf_counter() - started) * 1000.0
+        self._telemetry.emit_metric(
+            "sandbox.guest_op_duration_ms",
+            duration_ms,
+            {
+                "component": "runtime",
+                "operation": "sandbox.guest_op",
+                "sandbox_id": str(sandbox_id),
+                "guest_op": str(request.get("op") or ""),
+                "success": True,
+            },
+        )
+        return reply
+
+    def _try_persistent_guest_exec(
+        self,
+        sandbox_id: SandboxId,
+        argv: list[str],
+        *,
+        cwd: str | None,
+        env: dict[str, object] | None,
+        timeout_s: float | None,
+        scope: _ExecScope,
+        track_rw_sets: bool,
+        command: list[str],
+    ) -> tuple[bool, int, str, str]:
+        """Attempt to run ``exec`` via the persistent ``guest-serve`` worker.
+
+        Returns ``(handled, returncode, stdout, stderr)``. Returns ``(False, 0, "", "")``
+        ONLY when zero command execution occurred (unsupported image or pre-exec abort),
+        in which case the caller falls back cleanly to one-shot ``runc exec``.
+        """
+        # Avoid spawning a persistent worker on non-Agenux images or mock bundles
+        # when auto-enabled: either a live session already exists (e.g. started by
+        # guest_op), persistent mode was explicitly opted in, or the rootfs holds
+        # the agent binary.
+        if timeout_s is not None and timeout_s <= 0:
+            return False, 0, "", ""
+        preferred_agent = self._guest_agents.preferred_agent_for(sandbox_id)
+        if not (
+            self._guest_agents.explicitly_enabled
+            or self._guest_agents.has_live_session(sandbox_id, preferred_agent)
+            or self._rootfs_has_guest_agent(sandbox_id, preferred_agent)
+        ):
+            return False, 0, "", ""
+
+        # Legacy inline `agenux-sandbox-agent guest` env-var request fast path.
+        if (
+            len(argv) == 2
+            and argv[1] == "guest"
+            and cwd is None
+            and not track_rw_sets
+            and isinstance(env, dict)
+            and "AGENUX_FILE_REQ" in env
+            and "AGENUX_FILE_REQ_STAGE" not in env
+        ):
+            try:
+                req_obj = json.loads(str(env["AGENUX_FILE_REQ"]))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                req_obj = None
+            if isinstance(req_obj, dict):
+                try:
+                    session = self._guest_agents.get_or_start(sandbox_id, agent_bin=argv[0])
+                except GuestAgentUnsupportedError:
+                    return False, 0, "", ""
+                try:
+                    reply = session.call_guest(req_obj, timeout_s=timeout_s)
+                except GuestAgentRejectedError:
+                    # Healthy worker refused request (e.g. concurrency cap): keep session intact
+                    # and fall back cleanly to one-shot `runc exec` (zero effect occurred).
+                    return False, 0, "", ""
+                except GuestAgentTimeoutError as exc:
+                    self._guest_agents.discard_session(sandbox_id, session)
+                    raise SandboxExecTimeout(
+                        command,
+                        float(timeout_s or 0.0),
+                    ) from exc
+                except GuestAgentTransportError:
+                    self._guest_agents.discard_session(sandbox_id, session)
+                    raise
+                return True, 0, json.dumps(reply, ensure_ascii=True), ""
+
+        try:
+            session = self._guest_agents.get_or_start(sandbox_id)
+        except GuestAgentUnsupportedError:
+            return False, 0, "", ""
+
+        wait_for_cgroup = scope.cgroup_path is not None
+        on_pre_exec = None
+        if wait_for_cgroup:
+            if scope.parent_cgroup_path is None:
+                return False, 0, "", ""
+
+            def _enroll_child(ns_pid: int) -> bool:
+                assert scope.parent_cgroup_path is not None
+                assert scope.cgroup_path is not None
+                host_pid = resolve_host_pid_for_ns_pid(scope.parent_cgroup_path, ns_pid)
+                if host_pid is None:
+                    return False
+                try:
+                    (scope.cgroup_path / "cgroup.procs").write_text(
+                        str(host_pid), encoding="ascii"
+                    )
+                    scope.pid_file.write_text(str(host_pid), encoding="ascii")
+                except OSError:
+                    return False
+                return True
+
+            on_pre_exec = _enroll_child
+
+        self._register_active_persistent_exec(sandbox_id, scope)
+        try:
+            res = session.call_exec(
+                argv,
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                wait_for_cgroup=wait_for_cgroup,
+                on_pre_exec=on_pre_exec,
+                timeout_s=timeout_s,
+            )
+        except (GuestAgentUnsupportedError, GuestAgentPreExecFallbackError, GuestAgentRejectedError):
+            return False, 0, "", ""
+        except GuestAgentTimeoutError as timeout_exc:
+            timeout_hint = self._detect_open_stdio_background_descendants(
+                scope,
+                sandbox_id=sandbox_id,
+                argv=argv,
+            )
+            cleanup_failure: Exception | None = None
+            if scope.cgroup_path is not None:
+                try:
+                    self._terminate_exec_payload(scope)
+                except Exception as exc:
+                    cleanup_failure = exc
+            stdout_text, stderr_text, clean = session.cancel_and_collect_exec(
+                timeout_exc.req_id,
+                timeout_exc.pending,
+                wait_s=2.0,
+            )
+            if not clean:
+                self._guest_agents.discard_session(sandbox_id, session)
+            if scope.cgroup_path is not None and not self._wait_cgroup_empty(
+                scope.cgroup_path, 0.5
+            ):
+                cleanup_failure = cleanup_failure or RuntimeError(
+                    f"exec cgroup remained populated: {scope.cgroup_path} "
+                    f"pids={self._cgroup_pids(scope.cgroup_path)}"
+                )
+            payload_pid = self._exec_scope_payload_pid(scope)
+            self._remove_exec_scope_artifacts(scope)
+            if cleanup_failure is not None:
+                raise SandboxExecCleanupError(
+                    f"sandbox exec timed out but payload cleanup failed: {cleanup_failure}",
+                    cmd=command,
+                    timeout=timeout_s,
+                    stdout=stdout_text,
+                    stderr=stderr_text,
+                    payload_pid=payload_pid,
+                    cgroup_path=None if scope.cgroup_path is None else str(scope.cgroup_path),
+                ) from None
+            raise SandboxExecTimeout(
+                command,
+                float(timeout_s or 0.0),
+                stdout=stdout_text,
+                stderr=stderr_text,
+                hint=timeout_hint,
+            ) from None
+        except GuestAgentTransportError:
+            self._guest_agents.discard_session(sandbox_id, session)
+            if scope.cgroup_path is not None and self._cgroup_pids(scope.cgroup_path):
+                try:
+                    self._terminate_exec_payload(scope)
+                except Exception:
+                    logger.exception(
+                        "Failed to drain exec cgroup after persistent guest-serve crash sandbox=%s",
+                        sandbox_id,
+                    )
+            self._mark_isolated_exec_filesystem_changed(sandbox_id, scope)
+            raise
+        finally:
+            self._unregister_active_persistent_exec(sandbox_id, scope)
+
+        return (
+            True,
+            int(res.get("returncode", 1)),
+            str(res.get("stdout") or ""),
+            str(res.get("stderr") or ""),
+        )
+
     def exec(
         self,
         sandbox_id: SandboxId,
@@ -2732,15 +3075,99 @@ class RuncRuntime(Runtime):
                     },
                 ),
             )
-            proc = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=stdout_target,
-                stderr=stderr_target,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
+            persistent_handled = False
+            persistent_rc = 0
+            persistent_stdout = ""
+            persistent_stderr = ""
+            proc: subprocess.Popen | None = None
+            if (
+                self._guest_agents.enabled
+                and capture_output
+                and user is None
+                and not rw_defer_begin_pid
+            ):
+                try:
+                    (
+                        persistent_handled,
+                        persistent_rc,
+                        persistent_stdout,
+                        persistent_stderr,
+                    ) = self._try_persistent_guest_exec(
+                        sandbox_id,
+                        argv,
+                        cwd=cwd,
+                        env=env,
+                        timeout_s=timeout_s,
+                        scope=scope,
+                        track_rw_sets=track_rw_sets,
+                        command=command,
+                    )
+                except SandboxExecTimeout as exc:
+                    self._record_exec_action(
+                        sandbox_id,
+                        argv=argv,
+                        cwd=cwd,
+                        env=env,
+                        user=user,
+                        timeout_s=timeout_s,
+                        capture_output=capture_output,
+                        returncode=None,
+                        duration_ms=(time.perf_counter() - started) * 1000.0,
+                        stdout=exc.stdout or "",
+                        stderr=exc.stderr or "",
+                        started_at=started_at_iso,
+                        timed_out=True,
+                    )
+                    operation_context.finish(
+                        status="failed",
+                        attributes={
+                            "success": False,
+                            "timed_out": True,
+                            "cleanup_failed": False,
+                            "guest_serve": True,
+                        },
+                    )
+                    operation_context = None
+                    self._mark_isolated_exec_filesystem_changed(sandbox_id, scope)
+                    raise
+                except SandboxExecCleanupError as exc:
+                    self._record_exec_action(
+                        sandbox_id,
+                        argv=argv,
+                        cwd=cwd,
+                        env=env,
+                        user=user,
+                        timeout_s=timeout_s,
+                        capture_output=capture_output,
+                        returncode=None,
+                        duration_ms=(time.perf_counter() - started) * 1000.0,
+                        stdout=exc.stdout,
+                        stderr=exc.stderr,
+                        started_at=started_at_iso,
+                        timed_out=True,
+                    )
+                    operation_context.finish(
+                        status="failed",
+                        attributes={
+                            "success": False,
+                            "timed_out": True,
+                            "cleanup_failed": True,
+                            "guest_serve": True,
+                        },
+                    )
+                    operation_context = None
+                    self._mark_isolated_exec_filesystem_changed(sandbox_id, scope)
+                    raise
+            if not persistent_handled:
+                proc = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=stdout_target,
+                    stderr=stderr_target,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
         except BaseException:
             if rw_exec_id is not None and not rw_ended and self._host_inspector_client is not None:
                 try:
@@ -2760,7 +3187,7 @@ class RuncRuntime(Runtime):
             if operation_context is not None:
                 operation_context.finish(status="failed")
             raise
-        if rw_defer_begin_pid and self._host_inspector_client is not None:
+        if proc is not None and rw_defer_begin_pid and self._host_inspector_client is not None:
             t_def0 = time.perf_counter()
             try:
                 begin_reply = self._host_inspector_client.begin_exec_rw(
@@ -2785,7 +3212,8 @@ class RuncRuntime(Runtime):
                     exc_info=True,
                 )
             rw_begin_ms += (time.perf_counter() - t_def0) * 1000.0
-        self._register_active_exec(sandbox_id, proc, scope)
+        if proc is not None:
+            self._register_active_exec(sandbox_id, proc, scope)
         scope_finalized = False
         net_read_keys: tuple[str, ...] | None = None
         net_write_keys: tuple[str, ...] | None = None
@@ -2800,64 +3228,77 @@ class RuncRuntime(Runtime):
         zfs_write_keys_match: bool | None = None
         exec_completed_ok = False
         exec_only_ms = 0.0
+        stdout: str | None = None
+        stderr: str | None = None
+        returncode = 0
         try:
-            try:
-                stdout, stderr = proc.communicate(timeout=timeout_s)
+            if persistent_handled:
+                stdout = persistent_stdout
+                stderr = persistent_stderr
+                returncode = persistent_rc
                 exec_only_ms = (time.perf_counter() - started) * 1000.0
                 exec_completed_ok = True
-            except subprocess.TimeoutExpired:
-                timeout_hint = (
-                    self._detect_open_stdio_background_descendants(
-                        scope,
-                        sandbox_id=sandbox_id,
-                        argv=argv,
+            else:
+                assert proc is not None
+                try:
+                    stdout, stderr = proc.communicate(timeout=timeout_s)
+                    returncode = int(proc.returncode)
+                    exec_only_ms = (time.perf_counter() - started) * 1000.0
+                    exec_completed_ok = True
+                except subprocess.TimeoutExpired:
+                    timeout_hint = (
+                        self._detect_open_stdio_background_descendants(
+                            scope,
+                            sandbox_id=sandbox_id,
+                            argv=argv,
+                        )
+                        if capture_output
+                        else None
                     )
-                    if capture_output
-                    else None
-                )
-                stdout, stderr, cleanup_error = self._abort_exec_process(
-                    proc,
-                    scope,
-                    command=command,
-                    timeout_s=timeout_s,
-                )
-                scope_finalized = True
-                stdout_text = self._output_text(stdout)
-                stderr_text = self._output_text(stderr)
-                self._record_exec_action(
-                    sandbox_id,
-                    argv=argv,
-                    cwd=cwd,
-                    env=env,
-                    user=user,
-                    timeout_s=timeout_s,
-                    capture_output=capture_output,
-                    returncode=None,
-                    duration_ms=(time.perf_counter() - started) * 1000.0,
-                    stdout=stdout_text,
-                    stderr=stderr_text,
-                    started_at=started_at_iso,
-                    timed_out=True,
-                )
-                operation_context.finish(
-                    status="failed",
-                    attributes={
-                        "success": False,
-                        "timed_out": True,
-                        "cleanup_failed": cleanup_error is not None,
-                    },
-                )
-                if cleanup_error is not None:
-                    raise cleanup_error
-                raise SandboxExecTimeout(
-                    command,
-                    float(timeout_s or 0.0),
-                    stdout=stdout_text,
-                    stderr=stderr_text,
-                    hint=timeout_hint,
-                ) from None
+                    stdout, stderr, cleanup_error = self._abort_exec_process(
+                        proc,
+                        scope,
+                        command=command,
+                        timeout_s=timeout_s,
+                    )
+                    scope_finalized = True
+                    stdout_text = self._output_text(stdout)
+                    stderr_text = self._output_text(stderr)
+                    self._record_exec_action(
+                        sandbox_id,
+                        argv=argv,
+                        cwd=cwd,
+                        env=env,
+                        user=user,
+                        timeout_s=timeout_s,
+                        capture_output=capture_output,
+                        returncode=None,
+                        duration_ms=(time.perf_counter() - started) * 1000.0,
+                        stdout=stdout_text,
+                        stderr=stderr_text,
+                        started_at=started_at_iso,
+                        timed_out=True,
+                    )
+                    operation_context.finish(
+                        status="failed",
+                        attributes={
+                            "success": False,
+                            "timed_out": True,
+                            "cleanup_failed": cleanup_error is not None,
+                        },
+                    )
+                    if cleanup_error is not None:
+                        raise cleanup_error
+                    raise SandboxExecTimeout(
+                        command,
+                        float(timeout_s or 0.0),
+                        stdout=stdout_text,
+                        stderr=stderr_text,
+                        hint=timeout_hint,
+                    ) from None
         finally:
-            self._unregister_active_exec(sandbox_id, proc)
+            if proc is not None:
+                self._unregister_active_exec(sandbox_id, proc)
             try:
                 if track_rw_sets and exec_completed_ok:
                     t_rw_end0 = time.perf_counter()
@@ -3037,7 +3478,7 @@ class RuncRuntime(Runtime):
                         pass
                     snap_id = None
                 if not scope_finalized:
-                    if proc.poll() is None:
+                    if proc is not None and proc.poll() is None:
                         self._abort_exec_process(
                             proc,
                             scope,
@@ -3051,7 +3492,7 @@ class RuncRuntime(Runtime):
                 # ran in an isolated child cgroup outside the registered parent cgroup.
                 self._mark_isolated_exec_filesystem_changed(sandbox_id, scope)
         duration_ms = (time.perf_counter() - started) * 1000.0
-        completed = subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+        completed = subprocess.CompletedProcess(command, returncode, stdout, stderr)
         stdout = "" if completed.stdout is None else completed.stdout
         stderr = "" if completed.stderr is None else completed.stderr
         success = completed.returncode == 0
@@ -3457,8 +3898,20 @@ class RuncRuntime(Runtime):
         the client to close its stdio sockets before CRIU runs."""
         with self._active_execs_lock:
             entries = list(self._active_execs.get(sandbox_id, {}).items())
+            persistent_scopes = list(self._active_persistent_execs.get(sandbox_id, set()))
+        for p_scope in persistent_scopes:
+            if p_scope.cgroup_path is not None:
+                try:
+                    self._terminate_exec_payload(p_scope, grace_s=timeout_s)
+                except Exception:
+                    logger.exception(
+                        "Failed to drain active persistent exec cgroup sandbox=%s cgroup=%s",
+                        sandbox_id,
+                        p_scope.cgroup_path,
+                    )
+        quiesced = self._guest_agents.quiesce(sandbox_id)
         if not entries:
-            return 0
+            return quiesced + len(persistent_scopes)
         for proc, scope in entries:
             try:
                 self._terminate_exec_payload(scope, grace_s=timeout_s)
@@ -3485,7 +3938,7 @@ class RuncRuntime(Runtime):
                     pass
             except Exception:
                 pass
-        return len(entries)
+        return len(entries) + quiesced + len(persistent_scopes)
 
     def resilient_exec(
         self,
@@ -3559,53 +4012,54 @@ class RuncRuntime(Runtime):
         leave_running: bool,
         parent_checkpoint_id: CheckpointId | None = None,
     ) -> RuntimeOperationStatus:
-        image_path = Path(self.process_checkpoint_location(sandbox_id, checkpoint_id) or "")
-        work_path = self.process_work_path(sandbox_id, checkpoint_id)
-        image_path.mkdir(parents=True, exist_ok=True)
-        work_path.mkdir(parents=True, exist_ok=True)
+        with self._guest_agents.quiesce_scope(sandbox_id):
+            image_path = Path(self.process_checkpoint_location(sandbox_id, checkpoint_id) or "")
+            work_path = self.process_work_path(sandbox_id, checkpoint_id)
+            image_path.mkdir(parents=True, exist_ok=True)
+            work_path.mkdir(parents=True, exist_ok=True)
 
-        parent_image_path = self._resolve_parent_pre_dump_path(
-            sandbox_id=sandbox_id,
-            parent_checkpoint_id=parent_checkpoint_id,
-        )
-        command = self._build_checkpoint_command(
-            sandbox_id=sandbox_id,
-            image_path=image_path,
-            work_path=work_path,
-            leave_running=leave_running,
-            pre_dump=False,
-            parent_image_path=parent_image_path,
-        )
-        metadata: dict[str, object] = {
-            "phase": "process_checkpoint",
-            "runtime": self.name,
-            "image_path": str(image_path),
-            "work_path": str(work_path),
-            "bundle_path": str(self.bundle_path_for(sandbox_id)),
-            "state_root": str(self._paths.state_root),
-            "leave_running": leave_running,
-        }
-        if parent_checkpoint_id is not None:
-            metadata["parent_checkpoint_id"] = str(parent_checkpoint_id)
-            metadata["parent_image_path"] = str(parent_image_path)
-            metadata["process_kind"] = "incremental"
-        status = self._run_status(
-            command,
-            operation="sandbox.checkpoint_process",
-            sandbox_id=sandbox_id,
-            checkpoint_id=checkpoint_id,
-            metadata=metadata,
-        )
-        size_bytes, file_count = self._summarize_directory(image_path)
-        return replace(
-            status,
-            metadata={
-                **status.metadata,
-                "checkpoint_scope": "process_only",
-                "process_checkpoint_size_bytes": size_bytes,
-                "process_checkpoint_file_count": file_count,
-            },
-        )
+            parent_image_path = self._resolve_parent_pre_dump_path(
+                sandbox_id=sandbox_id,
+                parent_checkpoint_id=parent_checkpoint_id,
+            )
+            command = self._build_checkpoint_command(
+                sandbox_id=sandbox_id,
+                image_path=image_path,
+                work_path=work_path,
+                leave_running=leave_running,
+                pre_dump=False,
+                parent_image_path=parent_image_path,
+            )
+            metadata: dict[str, object] = {
+                "phase": "process_checkpoint",
+                "runtime": self.name,
+                "image_path": str(image_path),
+                "work_path": str(work_path),
+                "bundle_path": str(self.bundle_path_for(sandbox_id)),
+                "state_root": str(self._paths.state_root),
+                "leave_running": leave_running,
+            }
+            if parent_checkpoint_id is not None:
+                metadata["parent_checkpoint_id"] = str(parent_checkpoint_id)
+                metadata["parent_image_path"] = str(parent_image_path)
+                metadata["process_kind"] = "incremental"
+            status = self._run_status(
+                command,
+                operation="sandbox.checkpoint_process",
+                sandbox_id=sandbox_id,
+                checkpoint_id=checkpoint_id,
+                metadata=metadata,
+            )
+            size_bytes, file_count = self._summarize_directory(image_path)
+            return replace(
+                status,
+                metadata={
+                    **status.metadata,
+                    "checkpoint_scope": "process_only",
+                    "process_checkpoint_size_bytes": size_bytes,
+                    "process_checkpoint_file_count": file_count,
+                },
+            )
 
     def pre_dump_process(
         self,
@@ -3614,51 +4068,52 @@ class RuncRuntime(Runtime):
         *,
         parent_checkpoint_id: CheckpointId | None = None,
     ) -> RuntimeOperationStatus:
-        image_path = Path(self.pre_dump_location(sandbox_id, checkpoint_id) or "")
-        work_path = self.pre_dump_work_path(sandbox_id, checkpoint_id)
-        image_path.mkdir(parents=True, exist_ok=True)
-        work_path.mkdir(parents=True, exist_ok=True)
+        with self._guest_agents.quiesce_scope(sandbox_id):
+            image_path = Path(self.pre_dump_location(sandbox_id, checkpoint_id) or "")
+            work_path = self.pre_dump_work_path(sandbox_id, checkpoint_id)
+            image_path.mkdir(parents=True, exist_ok=True)
+            work_path.mkdir(parents=True, exist_ok=True)
 
-        parent_image_path = self._resolve_parent_pre_dump_path(
-            sandbox_id=sandbox_id,
-            parent_checkpoint_id=parent_checkpoint_id,
-        )
-        command = self._build_checkpoint_command(
-            sandbox_id=sandbox_id,
-            image_path=image_path,
-            work_path=work_path,
-            leave_running=True,
-            pre_dump=True,
-            parent_image_path=parent_image_path,
-        )
-        metadata: dict[str, object] = {
-            "phase": "process_pre_dump",
-            "runtime": self.name,
-            "image_path": str(image_path),
-            "work_path": str(work_path),
-            "bundle_path": str(self.bundle_path_for(sandbox_id)),
-            "state_root": str(self._paths.state_root),
-        }
-        if parent_checkpoint_id is not None:
-            metadata["parent_checkpoint_id"] = str(parent_checkpoint_id)
-            metadata["parent_image_path"] = str(parent_image_path)
-        status = self._run_status(
-            command,
-            operation="sandbox.pre_dump_process",
-            sandbox_id=sandbox_id,
-            checkpoint_id=checkpoint_id,
-            metadata=metadata,
-        )
-        size_bytes, file_count = self._summarize_directory(image_path)
-        return replace(
-            status,
-            metadata={
-                **status.metadata,
-                "checkpoint_scope": "process_pre_dump",
-                "pre_dump_size_bytes": size_bytes,
-                "pre_dump_file_count": file_count,
-            },
-        )
+            parent_image_path = self._resolve_parent_pre_dump_path(
+                sandbox_id=sandbox_id,
+                parent_checkpoint_id=parent_checkpoint_id,
+            )
+            command = self._build_checkpoint_command(
+                sandbox_id=sandbox_id,
+                image_path=image_path,
+                work_path=work_path,
+                leave_running=True,
+                pre_dump=True,
+                parent_image_path=parent_image_path,
+            )
+            metadata: dict[str, object] = {
+                "phase": "process_pre_dump",
+                "runtime": self.name,
+                "image_path": str(image_path),
+                "work_path": str(work_path),
+                "bundle_path": str(self.bundle_path_for(sandbox_id)),
+                "state_root": str(self._paths.state_root),
+            }
+            if parent_checkpoint_id is not None:
+                metadata["parent_checkpoint_id"] = str(parent_checkpoint_id)
+                metadata["parent_image_path"] = str(parent_image_path)
+            status = self._run_status(
+                command,
+                operation="sandbox.pre_dump_process",
+                sandbox_id=sandbox_id,
+                checkpoint_id=checkpoint_id,
+                metadata=metadata,
+            )
+            size_bytes, file_count = self._summarize_directory(image_path)
+            return replace(
+                status,
+                metadata={
+                    **status.metadata,
+                    "checkpoint_scope": "process_pre_dump",
+                    "pre_dump_size_bytes": size_bytes,
+                    "pre_dump_file_count": file_count,
+                },
+            )
 
     def _build_checkpoint_command(
         self,
@@ -3721,52 +4176,53 @@ class RuncRuntime(Runtime):
         *,
         lazy_pages: bool | None = None,
     ) -> RuntimeOperationStatus:
-        # Per-call override for fork-style restores that want a fast return
-        # (Sandbox.fork(lazy=True)) without flipping the configured default.
-        resolved_lazy_pages = self._restore_options.lazy_pages if lazy_pages is None else bool(lazy_pages)
-        image_path = Path(self.process_checkpoint_location(sandbox_id, checkpoint_id) or "")
-        work_path = self.process_work_path(sandbox_id, checkpoint_id)
-        image_path.mkdir(parents=True, exist_ok=True)
-        work_path.mkdir(parents=True, exist_ok=True)
-        lazy_daemon_pid: int | None = None
-        if resolved_lazy_pages:
-            lazy_daemon_pid = self._spawn_lazy_pages_daemon(
-                sandbox_id=sandbox_id,
-                checkpoint_id=checkpoint_id,
-                image_path=image_path,
-                work_path=work_path,
+        with self._guest_agents.quiesce_scope(sandbox_id, clear_unsupported=True):
+            # Per-call override for fork-style restores that want a fast return
+            # (Sandbox.fork(lazy=True)) without flipping the configured default.
+            resolved_lazy_pages = self._restore_options.lazy_pages if lazy_pages is None else bool(lazy_pages)
+            image_path = Path(self.process_checkpoint_location(sandbox_id, checkpoint_id) or "")
+            work_path = self.process_work_path(sandbox_id, checkpoint_id)
+            image_path.mkdir(parents=True, exist_ok=True)
+            work_path.mkdir(parents=True, exist_ok=True)
+            lazy_daemon_pid: int | None = None
+            if resolved_lazy_pages:
+                lazy_daemon_pid = self._spawn_lazy_pages_daemon(
+                    sandbox_id=sandbox_id,
+                    checkpoint_id=checkpoint_id,
+                    image_path=image_path,
+                    work_path=work_path,
+                )
+            command = [self._runtime_bin, "--root", str(self._paths.state_root), "restore"]
+            if self._restore_options.detach:
+                command.append("-d")
+            command.extend(
+                ["--bundle", str(self.bundle_path_for(sandbox_id)), "--image-path", str(image_path), "--work-path", str(work_path)]
             )
-        command = [self._runtime_bin, "--root", str(self._paths.state_root), "restore"]
-        if self._restore_options.detach:
-            command.append("-d")
-        command.extend(
-            ["--bundle", str(self.bundle_path_for(sandbox_id)), "--image-path", str(image_path), "--work-path", str(work_path)]
-        )
-        command.extend(self._restore_optional_args(lazy_pages=resolved_lazy_pages))
-        command.append(str(sandbox_id))
-        try:
-            return self._run_status(
-                command,
-                operation="sandbox.restore_process",
-                sandbox_id=sandbox_id,
-                checkpoint_id=checkpoint_id,
-                metadata={
-                    "phase": "process_restore",
-                    "runtime": self.name,
-                    "image_path": str(image_path),
-                    "work_path": str(work_path),
-                    "bundle_path": str(self.bundle_path_for(sandbox_id)),
-                    "state_root": str(self._paths.state_root),
-                    "lazy_pages": resolved_lazy_pages,
-                    "lazy_pages_daemon_pid": lazy_daemon_pid,
-                },
-            )
-        except Exception:
-            # Restore raised before _run_status could return. Reap the daemon
-            # so it doesn't leak after a fork-prep failure.
-            if lazy_daemon_pid is not None:
-                self.reap_lazy_pages_daemon(lazy_daemon_pid)
-            raise
+            command.extend(self._restore_optional_args(lazy_pages=resolved_lazy_pages))
+            command.append(str(sandbox_id))
+            try:
+                return self._run_status(
+                    command,
+                    operation="sandbox.restore_process",
+                    sandbox_id=sandbox_id,
+                    checkpoint_id=checkpoint_id,
+                    metadata={
+                        "phase": "process_restore",
+                        "runtime": self.name,
+                        "image_path": str(image_path),
+                        "work_path": str(work_path),
+                        "bundle_path": str(self.bundle_path_for(sandbox_id)),
+                        "state_root": str(self._paths.state_root),
+                        "lazy_pages": resolved_lazy_pages,
+                        "lazy_pages_daemon_pid": lazy_daemon_pid,
+                    },
+                )
+            except Exception:
+                # Restore raised before _run_status could return. Reap the daemon
+                # so it doesn't leak after a fork-prep failure.
+                if lazy_daemon_pid is not None:
+                    self.reap_lazy_pages_daemon(lazy_daemon_pid)
+                raise
 
     def _spawn_lazy_pages_daemon(
         self,
@@ -4101,59 +4557,60 @@ class RuncRuntime(Runtime):
         force: bool = True,
         ignore_missing: bool = True,
     ) -> None:
-        self._invalidate_cgroup_path_cache(sandbox_id)
-        command = [self._runtime_bin, "--root", str(self._paths.state_root), "delete"]
-        if force:
-            command.append("-f")
-        command.append(str(sandbox_id))
-        result = self._run_command(
-            command,
-            operation="sandbox.runtime_delete",
-            sandbox_id=sandbox_id,
-            check=not ignore_missing,
-        )
-        if result.returncode != 0 and ignore_missing:
-            stderr = result.stderr.strip()
-            if "container init still running" in stderr:
-                logger.warning(
-                    "Runtime delete reported a still-running init process; sending KILL and retrying delete sandbox=%s",
-                    sandbox_id,
-                )
-                kill_command = [self._runtime_bin, "--root", str(self._paths.state_root), "kill", str(sandbox_id), "KILL"]
-                kill_result = self._run_command(
-                    kill_command,
-                    operation="sandbox.runtime_kill_force",
-                    sandbox_id=sandbox_id,
-                    check=False,
-                )
-                kill_stderr = kill_result.stderr.strip()
-                if (
-                    kill_result.returncode != 0
-                    and "does not exist" not in kill_stderr
-                    and "container not found" not in kill_stderr
-                    and "container not running" not in kill_stderr
-                ):
-                    raise RuntimeError(
-                        f"command failed ({kill_result.returncode}): {' '.join(kill_command)}"
-                        f"\nstdout: {kill_result.stdout.strip()}"
-                        f"\nstderr: {kill_stderr}"
-                    )
-                result = self._run_command(
-                    command,
-                    operation="sandbox.runtime_delete_retry",
-                    sandbox_id=sandbox_id,
-                    check=False,
-                )
+        with self._guest_agents.quiesce_scope(sandbox_id, clear_unsupported=True):
+            self._invalidate_cgroup_path_cache(sandbox_id)
+            command = [self._runtime_bin, "--root", str(self._paths.state_root), "delete"]
+            if force:
+                command.append("-f")
+            command.append(str(sandbox_id))
+            result = self._run_command(
+                command,
+                operation="sandbox.runtime_delete",
+                sandbox_id=sandbox_id,
+                check=not ignore_missing,
+            )
+            if result.returncode != 0 and ignore_missing:
                 stderr = result.stderr.strip()
-            if result.returncode != 0 and "does not exist" not in stderr and "container not found" not in stderr:
-                raise RuntimeError(
-                    f"command failed ({result.returncode}): {' '.join(command)}"
-                    f"\nstdout: {result.stdout.strip()}"
-                    f"\nstderr: {stderr}"
-                )
-        description = self._try_describe(sandbox_id)
-        if description is not None:
-            self._update_description(replace(description, status="stopped"))
+                if "container init still running" in stderr:
+                    logger.warning(
+                        "Runtime delete reported a still-running init process; sending KILL and retrying delete sandbox=%s",
+                        sandbox_id,
+                    )
+                    kill_command = [self._runtime_bin, "--root", str(self._paths.state_root), "kill", str(sandbox_id), "KILL"]
+                    kill_result = self._run_command(
+                        kill_command,
+                        operation="sandbox.runtime_kill_force",
+                        sandbox_id=sandbox_id,
+                        check=False,
+                    )
+                    kill_stderr = kill_result.stderr.strip()
+                    if (
+                        kill_result.returncode != 0
+                        and "does not exist" not in kill_stderr
+                        and "container not found" not in kill_stderr
+                        and "container not running" not in kill_stderr
+                    ):
+                        raise RuntimeError(
+                            f"command failed ({kill_result.returncode}): {' '.join(kill_command)}"
+                            f"\nstdout: {kill_result.stdout.strip()}"
+                            f"\nstderr: {kill_stderr}"
+                        )
+                    result = self._run_command(
+                        command,
+                        operation="sandbox.runtime_delete_retry",
+                        sandbox_id=sandbox_id,
+                        check=False,
+                    )
+                    stderr = result.stderr.strip()
+                if result.returncode != 0 and "does not exist" not in stderr and "container not found" not in stderr:
+                    raise RuntimeError(
+                        f"command failed ({result.returncode}): {' '.join(command)}"
+                        f"\nstdout: {result.stdout.strip()}"
+                        f"\nstderr: {stderr}"
+                    )
+            description = self._try_describe(sandbox_id)
+            if description is not None:
+                self._update_description(replace(description, status="stopped"))
 
     def destroy_filesystem_dataset(self, sandbox_id: SandboxId) -> None:
         description = self._try_describe(sandbox_id)
@@ -4169,6 +4626,7 @@ class RuncRuntime(Runtime):
         return self._fs.wait_for_pending_destroys(timeout=timeout)
 
     def close(self, timeout: float = 30.0) -> bool:
+        self._guest_agents.quiesce_all()
         return self._fs.close(timeout=timeout)
 
     def destroy_filesystem_ref(self, fs_ref: str) -> None:

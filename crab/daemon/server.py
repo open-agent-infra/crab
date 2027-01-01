@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import signal
 import sys
@@ -59,6 +60,12 @@ from ..ids import CheckpointId, JobId, SandboxId
 from ..merging import MergeError
 from ..process_merge import ProcessMergeConflict
 from ..models import SandboxSnapshot, utc_now
+from ..runtime.guest_agent import (
+    DEFAULT_GUEST_AGENT_BIN,
+    GuestAgentRejectedError,
+    GuestAgentUnsupportedError,
+    validate_guest_agent_bin,
+)
 from ..txn import TxnAbortError, TxnActiveError, TxnCommitConflict, TxnError, TxnMismatchError, TxnNotAbortable
 from .transport import (
     DEFAULT_SOCKET_PERMS,
@@ -944,6 +951,65 @@ class _Routes:
         return {
             "ok": True,
             "result": payload,
+        }
+
+    def guest_op_sandbox(self, body: dict[str, Any], *, sandbox_id: str) -> dict[str, Any]:
+        """Run one structured guest operation over the sandbox's persistent ``guest-serve`` worker."""
+        eng = self._daemon.require_engine()
+        sid = _parse_sandbox_id(sandbox_id)
+        request = body.get("request")
+        if not isinstance(request, dict):
+            raise _BadRequest("guest-op requires a JSON object 'request'")
+        try:
+            json.dumps(request, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise _BadRequest(f"guest-op 'request' contains invalid JSON values: {exc}") from None
+        raw_agent = body.get("agent")
+        if raw_agent is None:
+            agent = DEFAULT_GUEST_AGENT_BIN
+        else:
+            try:
+                agent = validate_guest_agent_bin(raw_agent)
+            except ValueError as exc:
+                raise _BadRequest(str(exc)) from None
+        raw_timeout = body.get("timeout_s")
+        timeout_s: float | None = None
+        if raw_timeout is not None:
+            if isinstance(raw_timeout, bool):
+                raise _BadRequest("guest-op 'timeout_s' must be a finite positive number")
+            try:
+                timeout_s = float(raw_timeout)
+            except (TypeError, ValueError):
+                raise _BadRequest("guest-op 'timeout_s' must be a finite positive number") from None
+            if not math.isfinite(timeout_s) or timeout_s <= 0:
+                raise _BadRequest("guest-op 'timeout_s' must be a finite positive number")
+        guest_op_fn = getattr(eng.runtime, "guest_op", None)
+        if not callable(guest_op_fn):
+            raise _NotImplemented(
+                "guest_serve_unsupported",
+                "runtime does not support persistent guest-op",
+            )
+        self._begin_command(sandbox_id)
+        try:
+            reply = guest_op_fn(sid, request, agent=agent, timeout_s=timeout_s)
+        except GuestAgentUnsupportedError as exc:
+            if exc.cacheable or exc.disabled:
+                raise _NotImplemented("guest_serve_unsupported", str(exc)) from exc
+            raise _ServiceUnavailable("sandbox_unavailable", str(exc)) from exc
+        except GuestAgentRejectedError as exc:
+            if exc.error_code == "concurrency_limit_exceeded":
+                raise _ServiceUnavailable("concurrency_limit_exceeded", str(exc)) from exc
+            raise _BadRequest(str(exc)) from exc
+        except KeyError as exc:
+            raise _NotFound(f"unknown sandbox: {sandbox_id}") from exc
+        finally:
+            _sandbox_activity.end_command(sandbox_id)
+        return {
+            "ok": True,
+            "result": {
+                "returncode": 0,
+                "reply": reply,
+            },
         }
 
     def exec_sandbox_stream(self, body: dict[str, Any], *, sandbox_id: str, wfile: Any) -> None:
@@ -2249,6 +2315,22 @@ class _NotFound(Exception):
     pass
 
 
+class _NotImplemented(Exception):
+    """501 with machine-readable error_type (e.g. guest_serve_unsupported)."""
+
+    def __init__(self, error_type: str, message: str) -> None:
+        super().__init__(message)
+        self.error_type = error_type
+
+
+class _ServiceUnavailable(Exception):
+    """503 for transient unavailability (stopped container, concurrency cap, handshake timeout)."""
+
+    def __init__(self, error_type: str, message: str) -> None:
+        super().__init__(message)
+        self.error_type = error_type
+
+
 def _write_chunk(wfile: Any, data: bytes) -> None:
     """Write a single HTTP chunked-encoding frame."""
     wfile.write(f"{len(data):x}\r\n".encode("ascii"))
@@ -2273,6 +2355,7 @@ def _build_handler(daemon: "DaemonServer"):
         ("GET", "/sandboxes/{sandbox_id}/inspector", "", routes.inspect_sandbox),
         ("DELETE", "/sandboxes/{sandbox_id}", "", routes.kill_sandbox),
         ("POST", "/sandboxes/{sandbox_id}/exec", "", routes.exec_sandbox),
+        ("POST", "/sandboxes/{sandbox_id}/guest-op", "", routes.guest_op_sandbox),
         ("POST", "/sandboxes/{sandbox_id}/upstream", "", routes.register_upstream),
         ("DELETE", "/sandboxes/{sandbox_id}/upstream", "", routes.unregister_upstream),
         ("POST", "/sandboxes/{sandbox_id}/network/lease", "", routes.allocate_network_lease),
@@ -2489,6 +2572,16 @@ def _build_handler(daemon: "DaemonServer"):
                 self._send_json(HTTPStatus.CONFLICT, payload)
             except _NotFound as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+            except _NotImplemented as exc:
+                self._send_json(
+                    HTTPStatus.NOT_IMPLEMENTED,
+                    {"ok": False, "error": str(exc), "error_type": exc.error_type},
+                )
+            except _ServiceUnavailable as exc:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"ok": False, "error": str(exc), "error_type": exc.error_type},
+                )
             except KeyError as exc:
                 self._send_json(
                     HTTPStatus.NOT_FOUND,

@@ -67,6 +67,7 @@ jobs:
             tests.test_preview_endpoints \
             tests.test_zfs_async_destroy \
             tests.test_crab_init_subreaper \
+            tests.test_persistent_guest_agent \
             tests.test_rootfs_confinement \
             tests.test_security_p1_hardening
 

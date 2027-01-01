@@ -134,6 +134,25 @@ The following host state remains after a clean daemon stop:
 - exported image rootfs cache;
 - runtime/log directories that are not per-sandbox live datasets.
 
+## Persistent in-container guest agent
+
+When a sandbox image contains `agenux-sandbox-agent` with `guest-serve` support,
+`RuncRuntime` lazily starts one long-lived `agenux-sandbox-agent guest-serve`
+worker per sandbox over anonymous `runc exec` stdio pipes:
+
+- `POST /sandboxes/{sandbox_id}/guest-op` (proxied by `crab-gateway` at
+  `POST /v1/sandboxes/{sandbox_id}/guest-op`) dispatches structured file/merge
+  requests directly to the persistent worker, returning HTTP `501`
+  (`guest_serve_unsupported`) before any effect when the image does not support
+  `guest-serve`.
+- `POST /sandboxes/{sandbox_id}/exec` reuses the same persistent worker for
+  attached commands, using a `pre_exec` handshake to enroll timed or
+  eBPF-tracked commands into their per-exec cgroup v2 leaf before `execve`.
+- The worker is synchronously quiesced before CRIU `checkpoint`, `pre-dump`,
+  `pause`, `stop`, `restore`, `delete`, and `cancel_active_execs`.
+- Set `CRAB_PERSISTENT_GUEST_AGENT=0` on `crabd` to force legacy one-shot
+  `runc exec` for every call.
+
 ## SDK connection
 
 ```python
